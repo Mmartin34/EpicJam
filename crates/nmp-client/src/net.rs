@@ -35,6 +35,8 @@ pub struct NetStats {
     pub rtt_us: AtomicU32,
     pub tx_packets: AtomicU64,
     pub rx_packets: AtomicU64,
+    /// `now_us()` of the last mix packet received (meaningful once `rx_packets > 0`).
+    pub last_rx_us: AtomicU64,
 }
 
 /// An accepted session with the server.
@@ -214,6 +216,7 @@ pub fn spawn_receiver<S: FrameSink>(
                         payload,
                     }) if t == token => {
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                        stats.last_rx_us.store(now_us(), Ordering::Relaxed);
                         if decoder.id() as u8 != codec {
                             match decoder_for(codec) {
                                 Ok(d) => decoder = d,

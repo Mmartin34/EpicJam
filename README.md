@@ -50,13 +50,23 @@ local issuer certificate` error means `EXTRA_CA_CERT` is needed.
 
 ### Client
 
-Build (Linux needs `libasound2-dev` and `pkg-config`):
+Build (Linux needs `libasound2-dev`, `pkg-config` and the usual X11/Wayland
+development headers for the window):
 
 ```sh
 cargo build --release -p nmp-client
 ```
 
+Launched without arguments (e.g. double-click), `nmp-client` opens a **desktop
+window**: server and name, audio devices / input channel / buffer, connect button,
+input gain with level meter, local monitor, jitter buffer, test tone, and live link
+quality (RTT, buffer, lost/late/underruns, actual device block size). Settings are
+remembered between launches. The command line remains available:
+
 ```sh
+# Open the window explicitly
+nmp-client gui
+
 # List audio devices
 nmp-client devices
 
@@ -71,6 +81,12 @@ nmp-client run --server jam.example.com:7400 --name Alice \
 Useful `run` options: `--test-tone` (send a 440 Hz tone instead of the input),
 `--local-monitor 0.8` (software monitoring if your interface has no direct
 monitoring), `--self-monitor` (hear yourself back from the server).
+
+**Windows note**: the default WASAPI driver in shared mode delivers audio in 10 ms
+blocks whatever buffer you request (the window shows the real "device block" size).
+Frames then leave in bursts, so the server needs a larger jitter buffer for you
+(about 5 frames, settable per musician in the server web panel). ASIO support is on
+the roadmap to remove this.
 
 Tips: use Ethernet rather than Wi-Fi, headphones rather than speakers, and an audio
 interface rather than the built-in sound card. If you hear crackles, raise

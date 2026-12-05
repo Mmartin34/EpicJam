@@ -1,38 +1,43 @@
 //! nmp-client: lightweight musician client.
 //!
+//! Launched without arguments, it opens the desktop window (`gui`).
+//!
 //! Subcommands:
+//! - `gui`:     desktop window (default).
 //! - `devices`: list audio devices.
 //! - `run`:     play with the band (capture instrument, play back the server mix).
 //! - `probe`:   headless network/server latency measurement (no audio hardware needed).
 
 mod audio;
+mod gui;
 mod net;
 mod probe;
+mod session;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use net::{spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
-use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
-use nmp_core::jitter::JitterBuffer;
+use net::Connection;
 use nmp_core::protocol::FLAG_SELF_MONITOR;
+use session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Client jitter buffer capacity (frames): max reorder window.
-const JITTER_CAPACITY: usize = 64;
 
 #[derive(Parser)]
 #[command(name = "nmp-client", version, about = "EpicJam musician client")]
 struct Cli {
+    /// Defaults to `gui` when omitted (e.g. launched by double-click).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the desktop window (default).
+    Gui,
     /// List audio input/output devices.
     Devices,
     /// Join a session and play.
@@ -98,13 +103,20 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let command = Cli::parse().command.unwrap_or(Command::Gui);
+    if matches!(command, Command::Gui) {
+        // The window handles its own lifecycle; no Ctrl+C handler needed.
+        return gui::run();
+    }
+
     let shutdown = Arc::new(AtomicBool::new(false));
     {
         let flag = shutdown.clone();
         ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
     }
 
-    match Cli::parse().command {
+    match command {
+        Command::Gui => unreachable!("handled above"),
         Command::Devices => audio::list_devices(),
         Command::Run(args) => run(args, shutdown),
         Command::Probe(args) => {
@@ -132,51 +144,40 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
         0
     };
     let conn = Connection::connect(&args.server, &args.name, flags, CONNECT_TIMEOUT)?;
-    let stats = Arc::new(NetStats::default());
-    let jitter = Arc::new(Mutex::new(JitterBuffer::new(
-        FRAME_SIZE,
-        JITTER_CAPACITY,
-        args.jitter_frames,
-    )));
-
-    let rx = spawn_receiver(&conn, jitter.clone(), stats.clone(), shutdown.clone())?;
-    let ping = spawn_pinger(&conn, stats.clone(), shutdown.clone())?;
-
     let opts = audio::AudioOptions {
         input_device: args.input_device,
         output_device: args.output_device,
         input_channel: args.input_channel,
         buffer_frames: (args.buffer > 0).then_some(args.buffer),
-        input_gain: args.input_gain,
-        local_monitor: args.local_monitor,
-        test_tone: args.test_tone,
     };
-    let sender = AudioSender::new(&conn, stats.clone())?;
-    let streams = audio::start(&opts, sender, jitter.clone())?;
-    println!("Connected as #{}. Press Ctrl+C to leave.", conn.client_id);
+    let controls = Arc::new(audio::AudioControls::new(
+        args.input_gain,
+        args.local_monitor,
+        args.test_tone,
+    ));
+    let session = Session::start(conn, &opts, controls, args.jitter_frames)?;
+    println!(
+        "Connected as #{}. Press Ctrl+C to leave.",
+        session.client_id()
+    );
 
     // Status line once per second; the real work happens in the audio/network threads.
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
-        let rtt = stats.rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
-        if let Ok(jb) = jitter.lock() {
-            let s = jb.stats();
-            println!(
-                "RTT {rtt:6.2} ms | jitter buffer {}/{} ({:.1} ms) | lost {} late {} underruns {} dropped {}",
-                jb.depth(),
-                jb.target_depth(),
-                jb.target_depth() as f64 * FRAME_DURATION_MS,
-                s.lost,
-                s.late,
-                s.underruns,
-                s.dropped
-            );
-        }
+        let s = session.status();
+        println!(
+            "RTT {:6.2} ms | jitter buffer {}/{} ({:.1} ms) | lost {} late {} underruns {} dropped {}",
+            s.rtt_ms.unwrap_or(0.0),
+            s.jb_depth,
+            s.jb_target,
+            s.jb_target_ms(),
+            s.jitter.lost,
+            s.jitter.late,
+            s.jitter.underruns,
+            s.jitter.dropped
+        );
     }
-
-    drop(streams);
-    conn.bye();
-    let _ = rx.join();
-    let _ = ping.join();
+    // Dropping the session stops audio, sends Bye and joins the network threads.
+    drop(session);
     Ok(())
 }

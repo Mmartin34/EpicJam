@@ -16,7 +16,10 @@ adds buffering, copying or a hop on the audio path.
   `mixer` (N−1), `control` (commands + snapshots between web and engine), `web`
   (axum routes; UI in `web/index.html`, embedded with `include_str!`), `config` (clap + env).
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
-  trait), `audio` (cpal streams), `probe` (headless latency measurement), `main` (CLI).
+  trait), `audio` (cpal streams, `AudioControls` atomics shared with the UI), `session`
+  (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
+  launched without arguments), `probe` (headless latency measurement), `main` (CLI).
+  The GUI must never touch samples or block audio: only atomics / `Session` methods.
 
 ## Real-time rules (non-negotiable)
 

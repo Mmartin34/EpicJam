@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nmp-core = { workspace = true }
+serde = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
@@ -14,3 +15,4 @@ tracing-subscriber = { workspace = true }
 cpal = "0.18"
 rtrb = "0.4"
 ctrlc = "3"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }

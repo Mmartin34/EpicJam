@@ -67,10 +67,16 @@ flowchart LR
 |--------------|-------------------------------------------------------------------------|-----|
 | `nmp-core`   | Wire protocol, codecs, jitter buffer, metronome, DSP, stats estimators  | none (pure, unit-tested) |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
-| `nmp-client` | Audio devices (cpal), networking threads, latency probe                 | audio, UDP |
+| `nmp-client` | Audio devices (cpal), networking threads, desktop GUI (egui), latency probe | audio, UDP |
 
 `nmp-core` has no I/O so the hard parts (jitter buffer, protocol parsing, click
 generation) are deterministic and tested without sockets or sound cards.
+
+On the client, `session.rs` owns one live connection (cpal streams + network
+threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`)
+never touches samples: live settings (gains, test tone) and meters go through
+`AudioControls` atomics read once per audio callback; the blocking handshake runs on
+a helper thread so the window stays responsive.
 
 ## 4. Two planes: real-time audio vs control
 
@@ -135,6 +141,14 @@ buffering, for no gain with a native client and a public server.
 Practical advice for musicians: **Ethernet, not Wi-Fi** (Wi-Fi adds several ms of
 jitter), close uploads/streaming (bufferbloat), use an audio interface.
 
+* **Device block size (Windows)**: cpal's WASAPI backend runs in shared mode, whose
+  period is fixed by Windows (10 ms = 480 samples) regardless of the requested buffer.
+  Measured on a laptop: frames leave in bursts of ~4, giving ~3.8 ms inter-arrival
+  jitter and ~26 server underruns/s with a 2-frame server jitter buffer, even on
+  localhost. Workaround: ~5 frames for that musician. Real fix: ASIO (cpal `asio`
+  feature) or WASAPI low-latency shared mode (IAudioClient3). The GUI shows the
+  actual device block size so this is visible.
+
 ## 7. Codec: PCM now, Opus later
 
 | Codec           | Algorithmic delay | Bitrate (mono)      | CPU        |
@@ -194,9 +208,10 @@ higher latency anyway (encoding alone > 30 ms). Rules:
 ## 12. Roadmap
 
 1. ✅ **Foundations** — protocol, PCM codec, jitter buffer, N−1 mixer, server
-   metronome, web panel, latency probe, Docker, CI.
+   metronome, web panel, latency probe, Docker, CI, desktop client GUI.
 2. **Field tests** — measure with `nmp-client probe` and real musicians; tune buffers;
-   adaptive jitter-buffer target from the measured jitter.
+   adaptive jitter-buffer target from the measured jitter; ASIO / low-latency WASAPI
+   on Windows (10 ms shared-mode blocks today).
 3. **Audio quality** — adaptive resampling for drift (no frame skips), Opus codec,
    stereo, per-listener personal mixes (each musician sets their own balance).
 4. **Timing** — latency-compensated local metronome; recording on the server.
