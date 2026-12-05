@@ -1,0 +1,343 @@
+//! Sequence-indexed jitter buffer.
+//!
+//! Absorbs network jitter by holding a small number of frames (`target_depth`)
+//! before playing them out at the consumer's pace.
+//!
+//! Behaviour:
+//! - **Priming**: playback starts once `target_depth` frames are buffered.
+//! - **Reordering**: packets are stored by sequence number, so out-of-order
+//!   arrivals within the window are played in the right order.
+//! - **Loss**: a missing frame is concealed by repeating the last good frame
+//!   with a fast decay (cheap packet-loss concealment), then playout moves on.
+//! - **Late packets** (sequence already played) are dropped: late audio is useless.
+//! - **Underrun** (buffer empty): output concealment and re-prime. This naturally
+//!   adds latency when the producer is slightly slower than the consumer.
+//! - **Overrun** (too many frames, e.g. after a network burst or because the
+//!   producer clock is slightly faster): frames are discarded down to the target,
+//!   bounding latency.
+//!
+//! The last two points form a simple clock-drift compensation between two
+//! unsynchronised sound cards (typically ±100 ppm ≈ one 2.67 ms frame every
+//! ~30 s). A future improvement is an adaptive resampler, which corrects drift
+//! without audible frame skips.
+//!
+//! All buffers are allocated up front: `push` and `pop` never allocate.
+
+/// Counters exposed for monitoring.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JitterStats {
+    pub received: u64,
+    /// Frames that arrived after their playout time.
+    pub late: u64,
+    /// Frames concealed because they never arrived in time.
+    pub lost: u64,
+    /// Times the buffer ran completely dry.
+    pub underruns: u64,
+    /// Frames discarded to bring latency back to target.
+    pub dropped: u64,
+    /// Times the buffer was reset because a packet was far outside the window.
+    pub resyncs: u64,
+}
+
+/// What `pop` produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopOutcome {
+    /// A real frame was played.
+    Played,
+    /// A synthetic frame (loss / underrun concealment) was produced.
+    Concealed,
+    /// Nothing received yet: silence.
+    Silent,
+}
+
+struct Slot {
+    seq: u32,
+    filled: bool,
+    data: Vec<f32>,
+}
+
+pub struct JitterBuffer {
+    frame_size: usize,
+    slots: Vec<Slot>,
+    target_depth: u32,
+    max_depth: u32,
+    /// Sequence number of the next frame to play.
+    next_seq: Option<u32>,
+    /// Highest sequence number received so far.
+    highest_seq: Option<u32>,
+    primed: bool,
+    last_frame: Vec<f32>,
+    conceal_gain: f32,
+    stats: JitterStats,
+}
+
+impl JitterBuffer {
+    /// `capacity` bounds the reorder window (in frames); `target_depth` is the
+    /// latency/robustness trade-off (each frame = 2.67 ms at 128 samples / 48 kHz).
+    pub fn new(frame_size: usize, capacity: usize, target_depth: u32) -> Self {
+        assert!(capacity >= 4, "capacity too small");
+        let slots = (0..capacity)
+            .map(|_| Slot {
+                seq: 0,
+                filled: false,
+                data: vec![0.0; frame_size],
+            })
+            .collect();
+        let mut jb = Self {
+            frame_size,
+            slots,
+            target_depth: 1,
+            max_depth: 1,
+            next_seq: None,
+            highest_seq: None,
+            primed: false,
+            last_frame: vec![0.0; frame_size],
+            conceal_gain: 0.0,
+            stats: JitterStats::default(),
+        };
+        jb.set_target_depth(target_depth);
+        jb
+    }
+
+    /// Changes the target depth. Overrun threshold is derived with some hysteresis
+    /// so that small jitter does not cause constant frame drops.
+    pub fn set_target_depth(&mut self, target: u32) {
+        let cap = self.slots.len() as u32;
+        self.target_depth = target.clamp(1, cap / 2);
+        let slack = self.target_depth.max(2);
+        self.max_depth = (self.target_depth + slack).min(cap - 1);
+    }
+
+    pub fn target_depth(&self) -> u32 {
+        self.target_depth
+    }
+
+    pub fn stats(&self) -> JitterStats {
+        self.stats
+    }
+
+    /// Number of frames between the playout cursor and the newest received frame.
+    pub fn depth(&self) -> u32 {
+        match (self.next_seq, self.highest_seq) {
+            (Some(next), Some(high)) => {
+                let d = high.wrapping_sub(next) as i32 + 1;
+                d.max(0) as u32
+            }
+            _ => 0,
+        }
+    }
+
+    /// Stores a received frame. `samples.len()` must equal the frame size.
+    pub fn push(&mut self, seq: u32, samples: &[f32]) {
+        debug_assert_eq!(samples.len(), self.frame_size);
+        self.stats.received += 1;
+        let cap = self.slots.len();
+
+        match self.next_seq {
+            None => self.reset_to(seq),
+            Some(next) => {
+                let offset = seq.wrapping_sub(next) as i32;
+                if offset < 0 {
+                    self.stats.late += 1;
+                    return;
+                }
+                if offset as usize >= cap {
+                    // Far outside the window (sender restarted, long outage...): start over.
+                    self.stats.resyncs += 1;
+                    self.reset_to(seq);
+                }
+            }
+        }
+
+        if self
+            .highest_seq
+            .is_none_or(|h| (seq.wrapping_sub(h) as i32) > 0)
+        {
+            self.highest_seq = Some(seq);
+        }
+
+        let slot = &mut self.slots[seq as usize % cap];
+        slot.seq = seq;
+        slot.filled = true;
+        slot.data.copy_from_slice(samples);
+    }
+
+    /// Produces the next frame into `out` (length = frame size).
+    pub fn pop(&mut self, out: &mut [f32]) -> PopOutcome {
+        debug_assert_eq!(out.len(), self.frame_size);
+        let Some(mut next) = self.next_seq else {
+            out.fill(0.0);
+            return PopOutcome::Silent;
+        };
+
+        if !self.primed {
+            if self.depth() >= self.target_depth {
+                self.primed = true;
+            } else {
+                self.conceal(out);
+                return PopOutcome::Silent;
+            }
+        }
+
+        // Overrun: discard the oldest frames to get back to target latency.
+        if self.depth() > self.max_depth {
+            while self.depth() > self.target_depth {
+                self.clear_slot(next);
+                next = next.wrapping_add(1);
+                self.next_seq = Some(next);
+                self.stats.dropped += 1;
+            }
+        }
+
+        if self.depth() == 0 {
+            // Nothing to play: conceal and wait until we are primed again.
+            self.primed = false;
+            self.stats.underruns += 1;
+            self.conceal(out);
+            return PopOutcome::Concealed;
+        }
+
+        let cap = self.slots.len();
+        let slot = &mut self.slots[next as usize % cap];
+        let outcome = if slot.filled && slot.seq == next {
+            out.copy_from_slice(&slot.data);
+            self.last_frame.copy_from_slice(&slot.data);
+            slot.filled = false;
+            self.conceal_gain = 1.0;
+            PopOutcome::Played
+        } else {
+            self.stats.lost += 1;
+            self.conceal(out);
+            PopOutcome::Concealed
+        };
+        self.next_seq = Some(next.wrapping_add(1));
+        outcome
+    }
+
+    /// Repeats the last good frame with a fast decay (≈ -6 dB per frame).
+    fn conceal(&mut self, out: &mut [f32]) {
+        self.conceal_gain *= 0.5;
+        let g = self.conceal_gain;
+        for (o, &s) in out.iter_mut().zip(&self.last_frame) {
+            *o = s * g;
+        }
+    }
+
+    fn clear_slot(&mut self, seq: u32) {
+        let cap = self.slots.len();
+        let slot = &mut self.slots[seq as usize % cap];
+        if slot.seq == seq {
+            slot.filled = false;
+        }
+    }
+
+    fn reset_to(&mut self, seq: u32) {
+        for s in &mut self.slots {
+            s.filled = false;
+        }
+        self.next_seq = Some(seq);
+        self.highest_seq = None;
+        self.primed = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: usize = 4;
+
+    fn frame(v: f32) -> [f32; N] {
+        [v; N]
+    }
+
+    fn jb(target: u32) -> JitterBuffer {
+        JitterBuffer::new(N, 16, target)
+    }
+
+    #[test]
+    fn waits_for_target_depth_before_playing() {
+        let mut b = jb(2);
+        let mut out = [0.0; N];
+        b.push(10, &frame(1.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Silent);
+        b.push(11, &frame(2.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(out, frame(1.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(out, frame(2.0));
+    }
+
+    #[test]
+    fn reorders_packets() {
+        let mut b = jb(3);
+        let mut out = [0.0; N];
+        b.push(0, &frame(0.0));
+        b.push(2, &frame(2.0));
+        b.push(1, &frame(1.0));
+        for expected in [0.0, 1.0, 2.0] {
+            assert_eq!(b.pop(&mut out), PopOutcome::Played);
+            assert_eq!(out, frame(expected));
+        }
+    }
+
+    #[test]
+    fn conceals_lost_frame_and_counts_late_arrival() {
+        let mut b = jb(1);
+        let mut out = [0.0; N];
+        b.push(0, &frame(1.0));
+        b.push(2, &frame(3.0)); // seq 1 lost
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(b.pop(&mut out), PopOutcome::Concealed);
+        assert_eq!(out, frame(0.5)); // last frame, decayed
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(out, frame(3.0));
+        b.push(1, &frame(2.0)); // arrives too late
+        let s = b.stats();
+        assert_eq!((s.lost, s.late), (1, 1));
+    }
+
+    #[test]
+    fn underrun_reprimes() {
+        let mut b = jb(2);
+        let mut out = [0.0; N];
+        b.push(0, &frame(1.0));
+        b.push(1, &frame(1.0));
+        b.pop(&mut out);
+        b.pop(&mut out);
+        assert_eq!(b.pop(&mut out), PopOutcome::Concealed);
+        assert_eq!(b.stats().underruns, 1);
+        b.push(2, &frame(1.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Silent); // re-priming
+        b.push(3, &frame(1.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+    }
+
+    #[test]
+    fn overrun_drops_back_to_target() {
+        let mut b = jb(2);
+        let mut out = [0.0; N];
+        for seq in 0..10 {
+            b.push(seq, &frame(seq as f32));
+        }
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        // Dropped down to 2 buffered frames (8, 9) before playing 8.
+        assert_eq!(out, frame(8.0));
+        assert_eq!(b.stats().dropped, 8);
+    }
+
+    #[test]
+    fn handles_sequence_wraparound_and_resync() {
+        let mut b = jb(1);
+        let mut out = [0.0; N];
+        b.push(u32::MAX, &frame(1.0));
+        b.push(0, &frame(2.0));
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(out, frame(2.0));
+        b.push(1_000, &frame(9.0)); // far ahead -> resync
+        assert_eq!(b.stats().resyncs, 1);
+        assert_eq!(b.pop(&mut out), PopOutcome::Played);
+        assert_eq!(out, frame(9.0));
+    }
+}

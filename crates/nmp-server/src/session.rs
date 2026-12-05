@@ -1,0 +1,143 @@
+//! State of one connected musician on the server.
+
+use crate::control::{ClientSnapshot, ClientUpdate};
+use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE};
+use nmp_core::codec::{decoder_for, AudioDecoder, CodecError};
+use nmp_core::dsp::{peak, to_dbfs};
+use nmp_core::jitter::JitterBuffer;
+use nmp_core::stats::JitterEstimator;
+use std::net::SocketAddr;
+use std::time::Instant;
+
+/// Peak meter decay per frame (~ -20 dB/s at 375 frames/s).
+const PEAK_DECAY: f32 = 0.994;
+
+pub struct ClientSession {
+    pub id: u16,
+    pub token: u32,
+    pub addr: SocketAddr,
+    pub name: String,
+    pub last_seen: Instant,
+    pub gain: f32,
+    pub muted: bool,
+    /// Include the client's own signal in its return mix (latency tests, or no local monitoring).
+    pub self_monitor: bool,
+    /// Last RTT reported by the client.
+    pub rtt_us: Option<u32>,
+    /// Sequence number of the next mix packet sent to this client.
+    pub tx_seq: u32,
+    /// Frame pulled from the jitter buffer for the current tick.
+    frame: Vec<f32>,
+    decoder: Box<dyn AudioDecoder>,
+    decode_buf: Vec<f32>,
+    jitter: JitterBuffer,
+    jitter_est: JitterEstimator,
+    peak: f32,
+}
+
+impl ClientSession {
+    pub fn new(
+        id: u16,
+        token: u32,
+        addr: SocketAddr,
+        name: &str,
+        self_monitor: bool,
+        jitter_target: u32,
+        jitter_capacity: usize,
+    ) -> Self {
+        Self {
+            id,
+            token,
+            addr,
+            name: name.to_owned(),
+            last_seen: Instant::now(),
+            gain: 1.0,
+            muted: false,
+            self_monitor,
+            rtt_us: None,
+            tx_seq: 0,
+            frame: vec![0.0; FRAME_SIZE],
+            decoder: decoder_for(nmp_core::codec::CodecId::Pcm16 as u8)
+                .expect("PCM16 always available"),
+            decode_buf: vec![0.0; FRAME_SIZE],
+            jitter: JitterBuffer::new(FRAME_SIZE, jitter_capacity, jitter_target),
+            jitter_est: JitterEstimator::default(),
+            peak: 0.0,
+        }
+    }
+
+    /// Handles an incoming audio packet: decode and store in the jitter buffer.
+    pub fn on_audio(
+        &mut self,
+        seq: u32,
+        codec: u8,
+        payload: &[u8],
+        arrival_us: u64,
+    ) -> Result<(), CodecError> {
+        if self.decoder.id() as u8 != codec {
+            // The client switched codec: swap the decoder (rare, allowed to allocate).
+            self.decoder = decoder_for(codec)?;
+        }
+        self.decoder.decode(payload, &mut self.decode_buf)?;
+        self.jitter.push(seq, &self.decode_buf);
+        self.jitter_est.update(seq, arrival_us, FRAME_DURATION_US);
+        Ok(())
+    }
+
+    /// Advances playout by one frame (called once per engine tick).
+    pub fn pull_frame(&mut self) {
+        self.jitter.pop(&mut self.frame);
+        self.peak = (self.peak * PEAK_DECAY).max(peak(&self.frame));
+    }
+
+    /// Current frame for the mixer.
+    pub fn frame(&self) -> &[f32] {
+        &self.frame
+    }
+
+    /// Gain actually applied in the mix (0 when muted).
+    pub fn effective_gain(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.gain
+        }
+    }
+
+    pub fn apply(&mut self, update: ClientUpdate) {
+        if let Some(g) = update.gain.filter(|g| g.is_finite()) {
+            self.gain = g.clamp(0.0, 2.0);
+        }
+        if let Some(m) = update.muted {
+            self.muted = m;
+        }
+        if let Some(s) = update.self_monitor {
+            self.self_monitor = s;
+        }
+        if let Some(t) = update.jitter_target {
+            self.jitter.set_target_depth(t);
+        }
+    }
+
+    pub fn snapshot(&self) -> ClientSnapshot {
+        let s = self.jitter.stats();
+        ClientSnapshot {
+            id: self.id,
+            name: self.name.clone(),
+            addr: self.addr.to_string(),
+            gain: self.gain,
+            muted: self.muted,
+            self_monitor: self.self_monitor,
+            rtt_ms: self.rtt_us.map(|us| us as f64 / 1000.0),
+            jitter_ms: self.jitter_est.jitter_us() / 1000.0,
+            jb_depth: self.jitter.depth(),
+            jb_target: self.jitter.target_depth(),
+            received: s.received,
+            lost: s.lost,
+            late: s.late,
+            underruns: s.underruns,
+            dropped: s.dropped,
+            level_dbfs: to_dbfs(self.peak),
+        }
+    }
+}

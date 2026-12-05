@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/nmp-core", "crates/nmp-server", "crates/nmp-client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+nmp-core = { path = "crates/nmp-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+# Max optimisations: the audio path is sensitive to per-frame CPU cost.
+opt-level = 3
+lto = "thin"
+codegen-units = 1

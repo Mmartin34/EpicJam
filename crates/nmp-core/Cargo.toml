@@ -1,0 +1,9 @@
+[package]
+name = "nmp-core"
+description = "Shared building blocks: wire protocol, codec, jitter buffer, metronome, DSP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }

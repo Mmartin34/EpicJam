@@ -1,0 +1,81 @@
+# EpicJam
+
+Low-latency **networked music performance**: rehearse with your band, everyone from
+home, over a regular internet connection.
+
+* **Server** (Rust, Docker): receives every musician over UDP, mixes, sends each one
+  a personal *N−1* mix with an integrated metronome, and serves a web control panel.
+* **Client** (Rust, Windows / macOS / Linux): captures your instrument, plays back
+  the mix. Includes a headless latency probe.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, latency budget and
+trade-offs.
+
+## Quick start
+
+### Server (Docker)
+
+```sh
+docker compose up -d --build
+```
+
+* Audio: UDP port `7400` must be reachable from the musicians (open it on the
+  server firewall).
+* Web panel: http://localhost:8080 (bound to localhost on purpose, no auth yet;
+  use `ssh -L 8080:localhost:8080 your-server` from your laptop).
+
+Configuration via environment variables (see `docker-compose.yml`):
+`NMP_AUDIO_BIND`, `NMP_HTTP_BIND`, `NMP_JITTER_FRAMES`, `NMP_MAX_CLIENTS`,
+`NMP_CLIENT_TIMEOUT_SECS`, `RUST_LOG`.
+
+Without Docker: `cargo run --release -p nmp-server -- --help`.
+
+### Client
+
+Build (Linux needs `libasound2-dev` and `pkg-config`):
+
+```sh
+cargo build --release -p nmp-client
+```
+
+```sh
+# List audio devices
+nmp-client devices
+
+# Measure network + server latency (no sound card needed)
+nmp-client probe --server jam.example.com:7400
+
+# Play
+nmp-client run --server jam.example.com:7400 --name Alice \
+  --input-device "Scarlett" --input-channel 0 --buffer 128 --jitter-frames 2
+```
+
+Useful `run` options: `--test-tone` (send a 440 Hz tone instead of the input),
+`--local-monitor 0.8` (software monitoring if your interface has no direct
+monitoring), `--self-monitor` (hear yourself back from the server).
+
+Tips: use Ethernet rather than Wi-Fi, headphones rather than speakers, and an audio
+interface rather than the built-in sound card. If you hear crackles, raise
+`--jitter-frames` (network) or `--buffer` (sound card).
+
+## Development
+
+```sh
+cargo test --workspace                                # unit + loopback integration tests
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+Layout:
+
+```
+crates/
+  nmp-core/     pure building blocks (protocol, codec, jitter buffer, metronome, DSP)
+  nmp-server/   real-time engine, mixer, control plane, web panel (web/index.html)
+  nmp-client/   cpal audio I/O, networking, latency probe
+docs/           architecture
+```
+
+## License
+
+MIT

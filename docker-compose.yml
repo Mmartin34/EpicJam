@@ -1,0 +1,19 @@
+services:
+  nmp-server:
+    build: .
+    image: epicjam/nmp-server:latest
+    restart: unless-stopped
+    environment:
+      NMP_AUDIO_BIND: "0.0.0.0:7400"
+      NMP_HTTP_BIND: "0.0.0.0:8080"
+      NMP_JITTER_FRAMES: "2"
+      NMP_MAX_CLIENTS: "16"
+      RUST_LOG: "info"
+    ports:
+      - "7400:7400/udp"
+      # The web panel has no authentication yet: keep it on localhost and reach it
+      # through an SSH tunnel or an authenticating reverse proxy.
+      - "127.0.0.1:8080:8080/tcp"
+    # Lower latency on a Linux host: skip Docker's NAT layer entirely.
+    # Uncomment and remove the `ports:` section above (not supported on Docker Desktop).
+    # network_mode: host
