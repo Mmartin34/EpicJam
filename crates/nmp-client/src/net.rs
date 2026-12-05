@@ -6,9 +6,10 @@
 
 use anyhow::{bail, Context, Result};
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
+use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioDecoder, AudioEncoder, Pcm16};
 use nmp_core::jitter::JitterBuffer;
-use nmp_core::protocol::{Packet, RejectReason, MAX_PACKET_SIZE};
+use nmp_core::protocol::{with_default_port, Packet, RejectReason, MAX_PACKET_SIZE};
 use std::io::ErrorKind;
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -37,6 +38,8 @@ pub struct NetStats {
     pub rx_packets: AtomicU64,
     /// `now_us()` of the last mix packet received (meaningful once `rx_packets > 0`).
     pub last_rx_us: AtomicU64,
+    /// The server currently sends a stereo mix (else mono, duplicated on both sides).
+    pub stereo: AtomicBool,
 }
 
 /// An accepted session with the server.
@@ -47,12 +50,29 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Resolves `server`, sends Hello until a Welcome (or Reject) arrives, or `timeout` expires.
-    pub fn connect(server: &str, name: &str, flags: u8, timeout: Duration) -> Result<Self> {
-        let addr = server
+    /// Resolves `server` and joins as user `name`:
+    /// `Hello` -> `Challenge` -> `Auth` (HMAC of the nonce with the password-derived
+    /// key; the password never leaves this machine) -> `Welcome` or `Reject`.
+    /// Retries until `timeout`.
+    pub fn connect(
+        server: &str,
+        name: &str,
+        password: &str,
+        flags: u8,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let server = &with_default_port(server);
+        let addrs: Vec<_> = server
             .to_socket_addrs()
             .with_context(|| format!("cannot resolve {server}"))?
-            .next()
+            .collect();
+        // Prefer IPv4: the server binds 0.0.0.0 by default, while names such as
+        // "localhost" often resolve to IPv6 first.
+        let addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
             .with_context(|| format!("no address for {server}"))?;
         let bind = if addr.is_ipv4() {
             "0.0.0.0:0"
@@ -66,8 +86,11 @@ impl Connection {
         let mut hello = Vec::new();
         Packet::Hello { flags, name }.encode(&mut hello)?;
         let mut buf = [0u8; 2048];
+        let mut auth = Vec::new();
+        // Argon2 is deliberately slow: derive once per salt, not per retry.
+        let mut key: Option<([u8; auth::SALT_LEN], auth::Key)> = None;
         let deadline = Instant::now() + timeout;
-        info!(%addr, "connecting");
+        info!(%addr, user = name, "connecting");
         while Instant::now() < deadline {
             let _ = socket.send(&hello);
             let len = match socket.recv(&mut buf) {
@@ -76,30 +99,65 @@ impl Connection {
                 Err(_) => continue,
             };
             match Packet::decode(&buf[..len]) {
-                Ok(Packet::Welcome {
-                    token,
-                    client_id,
-                    sample_rate,
-                    frame_size,
-                }) => {
-                    if sample_rate != SAMPLE_RATE || frame_size as usize != FRAME_SIZE {
-                        bail!("server audio format {sample_rate} Hz / {frame_size} samples is incompatible");
+                Ok(Packet::Challenge { salt, nonce }) => {
+                    let k = match key {
+                        Some((s, k)) if s == salt => k,
+                        _ => {
+                            let k = auth::derive_key(password, &salt);
+                            key = Some((salt, k));
+                            k
+                        }
+                    };
+                    let mac = auth::challenge_response(&k, &nonce);
+                    Packet::Auth { nonce, mac }.encode(&mut auth)?;
+                    let _ = socket.send(&auth);
+                    // Wait for the verdict before sending a new Hello.
+                    if let Ok(len) = socket.recv(&mut buf) {
+                        if let Some(conn) = Self::verdict(&buf[..len], &socket)? {
+                            return Ok(conn);
+                        }
                     }
-                    info!(client_id, "connected");
-                    return Ok(Self {
-                        socket,
-                        token,
-                        client_id,
-                    });
                 }
-                Ok(Packet::Reject { reason }) => match reason {
-                    RejectReason::ServerFull => bail!("server is full"),
-                    RejectReason::Unknown => bail!("server rejected the connection"),
-                },
+                Ok(Packet::Welcome { .. }) | Ok(Packet::Reject { .. }) => {
+                    if let Some(conn) = Self::verdict(&buf[..len], &socket)? {
+                        return Ok(conn);
+                    }
+                }
                 _ => {}
             }
         }
-        bail!("no answer from {server} (is the server running and UDP port reachable?)")
+        bail!(
+            "no answer from {server} (is the server running, its UDP port reachable, and the \
+             same EpicJam version?)"
+        )
+    }
+
+    /// Interprets a Welcome/Reject; `Ok(None)` for any other packet.
+    fn verdict(packet: &[u8], socket: &UdpSocket) -> Result<Option<Self>> {
+        match Packet::decode(packet) {
+            Ok(Packet::Welcome {
+                token,
+                client_id,
+                sample_rate,
+                frame_size,
+            }) => {
+                if sample_rate != SAMPLE_RATE || frame_size as usize != FRAME_SIZE {
+                    bail!("server audio format {sample_rate} Hz / {frame_size} samples is incompatible");
+                }
+                info!(client_id, "connected");
+                Ok(Some(Self {
+                    socket: socket.try_clone()?,
+                    token,
+                    client_id,
+                }))
+            }
+            Ok(Packet::Reject { reason }) => match reason {
+                RejectReason::ServerFull => bail!("server is full"),
+                RejectReason::BadCredentials => bail!("wrong user name or password"),
+                RejectReason::Unknown => bail!("server rejected the connection"),
+            },
+            _ => Ok(None),
+        }
     }
 
     /// Independent handle on the same socket (for another thread).
@@ -162,6 +220,8 @@ impl AudioSender {
 
 /// Destination of decoded mix frames (Open/Closed: playback and probe plug in here).
 pub trait FrameSink: Send + 'static {
+    /// `samples` is one interleaved stereo frame (`2 * FRAME_SIZE`): mono mixes are
+    /// duplicated on both sides, so sinks never care what the server sent.
     fn on_frame(&mut self, seq: u32, samples: &[f32]);
 }
 
@@ -188,7 +248,8 @@ pub fn spawn_receiver<S: FrameSink>(
         .name("nmp-net-rx".into())
         .spawn(move || {
             let mut buf = [0u8; 2048];
-            let mut frame = vec![0.0f32; FRAME_SIZE];
+            let mut frame = vec![0.0f32; 2 * FRAME_SIZE];
+            let mut mono = vec![0.0f32; FRAME_SIZE];
             let mut decoder: Box<dyn AudioDecoder> = Box::new(Pcm16);
             while !shutdown.load(Ordering::Relaxed) {
                 let len = match socket.recv(&mut buf) {
@@ -226,7 +287,18 @@ pub fn spawn_receiver<S: FrameSink>(
                                 }
                             }
                         }
-                        if decoder.decode(payload, &mut frame).is_ok() {
+                        let stereo = decoder.channels() == 2;
+                        let ok = if stereo {
+                            decoder.decode(payload, &mut frame).is_ok()
+                        } else {
+                            let ok = decoder.decode(payload, &mut mono).is_ok();
+                            for (lr, &s) in frame.as_chunks_mut::<2>().0.iter_mut().zip(&mono) {
+                                *lr = [s, s];
+                            }
+                            ok
+                        };
+                        if ok {
+                            stats.stereo.store(stereo, Ordering::Relaxed);
                             sink.on_frame(seq, &frame);
                         }
                     }

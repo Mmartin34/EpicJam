@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EpicJam · users</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <h1>Epic<span>Jam</span></h1>
+  <span class="pill">Users</span>
+  <span class="spacer"></span>
+  <div class="actions"><a href="/"><button>← Control room</button></a></div>
+</header>
+<main class="bento">
+  <section class="card s8">
+    <div class="label">Accounts <span class="hint">admins manage users · every user can control the mixer</span></div>
+    <div class="list" id="users"></div>
+    <div class="error" id="list-err"></div>
+  </section>
+  <section class="card s4">
+    <div class="label">New user</div>
+    <form id="create">
+      <div class="field"><label for="nu">User name</label><input type="text" id="nu" required maxlength="32" pattern="[A-Za-z0-9._\-]+" title="letters, digits, . _ -"></div>
+      <div class="field"><label for="np">Password (8+ chars)</label><input type="password" id="np" required minlength="8" autocomplete="new-password"></div>
+      <label class="row-gap" style="margin-bottom:14px"><input type="checkbox" id="na"> Admin</label>
+      <div class="error" id="create-err"></div>
+      <button class="primary">Create</button>
+    </form>
+  </section>
+</main>
+<script>
+'use strict';
+// User names come from the server: always inserted with textContent.
+const $ = (id) => document.getElementById(id);
+async function api(method, path, body) {
+  const res = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 401) { location.href = '/login'; throw new Error('login required'); }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  return [201, 202, 204].includes(res.status) ? null : res.json();
+}
+let me = null;
+
+async function load() {
+  me = me || await api('GET', '/api/me');
+  const users = await api('GET', '/api/users');
+  $('users').replaceChildren(...users.map((u) => {
+    const row = document.createElement('div');
+    row.className = 'item';
+    const name = Object.assign(document.createElement('b'), { className: 'grow', textContent: u.username + (u.username === me.username ? ' (you)' : '') });
+    const tag = Object.assign(document.createElement('span'), { className: 'tag' + (u.admin ? ' admin' : ''), textContent: u.admin ? 'admin' : 'musician' });
+    const role = Object.assign(document.createElement('button'), { textContent: u.admin ? 'Remove admin' : 'Make admin' });
+    role.onclick = () => act(() => api('PUT', `/api/users/${encodeURIComponent(u.username)}`, { admin: !u.admin }));
+    const pw = Object.assign(document.createElement('button'), { textContent: 'Set password' });
+    pw.onclick = () => {
+      const p = prompt(`New password for ${u.username} (8+ characters):`);
+      if (p) act(() => api('PUT', `/api/users/${encodeURIComponent(u.username)}`, { password: p }));
+    };
+    const del = Object.assign(document.createElement('button'), { className: 'danger', textContent: 'Delete' });
+    del.onclick = () => confirm(`Delete user ${u.username}? They are disconnected immediately.`) &&
+      act(() => api('DELETE', `/api/users/${encodeURIComponent(u.username)}`));
+    row.append(name, tag, role, pw, del);
+    return row;
+  }));
+}
+
+async function act(fn) {
+  $('list-err').textContent = '';
+  try { await fn(); } catch (e) { $('list-err').textContent = e.message; }
+  // Changing your own role or password ends your session (redirect to login).
+  load().catch(() => {});
+}
+
+$('create').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('create-err').textContent = '';
+  try {
+    await api('POST', '/api/users', { username: $('nu').value.trim(), password: $('np').value, admin: $('na').checked });
+    e.target.reset();
+    load();
+  } catch (err) { $('create-err').textContent = err.message; }
+});
+
+load().catch((e) => { $('list-err').textContent = e.message; });
+</script>
+</body>
+</html>

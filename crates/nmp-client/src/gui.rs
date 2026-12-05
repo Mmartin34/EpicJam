@@ -1,4 +1,6 @@
-//! Native desktop UI (egui/eframe).
+//! Native desktop UI (egui/eframe), "dark bento" style: rounded cards of different
+//! sizes on a near-black canvas, big tabular numbers, one accent colour. The palette
+//! matches the server web panel (`crates/nmp-server/web/index.html`).
 //!
 //! The UI thread never touches audio samples: it writes live settings into
 //! [`AudioControls`] atomics, reads meters/counters, and owns the [`Session`]
@@ -9,10 +11,12 @@ use crate::audio::{self, AudioControls, AudioOptions, DeviceInfo, DeviceList};
 use crate::net::Connection;
 use crate::session::{Session, SessionStatus};
 use anyhow::{anyhow, Result};
-use eframe::egui::{self, Color32, RichText};
-use nmp_core::audio::FRAME_DURATION_MS;
+use eframe::egui::{
+    self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
+};
+use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
 use nmp_core::dsp::to_dbfs;
-use nmp_core::protocol::FLAG_SELF_MONITOR;
+use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_SELF_MONITOR};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -25,8 +29,34 @@ const LIVE_REFRESH: Duration = Duration::from_millis(50);
 const METER_DECAY: f32 = 0.85;
 /// No mix packet for this long means the link is down (server gone, kicked...).
 const LINK_LOST_AFTER: Duration = Duration::from_secs(1);
-const BUFFER_CHOICES: [u32; 5] = [0, 64, 128, 256, 512];
+const BUFFER_CHOICES: [u32; 6] = [0, 32, 64, 128, 256, 512];
 const MAX_JITTER_FRAMES: u32 = 32;
+
+mod palette {
+    use eframe::egui::Color32;
+    pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x10);
+    pub const CARD: Color32 = Color32::from_rgb(0x14, 0x17, 0x1c);
+    pub const CARD_2: Color32 = Color32::from_rgb(0x19, 0x1d, 0x23);
+    pub const HOVER: Color32 = Color32::from_rgb(0x22, 0x27, 0x31);
+    pub const INSET: Color32 = Color32::from_rgb(0x0c, 0x0e, 0x12);
+    pub const LINE: Color32 = Color32::from_rgb(0x23, 0x27, 0x2f);
+    pub const FG: Color32 = Color32::from_rgb(0xe8, 0xea, 0xed);
+    pub const MUTED: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa1);
+    pub const DIM: Color32 = Color32::from_rgb(0x5b, 0x62, 0x70);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x8b, 0x7c, 0xff);
+    pub const OK: Color32 = Color32::from_rgb(0x3e, 0xcf, 0x8e);
+    pub const WARN: Color32 = Color32::from_rgb(0xf5, 0xa6, 0x23);
+    pub const BAD: Color32 = Color32::from_rgb(0xff, 0x5c, 0x5c);
+}
+use palette::*;
+
+/// Gap between bento cards and card inner padding.
+const GAP: f32 = 12.0;
+const PAD: i8 = 16;
+/// Below this width per card, a bento row stacks its cards vertically.
+const MIN_CARD_WIDTH: f32 = 330.0;
+/// Same for small stat tiles, which stay side by side much longer.
+const MIN_TILE_WIDTH: f32 = 170.0;
 
 /// Persisted user settings (restored at next launch).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +64,8 @@ const MAX_JITTER_FRAMES: u32 = 32;
 struct Settings {
     server: String,
     name: String,
+    /// Audio host ("ASIO", "WASAPI", ...); `None` = automatic (ASIO when available).
+    host: Option<String>,
     /// `None` = system default device.
     input_device: Option<String>,
     output_device: Option<String>,
@@ -41,23 +73,30 @@ struct Settings {
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
     jitter_frames: u32,
+    /// Grow the jitter buffer after underruns, shrink back to `jitter_frames` when stable.
+    auto_jitter: bool,
     input_gain: f32,
     monitor_gain: f32,
+    /// Headphones level (linear).
+    output_gain: f32,
     self_monitor: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            server: "127.0.0.1:7400".into(),
+            server: format!("127.0.0.1:{DEFAULT_AUDIO_PORT}"),
             name: "musician".into(),
+            host: None,
             input_device: None,
             output_device: None,
             input_channel: 0,
             buffer: 128,
             jitter_frames: 2,
+            auto_jitter: true,
             input_gain: 1.0,
             monitor_gain: 0.0,
+            output_gain: 1.0,
             self_monitor: false,
         }
     }
@@ -71,6 +110,10 @@ enum State {
 
 pub struct ClientApp {
     settings: Settings,
+    /// Never persisted: typed at each launch.
+    password: String,
+    hosts: Vec<String>,
+    preferred_host: String,
     devices: DeviceList,
     controls: Arc<AudioControls>,
     test_tone: bool,
@@ -85,20 +128,61 @@ pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EpicJam")
-            .with_inner_size([460.0, 720.0])
-            .with_min_inner_size([400.0, 520.0]),
+            .with_inner_size([880.0, 720.0])
+            .with_min_inner_size([420.0, 480.0]),
+        // Only user settings are persisted, not window geometry: a saved minimized or
+        // off-screen position would make the window reopen invisibly.
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
-        "EpicJam",
+        // Storage name (settings file location). eframe still *loads* window geometry
+        // saved by older builds, so this name must never have stored any.
+        "epicjam-client",
         options,
         Box::new(|cc| Ok(Box::new(ClientApp::new(cc)))),
     )
     .map_err(|e| anyhow!("GUI error: {e}"))
 }
 
+/// Dark bento theme applied to every egui widget.
+fn apply_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.panel_fill = BG;
+        v.window_fill = CARD;
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.extreme_bg_color = INSET;
+        v.selection.bg_fill = ACCENT;
+        v.selection.stroke = Stroke::new(1.0, FG);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, FG);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        let radius = CornerRadius::same(8);
+        for (w, fill) in [
+            (&mut v.widgets.inactive, CARD_2),
+            (&mut v.widgets.hovered, HOVER),
+            (&mut v.widgets.active, HOVER),
+            (&mut v.widgets.open, HOVER),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0, LINE);
+            w.corner_radius = radius;
+            w.fg_stroke = Stroke::new(1.0, FG);
+        }
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x34, 0x3a, 0x45));
+        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(12.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        s.spacing.slider_width = 170.0;
+    });
+}
+
 impl ClientApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_style(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
@@ -108,8 +192,12 @@ impl ClientApp {
             settings.monitor_gain,
             false,
         ));
+        controls.set_output_gain(settings.output_gain);
         let mut app = Self {
             settings,
+            password: String::new(),
+            hosts: audio::host_names(),
+            preferred_host: audio::preferred_host(),
             devices: DeviceList::default(),
             controls,
             test_tone: false,
@@ -122,9 +210,30 @@ impl ClientApp {
         app
     }
 
+    /// Host actually used: the user's choice, or ASIO/platform default when automatic.
+    fn effective_host(&self) -> String {
+        self.settings
+            .host
+            .clone()
+            .unwrap_or_else(|| self.preferred_host.clone())
+    }
+
     fn refresh_devices(&mut self) {
-        match audio::enumerate_devices() {
-            Ok(list) => self.devices = list,
+        match audio::enumerate_devices(Some(&self.effective_host())) {
+            Ok(list) => {
+                // Forget selections that do not exist on this host anymore.
+                let keep = |sel: &mut Option<String>, list: &[DeviceInfo]| {
+                    if sel
+                        .as_ref()
+                        .is_some_and(|n| !list.iter().any(|d| &d.name == n))
+                    {
+                        *sel = None;
+                    }
+                };
+                keep(&mut self.settings.input_device, &list.inputs);
+                keep(&mut self.settings.output_device, &list.outputs);
+                self.devices = list;
+            }
             Err(e) => self.error = Some(format!("Cannot list audio devices: {e}")),
         }
     }
@@ -134,6 +243,7 @@ impl ClientApp {
         let (tx, rx) = mpsc::channel();
         let server = self.settings.server.trim().to_owned();
         let name = self.settings.name.trim().to_owned();
+        let password = self.password.clone();
         let flags = if self.settings.self_monitor {
             FLAG_SELF_MONITOR
         } else {
@@ -141,7 +251,13 @@ impl ClientApp {
         };
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Connection::connect(&server, &name, flags, CONNECT_TIMEOUT));
+            let _ = tx.send(Connection::connect(
+                &server,
+                &name,
+                &password,
+                flags,
+                CONNECT_TIMEOUT,
+            ));
             ctx.request_repaint();
         });
         self.state = State::Connecting(rx);
@@ -163,6 +279,7 @@ impl ClientApp {
                 &self.audio_options(),
                 self.controls.clone(),
                 self.settings.jitter_frames,
+                self.settings.auto_jitter,
             )
         }) {
             Ok(session) => State::Connected(Box::new(session)),
@@ -175,6 +292,7 @@ impl ClientApp {
 
     fn audio_options(&self) -> AudioOptions {
         AudioOptions {
+            host: Some(self.effective_host()),
             input_device: self.settings.input_device.clone(),
             output_device: self.settings.output_device.clone(),
             input_channel: self.settings.input_channel,
@@ -183,8 +301,10 @@ impl ClientApp {
     }
 
     fn selected_input(&self) -> Option<&DeviceInfo> {
-        let name = self.settings.input_device.as_ref()?;
-        self.devices.inputs.iter().find(|d| &d.name == name)
+        match &self.settings.input_device {
+            Some(name) => self.devices.inputs.iter().find(|d| &d.name == name),
+            None => self.devices.inputs.first(),
+        }
     }
 
     fn update_meters(&mut self) {
@@ -192,70 +312,158 @@ impl ClientApp {
         self.output_meter = (self.output_meter * METER_DECAY).max(self.controls.take_output_peak());
     }
 
-    fn session_ui(&mut self, ui: &mut egui::Ui) {
+    fn session(&self) -> Option<&Session> {
+        match &self.state {
+            State::Connected(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    // ---------- Cards ----------
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Epic").size(22.0).strong().color(FG));
+            ui.add_space(-8.0);
+            ui.label(RichText::new("Jam").size(22.0).strong().color(ACCENT));
+            ui.add_space(8.0);
+            let (text, color) = match self.state {
+                State::Idle => ("offline", DIM),
+                State::Connecting(_) => ("connecting", WARN),
+                State::Connected(_) => ("live", OK),
+            };
+            pill(ui, text, color);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let host = self.effective_host();
+                let auto = if self.settings.host.is_none() {
+                    " (auto)"
+                } else {
+                    ""
+                };
+                ui.label(
+                    RichText::new(format!("{host}{auto} · {} kHz network", SAMPLE_RATE / 1000))
+                        .color(MUTED)
+                        .size(12.0),
+                );
+            });
+        });
+        ui.add_space(GAP);
+    }
+
+    fn session_card(&mut self, ui: &mut Ui) {
+        label(ui, "Session");
         let idle = matches!(self.state, State::Idle);
+        let mut submit = false;
         ui.add_enabled_ui(idle, |ui| {
             egui::Grid::new("session")
                 .num_columns(2)
-                .spacing([12.0, 6.0])
+                .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Server");
+                    ui.label(RichText::new("Server").color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.server)
-                            .hint_text("host:7400"),
+                            .hint_text(format!("host or host:{DEFAULT_AUDIO_PORT}"))
+                            .desired_width(f32::INFINITY),
                     );
                     ui.end_row();
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.settings.name);
+                    ui.label(RichText::new("User").color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.name)
+                            .desired_width(f32::INFINITY),
+                    );
                     ui.end_row();
-                    ui.label("");
-                    ui.checkbox(
-                        &mut self.settings.self_monitor,
-                        "Hear myself from the server",
-                    )
-                    .on_hover_text("Adds your own delayed signal to your mix (for tests).");
+                    ui.label(RichText::new("Password").color(MUTED));
+                    let pw = ui.add(
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    // Enter in the password field connects.
+                    if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
                     ui.end_row();
                 });
+            ui.checkbox(
+                &mut self.settings.self_monitor,
+                "Hear myself from the server",
+            )
+            .on_hover_text("Adds your own delayed signal to your mix (for tests).");
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let ctx = ui.ctx().clone();
         match &self.state {
             State::Idle => {
-                if ui
-                    .add_sized([120.0, 28.0], egui::Button::new("Connect"))
-                    .clicked()
-                {
+                if accent_button(ui, "Connect").clicked() || submit {
                     self.connect(&ctx);
                 }
             }
             State::Connecting(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Connecting...");
+                    ui.label(RichText::new("Connecting...").color(MUTED));
                     if ui.button("Cancel").clicked() {
                         self.state = State::Idle;
                     }
                 });
             }
-            State::Connected(_) => {
+            State::Connected(session) => {
+                let s = session.status();
                 if ui
-                    .add_sized([120.0, 28.0], egui::Button::new("Disconnect"))
+                    .add_sized([140.0, 32.0], egui::Button::new("Disconnect"))
                     .clicked()
                 {
                     self.state = State::Idle;
                 }
+                ui.label(
+                    RichText::new(format!(
+                        "Connected as #{} · packets sent {} / received {}",
+                        s.client_id, s.tx_packets, s.rx_packets
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
             }
+        }
+        if let Some(err) = &self.error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).color(BAD));
         }
     }
 
-    fn devices_ui(&mut self, ui: &mut egui::Ui) {
+    fn audio_card(&mut self, ui: &mut Ui) {
+        label(ui, "Audio interface");
         let idle = matches!(self.state, State::Idle);
+        let mut host_changed = false;
         ui.add_enabled_ui(idle, |ui| {
             egui::Grid::new("devices")
                 .num_columns(2)
-                .spacing([12.0, 6.0])
+                .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Input");
+                    ui.label(RichText::new("Driver").color(MUTED));
+                    let auto = format!("Auto ({})", self.preferred_host);
+                    let shown = self.settings.host.clone().unwrap_or(auto.clone());
+                    egui::ComboBox::from_id_salt("host")
+                        .width(220.0)
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            host_changed |= ui
+                                .selectable_value(&mut self.settings.host, None, auto)
+                                .changed();
+                            for h in &self.hosts {
+                                host_changed |= ui
+                                    .selectable_value(&mut self.settings.host, Some(h.clone()), h)
+                                    .changed();
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "ASIO = audio interface driver, lowest latency (Windows). \
+                             WASAPI shared mode works with any device but uses 10 ms blocks.",
+                        );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Input").color(MUTED));
                     device_combo(
                         ui,
                         "input",
@@ -264,7 +472,7 @@ impl ClientApp {
                     );
                     ui.end_row();
 
-                    ui.label("Input channel");
+                    ui.label(RichText::new("Channel").color(MUTED));
                     let channels = self.selected_input().map_or(2, |d| d.channels.max(1));
                     self.settings.input_channel =
                         self.settings.input_channel.min(channels as usize - 1);
@@ -274,17 +482,22 @@ impl ClientApp {
                     self.settings.input_channel = shown - 1;
                     ui.end_row();
 
-                    ui.label("Output");
-                    device_combo(
-                        ui,
-                        "output",
-                        &mut self.settings.output_device,
-                        &self.devices.outputs,
-                    );
+                    ui.label(RichText::new("Output").color(MUTED));
+                    if audio::is_single_driver_host(&self.effective_host()) {
+                        ui.label(RichText::new("Same ASIO driver as input").color(DIM));
+                    } else {
+                        device_combo(
+                            ui,
+                            "output",
+                            &mut self.settings.output_device,
+                            &self.devices.outputs,
+                        );
+                    }
                     ui.end_row();
 
-                    ui.label("Device buffer");
+                    ui.label(RichText::new("Buffer").color(MUTED));
                     egui::ComboBox::from_id_salt("buffer")
+                        .width(220.0)
                         .selected_text(buffer_label(self.settings.buffer))
                         .show_ui(ui, |ui| {
                             for b in BUFFER_CHOICES {
@@ -299,32 +512,61 @@ impl ClientApp {
                 self.refresh_devices();
             }
         });
+        if host_changed {
+            self.refresh_devices();
+        }
+        if let Some(info) = self.session().and_then(Session::stream_info) {
+            ui.add_space(4.0);
+            let rates = if info.input_rate == info.output_rate {
+                format!("{:.1} kHz", info.input_rate as f64 / 1000.0)
+            } else {
+                format!(
+                    "in {:.1} / out {:.1} kHz",
+                    info.input_rate as f64 / 1000.0,
+                    info.output_rate as f64 / 1000.0
+                )
+            };
+            let (text, color) = if info.resampling() {
+                (
+                    format!("{} · {rates}, resampled to 48 kHz", info.host),
+                    WARN,
+                )
+            } else {
+                (format!("{} · {rates} native", info.host), OK)
+            };
+            ui.label(RichText::new(text).color(color).size(12.0));
+        }
     }
 
-    fn mix_ui(&mut self, ui: &mut egui::Ui) {
+    fn levels_card(&mut self, ui: &mut Ui) {
+        label(ui, "Levels & monitoring");
+        ui.spacing_mut().slider_width = (ui.available_width() - 240.0).clamp(80.0, 220.0);
         egui::Grid::new("mix")
             .num_columns(2)
-            .spacing([12.0, 6.0])
+            .spacing([12.0, 10.0])
             .show(ui, |ui| {
-                ui.label("Input gain");
+                ui.label(RichText::new("Input gain").color(MUTED));
                 if ui
-                    .add(egui::Slider::new(&mut self.settings.input_gain, 0.0..=4.0))
+                    .add(
+                        egui::Slider::new(&mut self.settings.input_gain, 0.0..=4.0)
+                            .trailing_fill(true),
+                    )
                     .changed()
                 {
                     self.controls.set_input_gain(self.settings.input_gain);
                 }
                 ui.end_row();
 
-                ui.label("Input level");
+                ui.label(RichText::new("Sent to band").color(MUTED));
                 meter(ui, self.input_meter);
                 ui.end_row();
 
-                ui.label("Local monitor");
+                ui.label(RichText::new("Local monitor").color(MUTED));
                 if ui
-                    .add(egui::Slider::new(
-                        &mut self.settings.monitor_gain,
-                        0.0..=1.5,
-                    ))
+                    .add(
+                        egui::Slider::new(&mut self.settings.monitor_gain, 0.0..=1.5)
+                            .trailing_fill(true),
+                    )
                     .on_hover_text(
                         "Hear yourself locally without network delay. Prefer your \
                          interface's direct monitoring if it has one (0 here).",
@@ -335,142 +577,195 @@ impl ClientApp {
                 }
                 ui.end_row();
 
-                ui.label("Headphones level");
+                ui.label(RichText::new("Output").color(MUTED));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.output_gain, 0.0..=2.0)
+                            .trailing_fill(true),
+                    )
+                    .on_hover_text("Headphones level: the band's mix and your local monitor.")
+                    .changed()
+                {
+                    self.controls.set_output_gain(self.settings.output_gain);
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Headphones").color(MUTED));
                 meter(ui, self.output_meter);
                 ui.end_row();
 
-                ui.label("Jitter buffer");
+                ui.label(RichText::new("Jitter buffer").color(MUTED));
                 ui.horizontal(|ui| {
-                    let changed = ui
+                    let mut changed = ui
                         .add(
                             egui::DragValue::new(&mut self.settings.jitter_frames)
                                 .range(1..=MAX_JITTER_FRAMES)
                                 .suffix(" frames"),
                         )
-                        .on_hover_text("Raise it if you hear clicks or dropouts.")
+                        .on_hover_text(
+                            "Raise it if you hear clicks or dropouts. In Auto mode: the minimum.",
+                        )
                         .changed();
-                    ui.weak(format!(
-                        "{:.1} ms",
-                        self.settings.jitter_frames as f64 * FRAME_DURATION_MS
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} ms",
+                            self.settings.jitter_frames as f64 * FRAME_DURATION_MS
+                        ))
+                        .color(DIM),
+                    );
+                    changed |= toggle(ui, &mut self.settings.auto_jitter, "Auto")
+                        .on_hover_text(
+                            "Grows the buffer after a dropout, shrinks it back after 30 s without one.",
+                        )
+                        .changed();
                     if changed {
                         if let State::Connected(s) = &self.state {
-                            s.set_jitter_target(self.settings.jitter_frames);
+                            s.set_jitter_target(
+                                self.settings.jitter_frames,
+                                self.settings.auto_jitter,
+                            );
                         }
                     }
                 });
                 ui.end_row();
 
-                ui.label("");
-                if ui
-                    .checkbox(&mut self.test_tone, "Send a 440 Hz test tone")
-                    .changed()
-                {
+                ui.label(RichText::new("Test tone").color(MUTED));
+                if toggle(ui, &mut self.test_tone, "440 Hz instead of input").changed() {
                     self.controls.set_test_tone(self.test_tone);
                 }
                 ui.end_row();
             });
     }
 
-    fn status_ui(ui: &mut egui::Ui, s: &SessionStatus, blocks: (u32, u32)) {
-        if s.since_last_rx.is_none_or(|d| d > LINK_LOST_AFTER) {
-            ui.colored_label(
-                Color32::from_rgb(255, 92, 92),
-                "No audio from the server (link lost or kicked).",
-            );
+    fn stat_tiles(&self, ui: &mut Ui, s: &SessionStatus) {
+        let rate = self
+            .session()
+            .and_then(Session::stream_info)
+            .map_or(SAMPLE_RATE, |i| i.input_rate);
+        let (block_in, _) = self.controls.device_blocks();
+        let link_lost = s.since_last_rx.is_none_or(|d| d > LINK_LOST_AFTER);
+
+        // 4 tiles per row, or 2 rows of 2 on narrow windows.
+        let per_row = if ui.available_width() / 4.0 < MIN_TILE_WIDTH {
+            2
+        } else {
+            4
+        };
+        for first in (0..4).step_by(per_row) {
+            bento_row_with(ui, &vec![1.0; per_row], 110.0, 0.0, |i, ui| {
+                self.stat_tile(ui, s, first + i, rate, block_in, link_lost)
+            });
         }
-        egui::Grid::new("status")
-            .num_columns(2)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("Client id");
-                ui.label(format!("#{}", s.client_id));
-                ui.end_row();
-                ui.label("Device blocks in / out");
-                let ms = |n: u32| n as f64 * 1000.0 / nmp_core::audio::SAMPLE_RATE as f64;
-                ui.label(format!(
-                    "{} / {} samples ({:.1} / {:.1} ms)",
-                    blocks.0,
-                    blocks.1,
-                    ms(blocks.0),
-                    ms(blocks.1)
-                ))
-                .on_hover_text(
-                    "What the driver really delivers. Blocks much larger than the requested \
-                     buffer mean the driver ignored it, adding latency and bursty sending.",
-                );
-                ui.end_row();
-                ui.label("Round trip");
-                match s.rtt_ms {
-                    Some(rtt) => {
-                        ui.colored_label(quality_color(rtt, 40.0, 80.0), format!("{rtt:.1} ms"))
-                    }
-                    None => ui.weak("measuring..."),
-                };
-                ui.end_row();
-                ui.label("Jitter buffer");
-                ui.label(format!(
-                    "{} / {} frames ({:.1} ms)",
+    }
+
+    fn stat_tile(
+        &self,
+        ui: &mut Ui,
+        s: &SessionStatus,
+        index: usize,
+        rate: u32,
+        block_in: u32,
+        link_lost: bool,
+    ) {
+        let block_ms = block_in as f64 * 1000.0 / rate as f64;
+        let rtt = s.rtt_ms.map_or("-".to_owned(), |r| format!("{r:.1}"));
+        let rtt_color = s.rtt_ms.map_or(MUTED, |r| quality_color(r, 40.0, 80.0));
+        match index {
+            0 => stat(
+                ui,
+                "Round trip",
+                &rtt,
+                "ms",
+                rtt_color,
+                "to the server and back",
+            ),
+            1 => stat(
+                ui,
+                "Jitter buffer",
+                &format!("{:.1}", s.jb_target_ms()),
+                "ms",
+                FG,
+                &format!(
+                    "depth {}/{}{} · {} mix",
                     s.jb_depth,
                     s.jb_target,
-                    s.jb_target_ms()
-                ));
-                ui.end_row();
-                ui.label("Packets sent / received");
-                ui.label(format!("{} / {}", s.tx_packets, s.rx_packets));
-                ui.end_row();
-                ui.label("Lost / late");
-                ui.label(format!("{} / {}", s.jitter.lost, s.jitter.late));
-                ui.end_row();
-                ui.label("Underruns / dropped");
-                ui.colored_label(
-                    quality_color(s.jitter.underruns as f64, 1.0, 20.0),
-                    format!("{} / {}", s.jitter.underruns, s.jitter.dropped),
-                );
-                ui.end_row();
-            });
+                    if s.jb_auto { " auto" } else { "" },
+                    if s.stereo { "stereo" } else { "mono" }
+                ),
+            ),
+            2 => stat(
+                ui,
+                "Device block",
+                &format!("{block_ms:.1}"),
+                "ms",
+                quality_color(block_ms, 4.0, 8.0),
+                &format!("{block_in} samples @ {:.1} kHz", rate as f64 / 1000.0),
+            ),
+            _ => {
+                let bad = s.jitter.underruns + s.jitter.lost;
+                stat(
+                    ui,
+                    "Dropouts",
+                    &bad.to_string(),
+                    "",
+                    if link_lost {
+                        BAD
+                    } else {
+                        quality_color(bad as f64, 1.0, 50.0)
+                    },
+                    &if link_lost {
+                        "no audio from server".to_owned()
+                    } else {
+                        format!(
+                            "lost {} · late {} · underruns {}",
+                            s.jitter.lost, s.jitter.late, s.jitter.underruns
+                        )
+                    },
+                )
+            }
+        }
     }
 }
 
 impl eframe::App for ClientApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_connection();
         self.update_meters();
         if !matches!(self.state, State::Idle) {
             ui.ctx().request_repaint_after(LIVE_REFRESH);
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("EpicJam");
-                    let (text, color) = match self.state {
-                        State::Idle => ("offline", Color32::GRAY),
-                        State::Connecting(_) => ("connecting", Color32::from_rgb(245, 166, 35)),
-                        State::Connected(_) => ("live", Color32::from_rgb(62, 207, 142)),
-                    };
-                    status_dot(ui, color);
-                    ui.label(RichText::new(text).color(color));
-                });
-                ui.add_space(4.0);
-
-                section(ui, "Session", |ui| self.session_ui(ui));
-                if let Some(err) = &self.error {
-                    ui.colored_label(Color32::from_rgb(255, 92, 92), err);
-                }
-                section(ui, "Audio devices", |ui| self.devices_ui(ui));
-                section(ui, "Mix & monitoring", |ui| self.mix_ui(ui));
-                if let State::Connected(session) = &self.state {
-                    let status = session.status();
-                    let blocks = self.controls.device_blocks();
-                    section(ui, "Link quality", |ui| {
-                        Self::status_ui(ui, &status, blocks)
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.header(ui);
+                    bento_row(ui, &[1.0, 1.0], 250.0, |i, ui| match i {
+                        0 => self.session_card(ui),
+                        _ => self.levels_card(ui),
                     });
-                }
-                ui.add_space(6.0);
-                ui.weak("Tips: wired Ethernet, headphones, close other uploads/streams.");
+                    let status = self.session().map(Session::status);
+                    match status {
+                        Some(s) => self.stat_tiles(ui, &s),
+                        None => bento_row(ui, &[1.0], 0.0, |_, ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Connect to see round trip, buffers and dropouts here.",
+                                )
+                                .color(DIM),
+                            );
+                        }),
+                    }
+                    bento_row(ui, &[1.0], 0.0, |_, ui| self.audio_card(ui));
+                    ui.label(
+                        RichText::new(
+                            "Tips: wired Ethernet · headphones · ASIO driver · close other uploads",
+                        )
+                        .color(DIM)
+                        .size(12.0),
+                    );
+                });
             });
-        });
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -478,25 +773,145 @@ impl eframe::App for ClientApp {
     }
 }
 
-fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong());
-        ui.add_space(2.0);
-        add_contents(ui);
-    });
+// ---------- Bento building blocks ----------
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(PAD))
 }
 
-fn device_combo(
-    ui: &mut egui::Ui,
-    id: &str,
-    selected: &mut Option<String>,
-    devices: &[DeviceInfo],
+/// One row of cards with relative widths and a common minimum height.
+fn bento_row(ui: &mut Ui, weights: &[f32], min_height: f32, cell: impl FnMut(usize, &mut Ui)) {
+    bento_row_with(ui, weights, min_height, MIN_CARD_WIDTH, cell);
+}
+
+fn bento_row_with(
+    ui: &mut Ui,
+    weights: &[f32],
+    min_height: f32,
+    min_card_width: f32,
+    mut cell: impl FnMut(usize, &mut Ui),
 ) {
+    let total: f32 = weights.iter().sum();
+    let avail = ui.available_width() - GAP * (weights.len() as f32 - 1.0);
+    let inner = |w: f32| w - 2.0 * PAD as f32 - 2.0;
+    if weights.len() > 1 && avail / (weights.len() as f32) < min_card_width {
+        // Narrow window: one card per line, full width.
+        let width = ui.available_width();
+        for i in 0..weights.len() {
+            card_frame().show(ui, |ui| {
+                ui.set_width(inner(width));
+                cell(i, ui);
+            });
+            ui.add_space(GAP);
+        }
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (i, w) in weights.iter().enumerate() {
+            let width = avail * w / total;
+            ui.allocate_ui_with_layout(
+                vec2(width, min_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(inner(width));
+                        ui.set_min_height((min_height - 2.0 * PAD as f32 - 2.0).max(0.0));
+                        cell(i, ui);
+                    });
+                },
+            );
+        }
+    });
+    ui.add_space(GAP);
+}
+
+/// Small uppercase card title.
+fn label(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(11.0)
+            .color(MUTED)
+            .extra_letter_spacing(1.2),
+    );
+    ui.add_space(4.0);
+}
+
+/// Bento stat tile: label, big number with unit, sub-line.
+fn stat(ui: &mut Ui, title: &str, value: &str, unit: &str, color: Color32, sub: &str) {
+    label(ui, title);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new(value).size(30.0).strong().color(color));
+        if !unit.is_empty() {
+            ui.label(RichText::new(unit).size(13.0).color(MUTED));
+        }
+    });
+    ui.label(RichText::new(sub).size(12.0).color(MUTED));
+}
+
+fn pill(ui: &mut Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
+                ui.label(RichText::new(text).size(12.0).color(MUTED));
+            });
+        });
+}
+
+fn accent_button(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add_sized(
+        [140.0, 32.0],
+        egui::Button::new(RichText::new(text).strong().color(BG))
+            .fill(ACCENT)
+            .corner_radius(CornerRadius::same(10)),
+    )
+}
+
+/// Pill-shaped on/off switch.
+fn toggle(ui: &mut Ui, on: &mut bool, text: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (rect, mut response) = ui.allocate_exact_size(vec2(36.0, 20.0), egui::Sense::click());
+        if response.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        let t = ui.ctx().animate_bool(response.id, *on);
+        let p = ui.painter();
+        p.rect_filled(
+            rect,
+            CornerRadius::same(10),
+            if *on { ACCENT } else { CARD_2 },
+        );
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
+        let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+        p.circle_filled(egui::pos2(x, rect.center().y), 7.0, FG);
+        ui.label(RichText::new(text).color(MUTED));
+        response
+    })
+    .inner
+}
+
+fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &[DeviceInfo]) {
     let label = selected.as_deref().unwrap_or("System default").to_owned();
     egui::ComboBox::from_id_salt(id)
-        .width(260.0)
+        .width((ui.available_width() - 10.0).clamp(160.0, 340.0))
         .selected_text(label)
         .show_ui(ui, |ui| {
             ui.selectable_value(selected, None, "System default");
@@ -513,55 +928,57 @@ fn buffer_label(frames: u32) -> String {
     } else {
         format!(
             "{frames} samples ({:.1} ms)",
-            frames as f64 * 1000.0 / nmp_core::audio::SAMPLE_RATE as f64
+            frames as f64 * 1000.0 / SAMPLE_RATE as f64
         )
     }
 }
 
-/// Peak meter on a -60..0 dBFS scale; red when close to clipping.
-fn meter(ui: &mut egui::Ui, peak: f32) {
+/// Segmented peak meter on a -60..0 dBFS scale (green, amber above -12, red above -3).
+fn meter(ui: &mut Ui, peak: f32) {
+    const SEGMENTS: usize = 30;
     let db = to_dbfs(peak);
     let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let color = if db > -3.0 {
-        Color32::from_rgb(255, 92, 92)
-    } else if db > -12.0 {
-        Color32::from_rgb(245, 166, 35)
-    } else {
-        Color32::from_rgb(62, 207, 142)
-    };
+    let width = ui.spacing().slider_width + 50.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 14.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), INSET);
+    let seg_w = rect.width() / SEGMENTS as f32;
+    let lit = (fill * SEGMENTS as f32).round() as usize;
+    for i in 0..SEGMENTS {
+        let seg_db = -60.0 + 60.0 * (i as f32 + 1.0) / SEGMENTS as f32;
+        let color = if seg_db > -3.0 {
+            BAD
+        } else if seg_db > -12.0 {
+            WARN
+        } else {
+            OK
+        };
+        let color = if i < lit {
+            color
+        } else {
+            color.gamma_multiply(0.12)
+        };
+        let x0 = rect.left() + i as f32 * seg_w + 1.0;
+        let seg = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top() + 2.0),
+            egui::pos2(x0 + seg_w - 2.0, rect.bottom() - 2.0),
+        );
+        p.rect_filled(seg, CornerRadius::same(1), color);
+    }
     let text = if db <= -60.0 {
         "-inf".to_owned()
     } else {
         format!("{db:.0} dB")
     };
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 14.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-    if fill > 0.0 {
-        let mut bar = rect;
-        bar.set_width(rect.width() * fill);
-        painter.rect_filled(bar, 3.0, color);
-    }
-    painter.text(
-        rect.right_center() - egui::vec2(4.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        text,
-        egui::FontId::proportional(11.0),
-        ui.visuals().text_color(),
-    );
-}
-
-fn status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.5, color);
+    ui.label(RichText::new(text).size(11.0).color(MUTED));
 }
 
 fn quality_color(value: f64, warn: f64, bad: f64) -> Color32 {
     if value >= bad {
-        Color32::from_rgb(255, 92, 92)
+        BAD
     } else if value >= warn {
-        Color32::from_rgb(245, 166, 35)
+        WARN
     } else {
-        Color32::from_rgb(62, 207, 142)
+        OK
     }
 }

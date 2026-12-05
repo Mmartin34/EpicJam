@@ -3,7 +3,7 @@
 //! Shared by the CLI (`run`) and the GUI so both drive exactly the same pipeline.
 //! Dropping the session stops audio, says goodbye to the server and joins threads.
 
-use crate::audio::{self, AudioControls, AudioOptions, AudioStreams};
+use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
@@ -15,6 +15,8 @@ use std::time::Duration;
 
 /// Client jitter buffer capacity (frames): max reorder window.
 const JITTER_CAPACITY: usize = 64;
+/// Upper bound of the automatic jitter buffer (frames, ~21 ms).
+pub const AUTO_JITTER_MAX: u32 = 8;
 
 /// Snapshot of the session state for display.
 #[derive(Debug, Clone)]
@@ -23,6 +25,10 @@ pub struct SessionStatus {
     pub rtt_ms: Option<f64>,
     pub jb_depth: u32,
     pub jb_target: u32,
+    /// Jitter buffer target adapts to underruns (the set target is then the minimum).
+    pub jb_auto: bool,
+    /// The server sends a stereo mix.
+    pub stereo: bool,
     pub jitter: JitterStats,
     pub tx_packets: u64,
     pub rx_packets: u64,
@@ -55,12 +61,12 @@ impl Session {
         audio_opts: &AudioOptions,
         controls: Arc<AudioControls>,
         jitter_frames: u32,
+        auto_jitter: bool,
     ) -> Result<Self> {
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new(
-            FRAME_SIZE,
-            JITTER_CAPACITY,
-            jitter_frames,
-        )));
+        // Frames are stored as interleaved stereo (see `net::FrameSink`).
+        let mut jb = JitterBuffer::new(2 * FRAME_SIZE, JITTER_CAPACITY, jitter_frames);
+        jb.set_adaptive(auto_jitter.then(|| auto_range(jitter_frames)));
+        let jitter = Arc::new(Mutex::new(jb));
         let mut session = Self {
             conn,
             stats: Arc::new(NetStats::default()),
@@ -95,18 +101,28 @@ impl Session {
         self.conn.client_id
     }
 
-    /// Changes the local jitter buffer target (frames) while playing.
-    pub fn set_jitter_target(&self, frames: u32) {
+    /// Host, devices and sample rates actually opened.
+    pub fn stream_info(&self) -> Option<&StreamInfo> {
+        self.streams.as_ref().map(|s| &s.info)
+    }
+
+    /// Changes the local jitter buffer target (frames) while playing; in automatic
+    /// mode it becomes the minimum the buffer may shrink back to.
+    pub fn set_jitter_target(&self, frames: u32, auto: bool) {
         if let Ok(mut jb) = self.jitter.lock() {
             jb.set_target_depth(frames);
+            jb.set_adaptive(auto.then(|| auto_range(frames)));
         }
     }
 
     pub fn status(&self) -> SessionStatus {
-        let (jb_depth, jb_target, jitter) = self
+        let (jb_depth, jb_target, jb_auto, jitter) = self
             .jitter
             .lock()
-            .map(|jb| (jb.depth(), jb.target_depth(), jb.stats()))
+            .map(|jb| {
+                let auto = jb.adaptive().is_some();
+                (jb.depth(), jb.target_depth(), auto, jb.stats())
+            })
             .unwrap_or_default();
         let rtt_us = self.stats.rtt_us.load(Ordering::Relaxed);
         let rx_packets = self.stats.rx_packets.load(Ordering::Relaxed);
@@ -119,12 +135,18 @@ impl Session {
             rtt_ms: (rtt_us > 0).then(|| rtt_us as f64 / 1000.0),
             jb_depth,
             jb_target,
+            jb_auto,
+            stereo: self.stats.stereo.load(Ordering::Relaxed),
             jitter,
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
             rx_packets,
             since_last_rx,
         }
     }
+}
+
+fn auto_range(min: u32) -> (u32, u32) {
+    (min, AUTO_JITTER_MAX.max(min))
 }
 
 impl Drop for Session {

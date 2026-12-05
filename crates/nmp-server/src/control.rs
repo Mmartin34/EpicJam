@@ -6,18 +6,68 @@
 //!   The engine only uses `try_lock`; if the web side is reading, the publication
 //!   is simply skipped until the next interval.
 
+use crate::recorder::RecordTap;
+use crate::sequence::Sequence;
+use crate::users::AudioKeys;
 use nmp_core::metronome::MetronomeSettings;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 /// Commands accepted by the engine.
-#[derive(Debug, Clone)]
 pub enum ControlCommand {
     SetMetronome(MetronomeSettings),
     SetMasterGain(f32),
-    UpdateClient { id: u16, update: ClientUpdate },
-    Kick { id: u16 },
+    UpdateClient {
+        id: u16,
+        update: ClientUpdate,
+    },
+    Kick {
+        id: u16,
+    },
+    /// New credential set; connected users that no longer exist are dropped.
+    SetUsers(Arc<AudioKeys>),
+    /// Replace the loaded sequence (`None` = unload). Decoded beforehand, off-thread.
+    LoadSequence(Option<Arc<Sequence>>),
+    SequenceTransport(SequenceTransport),
+    SequenceMix(SequenceMixUpdate),
+    /// Start feeding the recorder (interleaved L/R when `stereo`); `file` is only displayed.
+    StartRecording {
+        tap: RecordTap,
+        file: String,
+        stereo: bool,
+    },
+    StopRecording,
+    RecordSources(RecordSourcesUpdate),
+}
+
+/// JSON body of `POST /api/sequence/transport`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct SequenceTransport {
+    pub play: Option<bool>,
+    /// Absolute position in seconds.
+    pub seek_s: Option<f64>,
+}
+
+/// JSON body of `PUT /api/sequence/mix` (partial).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct SequenceMixUpdate {
+    pub music_gain: Option<f32>,
+    pub music_muted: Option<bool>,
+    pub click_gain: Option<f32>,
+    pub click_muted: Option<bool>,
+}
+
+/// JSON body of `PUT /api/record/sources` (partial): what goes into the recording
+/// besides the musicians (always recorded).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct RecordSourcesUpdate {
+    /// Server metronome click.
+    pub click: Option<bool>,
+    /// Sequence music.
+    pub sequence: Option<bool>,
+    /// Sequence's own click track.
+    pub sequence_click: Option<bool>,
 }
 
 /// Partial update of a client's mix settings (JSON body of `PUT /api/clients/{id}`).
@@ -27,6 +77,10 @@ pub struct ClientUpdate {
     pub muted: Option<bool>,
     pub self_monitor: Option<bool>,
     pub jitter_target: Option<u32>,
+    /// Position in the stereo mix, -1 (left) .. +1 (right).
+    pub pan: Option<f32>,
+    /// Send this client a stereo return mix (else its mono fold-down).
+    pub stereo: Option<bool>,
 }
 
 /// Read-only view of the whole server state, serialized as JSON for the UI.
@@ -43,7 +97,40 @@ pub struct ServerSnapshot {
     pub mix_time_us: f32,
     /// Ticks that started more than one frame late (scheduling problems).
     pub late_ticks: u64,
+    /// Peak level of the master bus (dBFS) with decay, for the master meter.
+    pub master_level_dbfs: f32,
+    /// Peak of the server metronome click (dBFS).
+    pub click_level_dbfs: f32,
+    pub sequence: Option<SequenceSnapshot>,
+    pub record: RecordSnapshot,
     pub clients: Vec<ClientSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SequenceSnapshot {
+    pub name: String,
+    pub duration_s: f64,
+    pub position_s: f64,
+    pub playing: bool,
+    pub music_gain: f32,
+    pub music_muted: bool,
+    pub music_level_dbfs: f32,
+    pub click_gain: f32,
+    pub click_muted: bool,
+    pub click_level_dbfs: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RecordSnapshot {
+    pub active: bool,
+    pub file: Option<String>,
+    pub elapsed_s: f64,
+    /// Samples dropped because the recorder could not keep up (should stay 0).
+    pub dropped_samples: u64,
+    pub stereo: bool,
+    pub include_click: bool,
+    pub include_sequence: bool,
+    pub include_sequence_click: bool,
 }
 
 /// Per-musician monitoring data.
@@ -55,6 +142,8 @@ pub struct ClientSnapshot {
     pub gain: f32,
     pub muted: bool,
     pub self_monitor: bool,
+    pub pan: f32,
+    pub stereo: bool,
     /// Round-trip time reported by the client (ping/pong), if known.
     pub rtt_ms: Option<f64>,
     /// RFC 3550 inter-arrival jitter of the uplink, in ms.

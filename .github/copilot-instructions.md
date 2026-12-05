@@ -10,16 +10,34 @@ adds buffering, copying or a hop on the audio path.
 
 - `crates/nmp-core` — pure, I/O-free logic: `protocol` (wire format), `codec`
   (`AudioEncoder`/`AudioDecoder` traits, PCM16), `jitter` (jitter buffer), `metronome`,
-  `dsp`, `stats`. Global audio constants live in `nmp_core::audio`
-  (48 kHz, 128-sample mono frames).
+  `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`. Global
+  audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink mono, return mix stereo or mono).
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
-  `mixer` (N−1), `control` (commands + snapshots between web and engine), `web`
-  (axum routes; UI in `web/index.html`, embedded with `include_str!`), `config` (clap + env).
+  `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
+  `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
+  `users` (accounts, web sessions), `tls` (self-signed cert), `web` (axum routes + auth
+  middleware; pages in `web/*.html` + shared `web/style.css`, embedded with
+  `include_str!`), `config` (clap + env). Persistent state lives in `NMP_DATA_DIR`.
+- Auth: `nmp_core::auth` (Argon2id key + HMAC challenge) is shared by the web login and
+  the UDP handshake. Every route except `/login`, `/api/login`, `/healthz` and
+  `/assets/*` sits behind `require_login`; admin-only handlers call `require_admin`.
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
   trait), `audio` (cpal streams, `AudioControls` atomics shared with the UI), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `probe` (headless latency measurement), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
+- UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card
+  `#14171c`, accent `#8b7cff`, ok/warn/bad `#3ecf8e`/`#f5a623`/`#ff5c5c`), defined in
+  `gui.rs` (`palette`) and `web/index.html` (`:root`). Keep them in sync.
+- Windows client builds always include ASIO: they need LLVM (libclang) and the
+  Steinberg ASIO SDK (auto-downloaded, or `CPAL_ASIO_DIR`). See README.
+  `.cargo/config.toml` links the MSVC C runtime statically: keep the client a single
+  self-contained `.exe` (no runtime DLL beyond Windows system ones).
+- The default audio port is `nmp_core::protocol::DEFAULT_AUDIO_PORT` (7400), shared by
+  server defaults and client address parsing (`with_default_port`); never hard-code 7400.
+- The server offers prebuilt clients from a folder (`downloads.rs`), named
+  `nmp-client-<os>-<arch>[.exe]` (produced by `scripts/package-client.sh`). Only listed
+  files may be served (no path built from user input).
 
 ## Real-time rules (non-negotiable)
 
@@ -34,12 +52,17 @@ Applies to the server engine tick, cpal callbacks, and anything they call:
 - Schedule with exact frame counters (`frames_to_duration`), never by accumulating
   rounded durations.
 - Video, recording, auth or any heavy feature must live outside the audio engine.
+  The engine may only receive preloaded data (`Arc`) or a lock-free ring producer, and
+  must hand anything big it drops to the garbage thread (never free on the audio thread).
+- ffmpeg (sequence decode, MP3/FLAC encode) always runs as a separate process from a
+  blocking/helper thread, never from the engine.
 
 ## How to extend
 
 - **New control action**: add a variant to `ControlCommand` (+ fields in
   `ServerSnapshot`/`ClientSnapshot` if displayed), handle it in
   `Engine::apply_commands`, expose a route in `web.rs`, update `web/index.html`.
+  The panel receives state only via the `/api/ws` WebSocket push: never add polling.
 - **New codec** (e.g. Opus): add a `CodecId`, implement `AudioEncoder`/`AudioDecoder`,
   register it in `codec::decoder_for`. Engine and jitter buffer must not change.
 - **Protocol change**: add a `Kind` + `Packet` variant with encode/decode and a
@@ -65,15 +88,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+- Scripts are bash only (no `.ps1`): `epicjam.sh` (build / up / down) at the root and
+  `scripts/*.sh`. They must also run from Git Bash on Windows and stay LF-only.
+
 - Pure logic gets unit tests next to the code (`#[cfg(test)]`).
 - Engine behaviour is tested end-to-end over localhost UDP in
   `crates/nmp-server/tests/loopback.rs` (it prints the measured latency).
 - Manual end-to-end check without audio hardware: run the server, then
-  `nmp-client probe --server 127.0.0.1:7400`; `late_ticks` in `/api/state` must stay 0.
+  `NMP_PASSWORD=... nmp-client probe --server 127.0.0.1 --user <name>`; `late_ticks` in `/api/state` (also pushed on the `/api/ws` WebSocket) must stay 0 (also while recording / loading a sequence).
 - The client binary on Linux needs `libasound2-dev` and `pkg-config`.
 - Docker build supports corporate networks via optional `http_proxy` and `EXTRA_CA_CERT`
   (base64 CA cert) build args, applied in the build stage only. Keep it that way: never
   bake proxy settings or certificates into the runtime image, and keep `Dockerfile` LF-only.
-- The server runtime image is `scratch` with a static musl binary (built on `rust:alpine`):
-  no shell, libc or CA store. Server dependencies must stay pure Rust (no OpenSSL or other
-  C shared libraries); the build fails if the binary has `NEEDED` dynamic entries.
+- The server runtime image is `alpine` + `ffmpeg` running a static musl binary (built on
+  `rust:alpine`). Server crates must stay free of C shared libraries (no OpenSSL; TLS is
+  rustls + ring); the build fails if the binary has `NEEDED` dynamic entries. The extra
+  CA is a BuildKit secret bind-mounted only during downloads: never an ARG in the final stage.

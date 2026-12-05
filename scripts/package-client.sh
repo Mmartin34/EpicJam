@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Builds the release client for this machine and copies it into dist/clients as
+# nmp-client-<os>-<arch>[.exe], where nmp-server offers it for download (natively,
+# or baked into the Docker image). Linux, macOS and Windows (Git Bash).
+# Build prerequisites (MSVC + LLVM + ASIO SDK on Windows, ALSA headers on Linux): see README.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ext=""
+case "$(uname -s)" in
+  Darwin) os=macos ;;
+  Linux) os=linux ;;
+  MINGW* | MSYS* | CYGWIN*)
+    os=windows
+    ext=.exe
+    # bindgen (ASIO bindings) needs libclang: use the default LLVM install if unset.
+    if [ -z "${LIBCLANG_PATH:-}" ] && [ -f "/c/Program Files/LLVM/bin/libclang.dll" ]; then
+      export LIBCLANG_PATH='C:\Program Files\LLVM\bin'
+    fi
+    # Steinberg ASIO SDK: asio-sys's own download/extraction (PowerShell, %TEMP%) is
+    # fragile, so keep one copy in %LOCALAPPDATA%\ASIOSDK and point CPAL_ASIO_DIR to it.
+    if [ -z "${CPAL_ASIO_DIR:-}" ]; then
+      sdk="$(cygpath -u "$LOCALAPPDATA")/ASIOSDK"
+      if [ ! -d "$sdk/common" ]; then
+        echo "Downloading the Steinberg ASIO SDK into $sdk"
+        zip="$(mktemp -d)/asiosdk.zip"
+        curl -fsSL -A "Mozilla/5.0" -o "$zip" https://www.steinberg.net/asiosdk
+        unzip -q -o "$zip" -d "$(dirname "$sdk")"
+        rm -f "$zip"
+      fi
+      CPAL_ASIO_DIR="$(cygpath -w "$sdk")"
+      export CPAL_ASIO_DIR
+    fi
+    ;;
+  *) os=other ;;
+esac
+
+cargo build --release --locked -p nmp-client
+
+# Architecture from the Rust host triple, e.g. "x86_64-pc-windows-msvc" -> "x86_64".
+arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')
+dest="dist/clients/nmp-client-$os-$arch$ext"
+mkdir -p dist/clients
+cp "target/release/nmp-client$ext" "$dest"
+echo "Packaged $dest"

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EpicJam · login</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body class="center-page">
+<form class="card" id="form" style="width: min(380px, 92vw)">
+  <h1 style="margin:0 0 4px;font-size:24px">Epic<span style="color:var(--accent)">Jam</span></h1>
+  <div class="sub" style="margin:0 0 20px">Sign in to the control room</div>
+  <div class="field"><label for="u">User name</label><input type="text" id="u" autocomplete="username" required autofocus></div>
+  <div class="field"><label for="p">Password</label><input type="password" id="p" autocomplete="current-password" required></div>
+  <div class="error" id="err"></div>
+  <button class="primary" style="width:100%;padding:10px" id="go">Sign in</button>
+</form>
+<script>
+'use strict';
+document.getElementById('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const err = document.getElementById('err');
+  const go = document.getElementById('go');
+  err.textContent = ''; go.disabled = true;
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: document.getElementById('u').value.trim(), password: document.getElementById('p').value }),
+    });
+    if (res.ok) { location.href = '/'; return; }
+    err.textContent = (await res.json().catch(() => ({}))).error || `Error ${res.status}`;
+  } catch { err.textContent = 'Server unreachable'; }
+  go.disabled = false;
+});
+</script>
+</body>
+</html>

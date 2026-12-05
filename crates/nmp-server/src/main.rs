@@ -3,7 +3,10 @@
 use anyhow::Context;
 use clap::Parser;
 use nmp_server::config::ServerArgs;
-use nmp_server::{engine, web};
+use nmp_server::downloads::ClientDir;
+use nmp_server::sequence::{self, ChannelMap, Library};
+use nmp_server::users::UserStore;
+use nmp_server::{engine, tls, web};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -15,9 +18,49 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = ServerArgs::parse();
-    let engine = engine::spawn(args.engine_config()).context("failed to start audio engine")?;
+    let data = args.data_dir.clone();
+    let (users, generated) = UserStore::open(&data, args.admin_password.as_deref())
+        .context("cannot open the users store")?;
+    if let Some(pw) = generated {
+        tracing::warn!(
+            "first start: created user 'admin' with password '{pw}' (change it on the Users page)"
+        );
+    }
+    let channel_map = ChannelMap::parse(&args.seq_channels).context("invalid NMP_SEQ_CHANNELS")?;
+    let ffmpeg = sequence::ffmpeg_available(&args.ffmpeg).then(|| args.ffmpeg.clone());
+    if ffmpeg.is_none() {
+        tracing::warn!(ffmpeg = %args.ffmpeg.display(), "ffmpeg not found: sequences and recording disabled");
+    }
+    let tls = if args.no_tls {
+        None
+    } else if let (Some(c), Some(k)) = (&args.tls_cert, &args.tls_key) {
+        Some((c.clone(), k.clone()))
+    } else {
+        Some(tls::ensure_certificate(&data, &args.tls_hostnames)?)
+    };
 
-    web::serve(args.http_bind, engine.control.clone(), shutdown_signal())
+    let engine = engine::spawn(args.engine_config(users.audio_keys()))
+        .context("failed to start audio engine")?;
+
+    let join = web::JoinInfo {
+        clients: ClientDir::new(args.resolved_clients_dir()),
+        audio_port: engine.local_addr.port(),
+        public_audio_addr: args.public_audio_addr.clone(),
+    };
+    tracing::info!(dir = %join.clients.path().display(), count = join.clients.list().len(), "client downloads");
+    let ctx = web::WebContext {
+        control: engine.control.clone(),
+        join,
+        users,
+        media: web::Media {
+            ffmpeg,
+            library: Library::new(data.join("sequences")),
+            recordings_dir: data.join("recordings"),
+            channel_map,
+        },
+        secure_cookies: tls.is_some(),
+    };
+    web::serve(args.http_bind, ctx, tls, shutdown_signal())
         .await
         .context("web server failed")?;
 

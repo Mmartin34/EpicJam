@@ -1,4 +1,12 @@
-//! Audio device I/O with cpal (WASAPI on Windows, CoreAudio on macOS, ALSA/JACK on Linux).
+//! Audio device I/O with cpal (ASIO or WASAPI on Windows, CoreAudio on macOS, ALSA/JACK on Linux).
+//!
+//! Host choice matters most on Windows: WASAPI shared mode delivers 10 ms blocks
+//! whatever buffer is requested, while ASIO (audio interface drivers) honours small
+//! buffers (64-128 samples). ASIO is therefore preferred when a driver is installed.
+//!
+//! Devices run at 48 kHz when they support it. Otherwise (e.g. 44.1 kHz-only guitar
+//! multi-effects) the callbacks convert between the device rate and the 48 kHz
+//! network rate with `nmp_core::resample` (~2 samples of added delay).
 //!
 //! Real-time rules followed in the callbacks: no allocation, no blocking lock
 //! (`try_lock` only), no logging. The input callback encodes and sends a packet
@@ -16,6 +24,7 @@ use cpal::{
 };
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::jitter::JitterBuffer;
+use nmp_core::resample::{PullResampler, PushResampler};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,12 +32,17 @@ use std::sync::{Arc, Mutex};
 const MONITOR_RING: usize = 4096;
 /// Monitor backlog allowed when the driver picks the buffer size.
 const DEFAULT_MONITOR_BACKLOG: usize = 512;
+/// Name of the ASIO host as reported by cpal.
+const ASIO: &str = "ASIO";
 
 /// Device-level settings, fixed for the lifetime of the streams.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AudioOptions {
+    /// Audio host/driver API (e.g. "ASIO", "WASAPI"); `None` = [`preferred_host`].
+    pub host: Option<String>,
     /// Input device name: exact match first, then substring (default device if `None`).
     pub input_device: Option<String>,
+    /// Ignored with ASIO, where playback always uses the input's driver.
     pub output_device: Option<String>,
     /// Which channel of the input device carries the instrument (0-based).
     pub input_channel: usize,
@@ -36,11 +50,30 @@ pub struct AudioOptions {
     pub buffer_frames: Option<u32>,
 }
 
+/// What was actually opened (for display).
+#[derive(Debug, Clone)]
+pub struct StreamInfo {
+    pub host: String,
+    pub input: String,
+    pub output: String,
+    pub input_rate: u32,
+    pub output_rate: u32,
+}
+
+impl StreamInfo {
+    /// True when at least one direction goes through the sample-rate converter.
+    pub fn resampling(&self) -> bool {
+        self.input_rate != SAMPLE_RATE || self.output_rate != SAMPLE_RATE
+    }
+}
+
 /// Lock-free settings and meters shared between the audio callbacks and the UI.
 #[derive(Debug)]
 pub struct AudioControls {
     input_gain: AtomicU32,
     monitor_gain: AtomicU32,
+    /// Headphones level, applied to everything played (server mix + local monitor).
+    output_gain: AtomicU32,
     test_tone: AtomicBool,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
@@ -54,6 +87,7 @@ impl AudioControls {
         let c = Self {
             input_gain: AtomicU32::new(0),
             monitor_gain: AtomicU32::new(0),
+            output_gain: AtomicU32::new(1.0f32.to_bits()),
             test_tone: AtomicBool::new(test_tone),
             input_peak: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
@@ -75,6 +109,11 @@ impl AudioControls {
         store_f32(&self.monitor_gain, sanitize(g, 2.0));
     }
 
+    /// Linear headphones level, clamped to 0..=2.
+    pub fn set_output_gain(&self, g: f32) {
+        store_f32(&self.output_gain, sanitize(g, 2.0));
+    }
+
     pub fn set_test_tone(&self, on: bool) {
         self.test_tone.store(on, Ordering::Relaxed);
     }
@@ -84,17 +123,17 @@ impl AudioControls {
         f32::from_bits(self.input_peak.swap(0, Ordering::Relaxed))
     }
 
-    /// Last callback sizes (input, output) in samples per channel; 0 = not started.
+    /// Peak level played to the headphones since the previous call (resets it).
+    pub fn take_output_peak(&self) -> f32 {
+        f32::from_bits(self.output_peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// Last callback sizes (input, output) in device samples per channel; 0 = not started.
     pub fn device_blocks(&self) -> (u32, u32) {
         (
             self.input_block.load(Ordering::Relaxed),
             self.output_block.load(Ordering::Relaxed),
         )
-    }
-
-    /// Peak level played to the headphones since the previous call (resets it).
-    pub fn take_output_peak(&self) -> f32 {
-        f32::from_bits(self.output_peak.swap(0, Ordering::Relaxed))
     }
 }
 
@@ -124,6 +163,7 @@ fn publish_peak(a: &AtomicU32, peak: f32) {
 pub struct AudioStreams {
     _input: Stream,
     _output: Stream,
+    pub info: StreamInfo,
 }
 
 /// A device as shown to the user.
@@ -134,16 +174,58 @@ pub struct DeviceInfo {
     pub channels: u16,
 }
 
-/// Available input and output devices.
+/// Available input and output devices of one host.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceList {
     pub inputs: Vec<DeviceInfo>,
     pub outputs: Vec<DeviceInfo>,
 }
 
-/// Enumerates devices of the default host (used by the GUI).
-pub fn enumerate_devices() -> Result<DeviceList> {
-    let host = cpal::default_host();
+/// Names of the audio hosts available on this machine (e.g. ["ASIO", "WASAPI"]).
+pub fn host_names() -> Vec<String> {
+    cpal::available_hosts()
+        .into_iter()
+        .map(|id| id.name().to_owned())
+        .collect()
+}
+
+/// ASIO when at least one ASIO driver is installed, otherwise the platform default.
+pub fn preferred_host() -> String {
+    let asio_has_devices = cpal::available_hosts()
+        .into_iter()
+        .find(|id| id.name() == ASIO)
+        .and_then(|id| cpal::host_from_id(id).ok())
+        .and_then(|h| h.devices().ok().map(|mut d| d.next().is_some()))
+        .unwrap_or(false);
+    if asio_has_devices {
+        ASIO.to_owned()
+    } else {
+        cpal::default_host().id().name().to_owned()
+    }
+}
+
+/// True for host names whose input and output must use the same driver (ASIO).
+pub fn is_single_driver_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(ASIO)
+}
+
+fn open_host(name: Option<&str>) -> Result<cpal::Host> {
+    let name = name.map_or_else(preferred_host, str::to_owned);
+    let id = cpal::available_hosts()
+        .into_iter()
+        .find(|id| id.name().eq_ignore_ascii_case(&name))
+        .ok_or_else(|| {
+            anyhow!(
+                "audio host '{name}' is not available (available: {})",
+                host_names().join(", ")
+            )
+        })?;
+    Ok(cpal::host_from_id(id)?)
+}
+
+/// Enumerates devices of a host (`None` = [`preferred_host`]); used by the GUI.
+pub fn enumerate_devices(host: Option<&str>) -> Result<DeviceList> {
+    let host = open_host(host)?;
     let inputs = host
         .input_devices()?
         .map(|d| DeviceInfo {
@@ -161,25 +243,39 @@ pub fn enumerate_devices() -> Result<DeviceList> {
     Ok(DeviceList { inputs, outputs })
 }
 
-/// Prints available devices and their default configuration.
+/// Prints every available host with its devices and default configuration.
 pub fn list_devices() -> Result<()> {
-    let host = cpal::default_host();
-    println!("Audio host: {:?}", host.id());
-    println!("Input devices:");
-    for d in host.input_devices()? {
-        let cfg = d
-            .default_input_config()
-            .map(describe)
-            .unwrap_or_else(|e| e.to_string());
-        println!("  - {d}  [{cfg}]");
-    }
-    println!("Output devices:");
-    for d in host.output_devices()? {
-        let cfg = d
-            .default_output_config()
-            .map(describe)
-            .unwrap_or_else(|e| e.to_string());
-        println!("  - {d}  [{cfg}]");
+    let preferred = preferred_host();
+    for name in host_names() {
+        let mark = if name == preferred {
+            " (preferred)"
+        } else {
+            ""
+        };
+        println!("Audio host: {name}{mark}");
+        let host = match open_host(Some(&name)) {
+            Ok(h) => h,
+            Err(e) => {
+                println!("  unavailable: {e}");
+                continue;
+            }
+        };
+        println!("  Input devices:");
+        for d in host.input_devices()? {
+            let cfg = d
+                .default_input_config()
+                .map(describe)
+                .unwrap_or_else(|e| e.to_string());
+            println!("    - {d}  [{cfg}]");
+        }
+        println!("  Output devices:");
+        for d in host.output_devices()? {
+            let cfg = d
+                .default_output_config()
+                .map(describe)
+                .unwrap_or_else(|e| e.to_string());
+            println!("    - {d}  [{cfg}]");
+        }
     }
     Ok(())
 }
@@ -201,10 +297,15 @@ pub fn start(
     sender: AudioSender,
     jitter: Arc<Mutex<JitterBuffer>>,
 ) -> Result<AudioStreams> {
-    let host = cpal::default_host();
+    let host = open_host(opts.host.as_deref())?;
+    let host_name = host.id().name();
     let input = find_device(&host, opts.input_device.as_deref(), true)?;
-    let output = find_device(&host, opts.output_device.as_deref(), false)?;
-    tracing::info!(input = %input, output = %output, "audio devices");
+    let output = if is_single_driver_host(host_name) {
+        // A process can load only one ASIO driver: playback uses the input's driver.
+        input.clone()
+    } else {
+        find_device(&host, opts.output_device.as_deref(), false)?
+    };
 
     let in_supported = input.default_input_config()?;
     let out_supported = output.default_output_config()?;
@@ -215,40 +316,64 @@ pub fn start(
             opts.input_channel
         );
     }
+    let in_rate = pick_rate(&input, &in_supported, true);
+    let out_rate = pick_rate(&output, &out_supported, false);
+    let info = StreamInfo {
+        host: host_name.to_owned(),
+        input: input.to_string(),
+        output: output.to_string(),
+        input_rate: in_rate,
+        output_rate: out_rate,
+    };
+    tracing::info!(?info, "audio devices");
 
-    // Software local monitor: lock-free SPSC ring from the input to the output callback.
+    // Software local monitor: lock-free SPSC ring from the input to the output callback,
+    // in the 48 kHz domain so it works whatever the two device rates are.
     // Always created so the level can be changed live; nothing is pushed while it is 0.
     let (monitor_tx, monitor_rx) = rtrb::RingBuffer::new(MONITOR_RING);
 
     let capture = Capture {
-        sender,
-        frame: Vec::with_capacity(FRAME_SIZE),
+        resampler: (in_rate != SAMPLE_RATE).then(|| PushResampler::new(in_rate, SAMPLE_RATE)),
+        sink: CaptureSink {
+            sender,
+            frame: Vec::with_capacity(FRAME_SIZE),
+            tone: Tone::default(),
+            monitor: monitor_tx,
+        },
         channel: opts.input_channel,
         channels: in_channels,
         controls: controls.clone(),
-        tone: Tone::default(),
-        monitor: monitor_tx,
     };
     let playout = Playout {
-        jitter,
-        frame: vec![0.0; FRAME_SIZE],
-        pos: FRAME_SIZE,
+        source: MixSource {
+            jitter,
+            frame: vec![0.0; 2 * FRAME_SIZE],
+            pos: FRAME_SIZE,
+            monitor: monitor_rx,
+        },
+        resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
         channels: out_supported.channels() as usize,
         controls,
-        monitor: monitor_rx,
         // Allow at most ~2 device buffers of backlog in the monitor path.
         monitor_backlog: opts
             .buffer_frames
             .map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
     };
 
-    let input_stream = build_input(&input, &in_supported, opts.buffer_frames, capture)?;
-    let output_stream = build_output(&output, &out_supported, opts.buffer_frames, playout)?;
+    let input_stream = build_input(&input, &in_supported, in_rate, opts.buffer_frames, capture)?;
+    let output_stream = build_output(
+        &output,
+        &out_supported,
+        out_rate,
+        opts.buffer_frames,
+        playout,
+    )?;
     input_stream.play()?;
     output_stream.play()?;
     Ok(AudioStreams {
         _input: input_stream,
         _output: output_stream,
+        info,
     })
 }
 
@@ -276,10 +401,38 @@ fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpa
     Ok(devices.into_iter().nth(pos).expect("index from position"))
 }
 
-/// Forces 48 kHz and the requested buffer size on top of the device's default config.
-fn stream_config(supported: &SupportedStreamConfig, buffer_frames: Option<u32>) -> StreamConfig {
+/// 48 kHz if the device supports it with its default channel count, otherwise the
+/// device's default rate (the callbacks then resample).
+fn pick_rate(device: &cpal::Device, default: &SupportedStreamConfig, input: bool) -> u32 {
+    let covers = |min: u32, max: u32, ch: u16| {
+        ch == default.channels() && (min..=max).contains(&SAMPLE_RATE)
+    };
+    let supported = if input {
+        device.supported_input_configs().ok().is_some_and(|mut it| {
+            it.any(|r| covers(r.min_sample_rate(), r.max_sample_rate(), r.channels()))
+        })
+    } else {
+        device
+            .supported_output_configs()
+            .ok()
+            .is_some_and(|mut it| {
+                it.any(|r| covers(r.min_sample_rate(), r.max_sample_rate(), r.channels()))
+            })
+    };
+    if supported {
+        SAMPLE_RATE
+    } else {
+        default.sample_rate()
+    }
+}
+
+fn stream_config(
+    supported: &SupportedStreamConfig,
+    rate: u32,
+    buffer_frames: Option<u32>,
+) -> StreamConfig {
     let mut cfg = supported.config();
-    cfg.sample_rate = SAMPLE_RATE;
+    cfg.sample_rate = rate;
     cfg.buffer_size = buffer_frames
         .map(BufferSize::Fixed)
         .unwrap_or(BufferSize::Default);
@@ -291,7 +444,9 @@ macro_rules! dispatch_format {
     ($fmt:expr, $f:ident, $($args:expr),*) => {
         match $fmt {
             SampleFormat::F32 => $f::<f32>($($args),*),
+            SampleFormat::F64 => $f::<f64>($($args),*),
             SampleFormat::I16 => $f::<i16>($($args),*),
+            SampleFormat::I24 => $f::<cpal::I24>($($args),*),
             SampleFormat::I32 => $f::<i32>($($args),*),
             SampleFormat::U16 => $f::<u16>($($args),*),
             other => bail!("unsupported sample format {other:?}"),
@@ -302,10 +457,11 @@ macro_rules! dispatch_format {
 fn build_input(
     device: &cpal::Device,
     supported: &SupportedStreamConfig,
+    rate: u32,
     buffer: Option<u32>,
     capture: Capture,
 ) -> Result<Stream> {
-    let cfg = stream_config(supported, buffer);
+    let cfg = stream_config(supported, rate, buffer);
     dispatch_format!(
         supported.sample_format(),
         input_stream,
@@ -313,16 +469,17 @@ fn build_input(
         cfg,
         capture
     )
-    .with_context(|| format!("cannot open input '{device}' at {SAMPLE_RATE} Hz, buffer {buffer:?}"))
+    .with_context(|| format!("cannot open input '{device}' at {rate} Hz, buffer {buffer:?}"))
 }
 
 fn build_output(
     device: &cpal::Device,
     supported: &SupportedStreamConfig,
+    rate: u32,
     buffer: Option<u32>,
     playout: Playout,
 ) -> Result<Stream> {
-    let cfg = stream_config(supported, buffer);
+    let cfg = stream_config(supported, rate, buffer);
     dispatch_format!(
         supported.sample_format(),
         output_stream,
@@ -330,9 +487,7 @@ fn build_output(
         cfg,
         playout
     )
-    .with_context(|| {
-        format!("cannot open output '{device}' at {SAMPLE_RATE} Hz, buffer {buffer:?}")
-    })
+    .with_context(|| format!("cannot open output '{device}' at {rate} Hz, buffer {buffer:?}"))
 }
 
 fn input_stream<T>(device: &cpal::Device, cfg: StreamConfig, mut capture: Capture) -> Result<Stream>
@@ -350,11 +505,14 @@ where
                     .get(capture.channel)
                     .map(|&v| <f32 as FromSample<T>>::from_sample_(v))
                     .unwrap_or(0.0);
-                peak = peak.max(capture.process(s, &block).abs());
+                capture.process(s, &block, &mut peak);
             }
             publish_peak(&capture.controls.input_peak, peak);
-            let block = (data.len() / capture.channels) as u32;
-            capture.controls.input_block.store(block, Ordering::Relaxed);
+            let frames = (data.len() / capture.channels) as u32;
+            capture
+                .controls
+                .input_block
+                .store(frames, Ordering::Relaxed);
         },
         |e| tracing::error!("input stream error: {e}"),
         None,
@@ -374,20 +532,28 @@ where
     let stream = device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            playout.trim_monitor_backlog();
+            playout.source.trim_monitor_backlog(playout.monitor_backlog);
             let monitor_gain = load_f32(&playout.controls.monitor_gain);
+            let output_gain = load_f32(&playout.controls.output_gain);
             let mut peak = 0.0f32;
             for frame in data.chunks_mut(channels) {
-                let s = playout.next_sample(monitor_gain);
-                peak = peak.max(s.abs());
-                frame.fill(T::from_sample_(s));
+                let [l, r] = playout.next_sample(monitor_gain).map(|s| s * output_gain);
+                peak = peak.max(l.abs()).max(r.abs());
+                if channels == 1 {
+                    frame[0] = T::from_sample_(0.5 * (l + r));
+                } else {
+                    // Even channels get left, odd ones right (every output pair is fed).
+                    for (i, o) in frame.iter_mut().enumerate() {
+                        *o = T::from_sample_(if i % 2 == 0 { l } else { r });
+                    }
+                }
             }
             publish_peak(&playout.controls.output_peak, peak);
-            let block = (data.len() / channels) as u32;
+            let frames = (data.len() / channels) as u32;
             playout
                 .controls
                 .output_block
-                .store(block, Ordering::Relaxed);
+                .store(frames, Ordering::Relaxed);
         },
         |e| tracing::error!("output stream error: {e}"),
         None,
@@ -404,13 +570,12 @@ struct BlockSettings {
 
 /// Input side state, owned by the input callback.
 struct Capture {
-    sender: AudioSender,
-    frame: Vec<f32>,
+    /// `None` when the device already runs at 48 kHz.
+    resampler: Option<PushResampler<1>>,
+    sink: CaptureSink,
     channel: usize,
     channels: usize,
     controls: Arc<AudioControls>,
-    tone: Tone,
-    monitor: rtrb::Producer<f32>,
 }
 
 impl Capture {
@@ -422,40 +587,79 @@ impl Capture {
         }
     }
 
-    /// Processes one input sample and returns what is sent to the server.
+    /// Processes one device-rate input sample.
     #[inline]
-    fn process(&mut self, input: f32, block: &BlockSettings) -> f32 {
-        let s = if block.tone {
-            self.tone.next()
-        } else {
-            input * block.gain
-        };
+    fn process(&mut self, input: f32, block: &BlockSettings, peak: &mut f32) {
+        let x = input * block.gain;
+        match &mut self.resampler {
+            None => self.sink.emit(x, block, peak),
+            Some(r) => {
+                let sink = &mut self.sink;
+                r.push([x], |[s]| sink.emit(s, block, peak));
+            }
+        }
+    }
+}
+
+/// 48 kHz side of the capture path: test tone, local monitor, framing, sending.
+struct CaptureSink {
+    sender: AudioSender,
+    frame: Vec<f32>,
+    tone: Tone,
+    monitor: rtrb::Producer<f32>,
+}
+
+impl CaptureSink {
+    #[inline]
+    fn emit(&mut self, s: f32, block: &BlockSettings, peak: &mut f32) {
+        let s = if block.tone { self.tone.next() } else { s };
         if block.monitor {
             let _ = self.monitor.push(s); // ring full -> drop (output side is not consuming)
         }
+        *peak = peak.max(s.abs());
         self.frame.push(s);
         if self.frame.len() == FRAME_SIZE {
             self.sender.send_frame(&self.frame);
             self.frame.clear();
         }
-        s
     }
 }
 
 /// Output side state, owned by the output callback.
 struct Playout {
-    jitter: Arc<Mutex<JitterBuffer>>,
-    frame: Vec<f32>,
-    pos: usize,
+    source: MixSource,
+    /// `None` when the device already runs at 48 kHz.
+    resampler: Option<PullResampler<2>>,
     channels: usize,
     controls: Arc<AudioControls>,
-    monitor: rtrb::Consumer<f32>,
     monitor_backlog: usize,
 }
 
 impl Playout {
     #[inline]
-    fn next_sample(&mut self, monitor_gain: f32) -> f32 {
+    fn next_sample(&mut self, monitor_gain: f32) -> [f32; 2] {
+        match &mut self.resampler {
+            None => self.source.next(monitor_gain),
+            Some(r) => {
+                let source = &mut self.source;
+                r.pull(|| source.next(monitor_gain))
+            }
+        }
+    }
+}
+
+/// 48 kHz playback source: stereo server mix from the jitter buffer + local monitor.
+struct MixSource {
+    jitter: Arc<Mutex<JitterBuffer>>,
+    /// One interleaved L/R frame (mono mixes are duplicated on reception).
+    frame: Vec<f32>,
+    pos: usize,
+    monitor: rtrb::Consumer<f32>,
+}
+
+impl MixSource {
+    #[inline]
+    fn next(&mut self, monitor_gain: f32) -> [f32; 2] {
         if self.pos == FRAME_SIZE {
             // try_lock: if the network thread holds the lock right now, play a silent
             // frame rather than block the real-time thread.
@@ -467,18 +671,19 @@ impl Playout {
             }
             self.pos = 0;
         }
-        let mut s = self.frame[self.pos];
+        let mut s = [self.frame[2 * self.pos], self.frame[2 * self.pos + 1]];
         self.pos += 1;
         if let Ok(v) = self.monitor.pop() {
-            s += v * monitor_gain;
+            let m = v * monitor_gain;
+            s = [s[0] + m, s[1] + m];
         }
         s
     }
 
     /// Input and output devices may run on different clocks: never let the
     /// monitor ring grow, or local monitoring latency would creep up.
-    fn trim_monitor_backlog(&mut self) {
-        let excess = self.monitor.slots().saturating_sub(self.monitor_backlog);
+    fn trim_monitor_backlog(&mut self, max: usize) {
+        let excess = self.monitor.slots().saturating_sub(max);
         if excess > 0 {
             if let Ok(chunk) = self.monitor.read_chunk(excess) {
                 chunk.commit_all();
@@ -487,7 +692,7 @@ impl Playout {
     }
 }
 
-/// 440 Hz sine used to test the chain without an instrument.
+/// 440 Hz sine (generated at 48 kHz) used to test the chain without an instrument.
 #[derive(Default)]
 struct Tone {
     phase: f32,

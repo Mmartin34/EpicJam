@@ -13,7 +13,12 @@
 
 pub mod config;
 pub mod control;
+pub mod downloads;
 pub mod engine;
 pub mod mixer;
+pub mod recorder;
+pub mod sequence;
 pub mod session;
+pub mod tls;
+pub mod users;
 pub mod web;

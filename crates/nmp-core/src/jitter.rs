@@ -21,7 +21,15 @@
 //! ~30 s). A future improvement is an adaptive resampler, which corrects drift
 //! without audible frame skips.
 //!
+//! **Adaptive mode** (optional): each underrun raises the target by one frame (up to a
+//! maximum); after [`RELAX_FRAMES`] frames without underrun it lowers it by one (down
+//! to the user's minimum). Latency then follows the real conditions instead of a
+//! worst-case guess: a too-small fixed target causes a dropout every few hundred ms.
+//!
 //! All buffers are allocated up front: `push` and `pop` never allocate.
+
+/// Frames without underrun before an adaptive buffer shrinks by one (~30 s).
+pub const RELAX_FRAMES: u64 = 11_250;
 
 /// Counters exposed for monitoring.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +45,8 @@ pub struct JitterStats {
     pub dropped: u64,
     /// Times the buffer was reset because a packet was far outside the window.
     pub resyncs: u64,
+    /// Target changes made by the adaptive mode.
+    pub adaptations: u64,
 }
 
 /// What `pop` produced.
@@ -69,6 +79,9 @@ pub struct JitterBuffer {
     last_frame: Vec<f32>,
     conceal_gain: f32,
     stats: JitterStats,
+    /// `(min, max)` target in adaptive mode.
+    adaptive: Option<(u32, u32)>,
+    clean_frames: u64,
 }
 
 impl JitterBuffer {
@@ -94,6 +107,8 @@ impl JitterBuffer {
             last_frame: vec![0.0; frame_size],
             conceal_gain: 0.0,
             stats: JitterStats::default(),
+            adaptive: None,
+            clean_frames: 0,
         };
         jb.set_target_depth(target_depth);
         jb
@@ -106,6 +121,20 @@ impl JitterBuffer {
         self.target_depth = target.clamp(1, cap / 2);
         let slack = self.target_depth.max(2);
         self.max_depth = (self.target_depth + slack).min(cap - 1);
+    }
+
+    /// Enables adaptive mode between `min` and `max` frames (`None` = fixed target).
+    /// The current target is brought into the range.
+    pub fn set_adaptive(&mut self, range: Option<(u32, u32)>) {
+        self.adaptive = range.map(|(lo, hi)| (lo.max(1), hi.max(lo.max(1))));
+        if let Some((lo, hi)) = self.adaptive {
+            self.set_target_depth(self.target_depth.clamp(lo, hi));
+        }
+        self.clean_frames = 0;
+    }
+
+    pub fn adaptive(&self) -> Option<(u32, u32)> {
+        self.adaptive
     }
 
     pub fn target_depth(&self) -> u32 {
@@ -193,8 +222,23 @@ impl JitterBuffer {
             // Nothing to play: conceal and wait until we are primed again.
             self.primed = false;
             self.stats.underruns += 1;
+            self.clean_frames = 0;
+            if let Some((_, hi)) = self.adaptive {
+                if self.target_depth < hi {
+                    self.set_target_depth(self.target_depth + 1);
+                    self.stats.adaptations += 1;
+                }
+            }
             self.conceal(out);
             return PopOutcome::Concealed;
+        }
+        if let Some((lo, _)) = self.adaptive {
+            self.clean_frames += 1;
+            if self.clean_frames >= RELAX_FRAMES && self.target_depth > lo {
+                self.set_target_depth(self.target_depth - 1);
+                self.stats.adaptations += 1;
+                self.clean_frames = 0;
+            }
         }
 
         let cap = self.slots.len();
@@ -339,5 +383,32 @@ mod tests {
         assert_eq!(b.stats().resyncs, 1);
         assert_eq!(b.pop(&mut out), PopOutcome::Played);
         assert_eq!(out, frame(9.0));
+    }
+
+    #[test]
+    fn adaptive_grows_on_underrun_and_relaxes_after_clean_period() {
+        let mut b = jb(2);
+        b.set_adaptive(Some((2, 5)));
+        let mut out = [0.0; N];
+        b.push(0, &frame(1.0));
+        b.push(1, &frame(1.0));
+        b.pop(&mut out);
+        b.pop(&mut out);
+        assert_eq!(b.pop(&mut out), PopOutcome::Concealed);
+        assert_eq!(b.target_depth(), 3, "underrun grows the target");
+
+        // Steady stream at depth 3 for RELAX_FRAMES frames: shrinks back by one.
+        let mut seq = 2u32;
+        for _ in 0..3 {
+            b.push(seq, &frame(1.0));
+            seq += 1;
+        }
+        for _ in 0..RELAX_FRAMES + 1 {
+            b.push(seq, &frame(1.0));
+            seq += 1;
+            b.pop(&mut out);
+        }
+        assert_eq!(b.target_depth(), 2);
+        assert_eq!(b.stats().adaptations, 2);
     }
 }

@@ -6,7 +6,8 @@ services:
       args:
         http_proxy: ${http_proxy:-}
         https_proxy: ${https_proxy:-}
-        EXTRA_CA_CERT: ${EXTRA_CA_CERT:-}
+      secrets:
+        - extra_ca_cert
     image: epicjam/nmp-server:latest
     restart: unless-stopped
     environment:
@@ -15,11 +16,31 @@ services:
       NMP_JITTER_FRAMES: "2"
       NMP_MAX_CLIENTS: "16"
       RUST_LOG: "info"
+      # Password of the 'admin' account created on first start. If unset, a random one
+      # is printed once in the logs: docker compose logs nmp-server | grep admin
+      NMP_ADMIN_PASSWORD: ${NMP_ADMIN_PASSWORD:-}
+      # Extra names in the self-signed HTTPS certificate (comma-separated).
+      # NMP_TLS_HOSTNAMES: "jam.example.com"
+      # Address shown to musicians on the web panel, if the page host name is not it.
+      # NMP_PUBLIC_AUDIO_ADDR: "jam.example.com:7400"
+    volumes:
+      # Users, TLS certificate, sequences and recordings survive rebuilds and restarts.
+      - epicjam-data:/data
+      # Serve client binaries from the host instead of the ones baked into the image.
+      # - ./dist/clients:/clients:ro
     ports:
       - "7400:7400/udp"
-      # The web panel has no authentication yet: keep it on localhost and reach it
-      # through an SSH tunnel or an authenticating reverse proxy.
+      # HTTPS panel. Bound to localhost by default: expose it (e.g. "8080:8080/tcp")
+      # only if musicians must reach it directly; it requires a login.
       - "127.0.0.1:8080:8080/tcp"
     # Lower latency on a Linux host: skip Docker's NAT layer entirely.
     # Uncomment and remove the `ports:` section above (not supported on Docker Desktop).
     # network_mode: host
+
+volumes:
+  epicjam-data:
+
+secrets:
+  # Base64 CA certificate of a TLS-inspecting proxy, read from the environment at build time.
+  extra_ca_cert:
+    environment: EXTRA_CA_CERT

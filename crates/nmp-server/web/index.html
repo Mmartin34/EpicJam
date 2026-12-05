@@ -3,156 +3,590 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>EpicJam - control panel</title>
-<style>
-  :root { --bg:#111418; --card:#1b2028; --fg:#e6e6e6; --muted:#8a93a0; --ok:#3ecf8e; --warn:#f5a623; --bad:#ff5c5c; --accent:#4f9dff; }
-  * { box-sizing: border-box; }
-  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); }
-  header { padding:12px 20px; display:flex; gap:20px; align-items:center; border-bottom:1px solid #222; }
-  header h1 { font-size:18px; margin:0; }
-  .muted { color:var(--muted); font-size:13px; }
-  main { padding:20px; display:grid; gap:20px; grid-template-columns: 320px 1fr; }
-  section { background:var(--card); border-radius:8px; padding:16px; }
-  h2 { font-size:15px; margin:0 0 12px; }
-  label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:8px 0; font-size:14px; }
-  input[type=number] { width:80px; background:#0d1014; color:var(--fg); border:1px solid #333; border-radius:4px; padding:4px; }
-  .beats { display:flex; gap:6px; margin-top:12px; }
-  .beat { width:24px; height:24px; border-radius:50%; background:#2a313c; }
-  .beat.on { background:var(--accent); }
-  .beat.on.first { background:var(--warn); }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid #262c36; white-space:nowrap; }
-  th { color:var(--muted); font-weight:500; }
-  .meter { width:100px; height:8px; background:#2a313c; border-radius:4px; overflow:hidden; }
-  .meter > div { height:100%; background:var(--ok); }
-  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
-  button { background:#2a313c; color:var(--fg); border:0; border-radius:4px; padding:4px 8px; cursor:pointer; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-</style>
+<title>EpicJam · control room</title>
+<link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
 <header>
-  <h1>🎸 EpicJam</h1>
-  <span class="muted" id="engine"></span>
-</header>
-<main>
-  <div>
-    <section>
-      <h2>Metronome</h2>
-      <label>Enabled <input type="checkbox" id="m-enabled"></label>
-      <label>BPM <input type="number" id="m-bpm" min="20" max="300" step="1"></label>
-      <label>Beats / bar <input type="number" id="m-bpb" min="1" max="16" step="1"></label>
-      <label>Volume <input type="range" id="m-volume" min="0" max="1" step="0.01"></label>
-      <div class="beats" id="beats"></div>
-    </section>
-    <section style="margin-top:20px">
-      <h2>Master</h2>
-      <label>Gain <input type="range" id="master" min="0" max="2" step="0.01"></label>
-    </section>
+  <h1>Epic<span>Jam</span></h1>
+  <span class="pill"><span class="dot" id="engine-dot"></span><span id="engine-text">connecting…</span></span>
+  <span class="fmt num" id="fmt"></span>
+  <span class="spacer"></span>
+  <div class="actions">
+    <button class="rec" id="rec-btn" title="Record the mix"><span class="dot"></span><span id="rec-text">REC</span></button>
+    <button id="join-open">Join the jam</button>
+    <a href="/admin" id="admin-link" hidden><button>Users</button></a>
+    <span class="who" id="who"></span>
+    <button id="pw-btn" title="Change my password">Password</button>
+    <button id="logout">Log out</button>
   </div>
-  <section>
-    <h2>Musicians</h2>
+</header>
+
+<main class="bento">
+  <section class="card s12">
+    <div class="label">Mixer <span class="hint">drag faders · double-click = 0 dB · wheel = fine · M mute · S hear self · R include in recording</span></div>
+    <div class="console" id="console">
+      <div class="placeholder" id="console-empty">No musician connected.</div>
+    </div>
+  </section>
+
+  <section class="card s5">
+    <div class="label">Sequence <span class="hint" id="seq-hint"></span></div>
+    <div class="row-gap" style="margin-bottom:12px">
+      <select id="seq-select" style="flex:1;min-width:0"></select>
+      <button id="seq-load">Load</button>
+      <button id="seq-upload-btn">Upload…</button>
+      <button id="seq-delete" class="danger" title="Delete the selected file">✕</button>
+      <input type="file" id="seq-file" accept=".ac3,.eac3,.wav,.flac,.mp3,.ogg,.m4a" hidden>
+    </div>
+    <div id="seq-loaded" class="sub" style="margin:0 0 8px">No sequence loaded.</div>
+    <div class="progress" id="seq-progress" title="Click to seek"><div id="seq-bar" style="width:0"></div></div>
+    <div class="row" style="margin-top:12px">
+      <span class="row-gap">
+        <button id="seq-play" class="primary">▶ Play</button>
+        <button id="seq-stop">■ Stop</button>
+        <button id="seq-unload">Unload</button>
+      </span>
+      <span class="num" id="seq-time">0:00 / 0:00</span>
+    </div>
+  </section>
+
+  <section class="card s3">
+    <div class="label">Metronome <button id="m-enabled">Off</button></div>
+    <div class="metro">
+      <div class="col"><button data-bpm="-5">−5</button><button data-bpm="-1">−1</button></div>
+      <div class="bpm num" id="m-bpm">120</div>
+      <div class="col"><button data-bpm="5">+5</button><button data-bpm="1">+1</button></div>
+    </div>
+    <div class="beats" id="beats"></div>
+    <div class="row">Beats per bar
+      <span class="stepper"><button data-bpb="-1">−</button><b class="num" id="m-bpb">4</b><button data-bpb="1">+</button></span>
+    </div>
+  </section>
+
+  <section class="card s4">
+    <div class="label">Recordings <span class="hint" id="rec-hint"></span></div>
+    <div class="rec-settings">
+      <select id="rec-format" title="Format of the next recording">
+        <option value="mp3">MP3 320 kbps</option><option value="flac">FLAC 24-bit (lossless)</option>
+      </select>
+      <select id="rec-channels" title="Channels of the next recording">
+        <option value="stereo">Stereo</option><option value="mono">Mono</option>
+      </select>
+    </div>
+    <div class="list" id="recordings"><span class="hint">No recording yet.</span></div>
+  </section>
+
+  <section class="card s3">
+    <div class="label">Musicians</div>
+    <div class="big num" id="t-clients">0</div>
+    <div class="sub" id="t-clients-sub">waiting for players</div>
+  </section>
+  <section class="card s3">
+    <div class="label">Mix load</div>
+    <div class="big num" id="t-mix">0<small>µs / frame</small></div>
+    <div class="bar"><div id="t-mix-bar"></div></div>
+  </section>
+  <section class="card s3">
+    <div class="label">Late ticks</div>
+    <div class="big num" id="t-late">0</div>
+    <div class="sub">must stay at 0 (scheduling health)</div>
+  </section>
+  <section class="card s3">
+    <div class="label">Uptime</div>
+    <div class="big num" id="t-up">0s</div>
+    <div class="sub num" id="t-up-sub"></div>
+  </section>
+
+  <section class="card s12">
+    <div class="label">Link quality</div>
     <table>
-      <thead><tr>
-        <th>Name</th><th>Level</th><th>Gain</th><th>Mute</th><th>Self</th>
-        <th>RTT</th><th>Jitter</th><th>Buffer</th><th>Lost / Late / Underruns</th><th></th>
-      </tr></thead>
-      <tbody id="clients"><tr><td colspan="10" class="muted">No musician connected.</td></tr></tbody>
+      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th>Lost</th><th>Late</th><th>Underruns</th></tr></thead>
+      <tbody id="links"><tr><td colspan="8" class="empty">No musician connected.</td></tr></tbody>
     </table>
   </section>
 </main>
+
+<div class="modal" id="join-modal">
+  <section class="card">
+    <button class="close" id="join-close">✕</button>
+    <div class="label">Join the jam <span class="hint" id="join-hint"></span></div>
+    <div class="sub" style="margin:8px 0 6px">1. Download the client</div>
+    <div class="dls" id="downloads" style="justify-content:flex-start"><span class="hint">Loading…</span></div>
+    <div class="sub" style="margin:18px 0 6px">2. Enter this server address, your user name and password, then Connect</div>
+    <div class="addr"><code class="num" id="join-addr">…</code><button id="join-copy">Copy</button></div>
+  </section>
+</div>
+
 <script>
-// Minimal vanilla JS: polls /api/state and sends PUT/DELETE requests.
-// Inputs being edited by the user are not overwritten by the polling loop.
+'use strict';
+// Receives the engine state pushed over a WebSocket (/api/ws, ~10 updates/s) and drives
+// the engine through the JSON API. All user-provided text
+// (musician names, addresses, file names) is inserted with textContent, never as HTML.
 const $ = (id) => document.getElementById(id);
-const api = (method, path, body) => fetch(path, {
-  method, headers: { 'Content-Type': 'application/json' },
-  body: body === undefined ? undefined : JSON.stringify(body),
-});
+async function api(method, path, body, raw) {
+  const res = await fetch(path, {
+    method, headers: raw ? {} : { 'Content-Type': 'application/json' },
+    body: raw ?? (body === undefined ? undefined : JSON.stringify(body)),
+  });
+  if (res.status === 401) { location.href = '/login'; throw new Error('login required'); }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  return [201, 202, 204].includes(res.status) ? null : res.json();
+}
+const quiet = (p) => p.catch((e) => console.warn(e));
 
-const isEditing = (el) => document.activeElement === el;
+const RECONNECT_MS = 1000;
+// After a local edit, ignore server values for a moment so the control does not jump back.
+const HOLD_MS = 800;
+const METER_FLOOR_DB = -60;
+const HOLD_PEAK_MS = 1500;
 
-function metronomeFromForm() {
+// ---------- dB helpers and fader taper ----------
+// Cubic taper like hardware/REAPER faders: fine resolution around 0 dB.
+const posToGain = (pos, max) => max * pos * pos * pos;
+const gainToPos = (g, max) => Math.cbrt(Math.max(0, g) / max);
+const toDb = (g) => (g <= 1e-6 ? -Infinity : 20 * Math.log10(g));
+const fmtDb = (g) => { const d = toDb(g); return d === -Infinity ? '-inf' : (d > 0 ? '+' : '') + d.toFixed(1); };
+const meterFrac = (db) => Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB));
+const hue = (id) => `hsl(${(id * 67) % 360} 70% 62%)`;
+const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+// ---------- Reusable fader + meter strip ----------
+function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, onStereo, onRec, onPan, onJb, onKick }) {
+  const el = document.createElement('div');
+  el.className = 'strip' + (kind ? ' ' + kind : '');
+  const extra = [
+    onSelf ? '<button class="self" title="Hear own signal in return mix">S</button>' : '',
+    onStereo ? '<button class="stereo" title="Stereo return mix (off: mono, half the bandwidth)">ST</button>' : '',
+    onRec ? '<button class="recsel" title="Include in the recording">R</button>' : '',
+  ].filter(Boolean);
+  const btns = (onMute ? '<button class="mute" title="Mute">M</button>' : '<span></span>') +
+    (extra.length ? extra.join('') : '<span></span>');
+  el.innerHTML = `
+    <div class="top"><span class="title"></span>${onKick ? '<button class="kick" title="Kick">✕</button>' : ''}</div>
+    <div class="info num"></div>
+    <div class="btns${extra.length > 1 ? ' three' : ''}">${btns}</div>
+    <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Pan (double-click: centre)">
+      <input type="range" min="-100" max="100" step="1" value="0"><b class="num">C</b></div>
+    <div class="jb"${onJb ? '' : ' style="visibility:hidden"'}>JB <span><button data-d="-1">−</button> <b class="num">0</b> <button data-d="1">+</button></span></div>
+    <div class="fz"><div class="scale"></div><div class="fader"><div class="cap"></div></div>
+      <div class="meter"><div class="lvl"></div><div class="hold"></div></div></div>
+    <div class="readout num"></div>
+    <div class="name"></div>`;
+  el.querySelector('.title').textContent = title;
+  const nameEl = el.querySelector('.name');
+  nameEl.textContent = name; nameEl.title = name; nameEl.style.background = color;
+
+  const scale = el.querySelector('.scale');
+  for (const db of [6, 0, -6, -12, -24, -48]) {
+    const g = 10 ** (db / 20);
+    if (g > maxGain + 1e-6) continue;
+    const s = document.createElement('span');
+    s.textContent = db > 0 ? '+' + db : db;
+    s.style.top = `${(1 - gainToPos(g, maxGain)) * 100}%`;
+    scale.appendChild(s);
+  }
+
+  const fader = el.querySelector('.fader');
+  const cap = el.querySelector('.cap');
+  const readout = el.querySelector('.readout');
+  const lvl = el.querySelector('.lvl');
+  const hold = el.querySelector('.hold');
+  const st = { gain: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
+
+  const render = () => {
+    cap.style.top = `${(1 - gainToPos(st.gain, maxGain)) * 100}%`;
+    readout.textContent = fmtDb(st.gain);
+  };
+  const setLocal = (g, final) => {
+    st.gain = Math.max(0, Math.min(maxGain, g));
+    st.editedAt = performance.now();
+    render();
+    // Throttle network updates while dragging; always send the final value.
+    if (final || performance.now() - st.lastSent > 40) { st.lastSent = performance.now(); onGain(st.gain); }
+  };
+  const fromPointer = (e) => {
+    const r = fader.getBoundingClientRect();
+    return posToGain(1 - Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)), maxGain);
+  };
+  fader.addEventListener('pointerdown', (e) => { st.dragging = true; fader.setPointerCapture(e.pointerId); setLocal(fromPointer(e)); });
+  fader.addEventListener('pointermove', (e) => { if (st.dragging) setLocal(fromPointer(e)); });
+  fader.addEventListener('pointerup', (e) => { st.dragging = false; setLocal(fromPointer(e), true); });
+  fader.addEventListener('dblclick', () => setLocal(Math.min(1, maxGain), true));
+  fader.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const pos = gainToPos(st.gain, maxGain) - Math.sign(e.deltaY) * 0.01;
+    setLocal(posToGain(Math.max(0, Math.min(1, pos)), maxGain), true);
+  }, { passive: false });
+
+  const toggle = (cls, cb) => {
+    const b = el.querySelector('.' + cls);
+    if (b) b.addEventListener('click', () => { st.editedAt = performance.now(); b.classList.toggle('on'); cb(b.classList.contains('on')); });
+    return b;
+  };
+  const mute = toggle('mute', onMute);
+  const self = toggle('self', onSelf);
+  const stereo = toggle('stereo', onStereo);
+  const rec = toggle('recsel', onRec);
+  const panInput = el.querySelector('.pan input');
+  const panLabel = el.querySelector('.pan b');
+  const showPan = (v) => { panLabel.textContent = v === 0 ? 'C' : (v < 0 ? 'L' : 'R') + Math.abs(v); };
+  if (onPan) {
+    const sendPan = () => { st.editedAt = performance.now(); const v = Number(panInput.value); showPan(v); onPan(v / 100); };
+    panInput.addEventListener('input', sendPan);
+    panInput.addEventListener('dblclick', () => { panInput.value = 0; sendPan(); });
+  }
+  if (onJb) el.querySelectorAll('.jb button').forEach((b) => b.addEventListener('click', () => {
+    st.editedAt = performance.now();
+    const v = Math.max(1, Math.min(32, Number(el.querySelector('.jb b').textContent) + Number(b.dataset.d)));
+    el.querySelector('.jb b').textContent = v;
+    onJb(v);
+  }));
+  if (onKick) el.querySelector('.kick').addEventListener('click', onKick);
+
   return {
-    enabled: $('m-enabled').checked,
-    bpm: Number($('m-bpm').value),
-    beats_per_bar: Number($('m-bpb').value),
-    volume: Number($('m-volume').value),
+    el,
+    // Server -> UI. Skipped while the user is touching this strip.
+    update({ gain, muted, selfOn, stereoOn, recOn, pan, jb, levelDb, info }) {
+      const now = performance.now();
+      if (!st.dragging && now - st.editedAt > HOLD_MS) {
+        st.gain = gain; render();
+        if (mute) mute.classList.toggle('on', !!muted);
+        if (self) self.classList.toggle('on', !!selfOn);
+        if (stereo) stereo.classList.toggle('on', !!stereoOn);
+        if (rec) rec.classList.toggle('on', !!recOn);
+        if (onPan && pan !== undefined) { const v = Math.round(pan * 100); panInput.value = v; showPan(v); }
+        if (onJb && jb !== undefined) el.querySelector('.jb b').textContent = jb;
+      }
+      const db = levelDb ?? -Infinity;
+      lvl.style.height = `${meterFrac(db) * 100}%`;
+      if (db >= st.holdDb || now - st.holdAt > HOLD_PEAK_MS) { st.holdDb = db; st.holdAt = now; }
+      hold.style.bottom = `calc(${meterFrac(st.holdDb) * 100}% - 2px)`;
+      hold.style.opacity = st.holdDb > METER_FLOOR_DB ? 0.85 : 0;
+      if (info !== undefined) el.querySelector('.info').textContent = info;
+    },
   };
 }
-['m-enabled', 'm-bpm', 'm-bpb', 'm-volume'].forEach((id) =>
-  $(id).addEventListener('change', () => api('PUT', '/api/metronome', metronomeFromForm())));
-$('master').addEventListener('input', (e) => api('PUT', '/api/master', { gain: Number(e.target.value) }));
 
-function setIfIdle(el, prop, value) { if (!isEditing(el)) el[prop] = value; }
+// ---------- Fixed strips: sequence, sequence click, metronome click, master ----------
+let metro = { enabled: false, bpm: 120, beats_per_bar: 4, volume: 0.5 };
+let metroEditedAt = 0;
+const sendMetro = () => { metroEditedAt = performance.now(); quiet(api('PUT', '/api/metronome', metro)); renderMetro(); };
+const seqMix = (body) => quiet(api('PUT', '/api/sequence/mix', body));
+const recSrc = (body) => quiet(api('PUT', '/api/record/sources', body));
 
-function qualityClass(value, warn, bad) { return value >= bad ? 'bad' : value >= warn ? 'warn' : 'ok'; }
+const seqStrip = makeStrip({
+  title: 'SEQ', name: 'Sequence', color: '#56c2ff', maxGain: 2, kind: 'special',
+  onGain: (g) => seqMix({ music_gain: g }), onMute: (m) => seqMix({ music_muted: m }),
+  onRec: (v) => recSrc({ sequence: v }),
+});
+const seqClickStrip = makeStrip({
+  title: 'SEQ CLICK', name: 'Seq. click', color: '#f5a623', maxGain: 2, kind: 'special',
+  onGain: (g) => seqMix({ click_gain: g }), onMute: (m) => seqMix({ click_muted: m }),
+  onRec: (v) => recSrc({ sequence_click: v }),
+});
+const clickStrip = makeStrip({
+  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special',
+  onGain: (g) => { metro.volume = g; sendMetro(); },
+  onMute: (m) => { metro.enabled = !m; sendMetro(); },
+  onRec: (v) => recSrc({ click: v }),
+});
+const masterStrip = makeStrip({
+  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master',
+  onGain: (g) => quiet(api('PUT', '/api/master', { gain: g })),
+});
 
-function renderClients(state) {
-  const tbody = $('clients');
-  if (state.clients.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="10" class="muted">No musician connected.</td></tr>';
+const consoleEl = $('console');
+const strips = new Map(); // client id -> strip
+consoleEl.append(seqStrip.el, seqClickStrip.el, clickStrip.el, masterStrip.el);
+
+function clientStrip(c) {
+  let s = strips.get(c.id);
+  if (s) return s;
+  const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
+  s = makeStrip({
+    title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2,
+    onGain: (g) => put({ gain: g }), onMute: (m) => put({ muted: m }),
+    onSelf: (v) => put({ self_monitor: v }), onStereo: (v) => put({ stereo: v }),
+    onPan: (v) => put({ pan: v }), onJb: (v) => put({ jitter_target: v }),
+    onKick: () => quiet(api('DELETE', `/api/clients/${c.id}`)),
+  });
+  strips.set(c.id, s);
+  consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, click, master
+  return s;
+}
+
+// ---------- Metronome card ----------
+$('m-enabled').addEventListener('click', () => { metro.enabled = !metro.enabled; sendMetro(); });
+document.querySelectorAll('[data-bpm]').forEach((b) => b.addEventListener('click', () => {
+  metro.bpm = Math.max(20, Math.min(300, Math.round(metro.bpm) + Number(b.dataset.bpm))); sendMetro();
+}));
+document.querySelectorAll('[data-bpb]').forEach((b) => b.addEventListener('click', () => {
+  metro.beats_per_bar = Math.max(1, Math.min(16, metro.beats_per_bar + Number(b.dataset.bpb))); sendMetro();
+}));
+function renderMetro(beat) {
+  $('m-enabled').textContent = metro.enabled ? 'On' : 'Off';
+  $('m-enabled').classList.toggle('on', metro.enabled);
+  $('m-bpm').textContent = Math.round(metro.bpm);
+  $('m-bpb').textContent = metro.beats_per_bar;
+  const beats = $('beats');
+  if (beats.children.length !== metro.beats_per_bar) {
+    beats.replaceChildren(...Array.from({ length: metro.beats_per_bar }, (_, i) =>
+      Object.assign(document.createElement('div'), { className: 'beat' + (i === 0 ? ' first' : '') })));
+  }
+  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', metro.enabled && i === beat));
+}
+
+// ---------- Sequence card ----------
+let seqState = null;
+let busy = false;
+async function withBusy(label, fn) {
+  if (busy) return;
+  busy = true; $('seq-hint').textContent = label;
+  try { await fn(); $('seq-hint').textContent = ''; } catch (e) { $('seq-hint').textContent = e.message; }
+  busy = false;
+}
+async function loadLibrary(select) {
+  const lib = await api('GET', '/api/sequences');
+  const sel = $('seq-select');
+  const keep = select ?? sel.value;
+  sel.replaceChildren(...lib.files.map((f) => Object.assign(document.createElement('option'), {
+    value: f.name, textContent: `${f.name} (${(f.size / 1048576).toFixed(1)} MB)`,
+  })));
+  if (!lib.files.length) sel.append(Object.assign(document.createElement('option'), { value: '', textContent: 'No sequence: upload one' }));
+  if (keep) sel.value = keep;
+  if (!lib.ffmpeg) $('seq-hint').textContent = 'ffmpeg missing on the server: sequences disabled';
+  for (const id of ['seq-load', 'seq-upload-btn', 'seq-delete']) $(id).disabled = !lib.ffmpeg && id !== 'seq-delete';
+}
+$('seq-upload-btn').onclick = () => $('seq-file').click();
+$('seq-file').onchange = () => {
+  const f = $('seq-file').files[0];
+  if (!f) return;
+  withBusy(`Uploading ${f.name}…`, async () => {
+    await api('PUT', `/api/sequences/${encodeURIComponent(f.name)}`, undefined, f);
+    await loadLibrary(f.name);
+  });
+  $('seq-file').value = '';
+};
+$('seq-load').onclick = () => {
+  const name = $('seq-select').value;
+  if (name) withBusy('Decoding…', () => api('POST', `/api/sequences/${encodeURIComponent(name)}/load`));
+};
+$('seq-delete').onclick = () => {
+  const name = $('seq-select').value;
+  if (name && confirm(`Delete ${name} from the server?`)) withBusy('Deleting…', async () => {
+    await api('DELETE', `/api/sequences/${encodeURIComponent(name)}`);
+    await loadLibrary('');
+  });
+};
+$('seq-play').onclick = () => quiet(api('POST', '/api/sequence/transport', { play: !(seqState && seqState.playing) }));
+$('seq-stop').onclick = () => quiet(api('POST', '/api/sequence/transport', { play: false, seek_s: 0 }));
+$('seq-unload').onclick = () => quiet(api('POST', '/api/sequence/unload'));
+$('seq-progress').onclick = (e) => {
+  if (!seqState) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  quiet(api('POST', '/api/sequence/transport', { seek_s: (e.clientX - r.left) / r.width * seqState.duration_s }));
+};
+function renderSequence(s, rec) {
+  seqState = s;
+  $('seq-loaded').textContent = s ? `Loaded: ${s.name}` : 'No sequence loaded.';
+  $('seq-time').textContent = s ? `${fmtTime(s.position_s)} / ${fmtTime(s.duration_s)}` : '0:00 / 0:00';
+  $('seq-bar').style.width = s ? `${(s.position_s / Math.max(1, s.duration_s)) * 100}%` : '0';
+  $('seq-play').textContent = s && s.playing ? '❚❚ Pause' : '▶ Play';
+  for (const id of ['seq-play', 'seq-stop', 'seq-unload']) $(id).disabled = !s;
+  seqStrip.el.hidden = !s;
+  seqClickStrip.el.hidden = !s;
+  if (s) {
+    seqStrip.update({ gain: s.music_gain, muted: s.music_muted, recOn: rec.include_sequence, levelDb: s.music_level_dbfs, info: `${fmtTime(s.position_s)}\n${s.playing ? 'playing' : 'stopped'}` });
+    seqClickStrip.update({ gain: s.click_gain, muted: s.click_muted, recOn: rec.include_sequence_click, levelDb: s.click_level_dbfs, info: 'monitor\nclick' });
+  }
+}
+
+// ---------- Recording ----------
+let recActive = false;
+let recFile = null;
+$('rec-btn').onclick = async () => {
+  try {
+    await api('POST', recActive ? '/api/record/stop' : '/api/record/start');
+    if (recActive) setTimeout(loadRecordings, 300);
+  } catch (e) { alert(e.message); }
+};
+const sendRecSettings = () => quiet(api('PUT', '/api/record/settings', {
+  format: $('rec-format').value, stereo: $('rec-channels').value === 'stereo',
+}));
+$('rec-format').onchange = sendRecSettings;
+$('rec-channels').onchange = sendRecSettings;
+async function loadRecordings() {
+  const r = await api('GET', '/api/recordings');
+  $('rec-btn').disabled = !r.ffmpeg;
+  $('rec-hint').textContent = r.ffmpeg ? 'applies to the next recording' : 'ffmpeg missing on the server';
+  if (document.activeElement?.tagName !== 'SELECT') {
+    $('rec-format').value = r.settings.format;
+    $('rec-channels').value = r.settings.stereo ? 'stereo' : 'mono';
+  }
+  const box = $('recordings');
+  if (!r.files.length) { box.innerHTML = '<span class="hint">No recording yet.</span>'; return; }
+  box.replaceChildren(...r.files.map((f) => {
+    const row = document.createElement('div');
+    row.className = 'item';
+    const a = Object.assign(document.createElement('a'), { className: 'grow', href: `/recordings/${encodeURIComponent(f.file)}`, textContent: f.file });
+    const size = Object.assign(document.createElement('span'), { className: 'hint', textContent: `${(f.size / 1048576).toFixed(1)} MB` });
+    const del = Object.assign(document.createElement('button'), { className: 'danger', textContent: '✕', title: 'Delete' });
+    del.disabled = f.file === recFile;
+    del.onclick = () => confirm(`Delete ${f.file}?`) && api('DELETE', `/api/recordings/${encodeURIComponent(f.file)}`).then(loadRecordings, (e) => alert(e.message));
+    row.append(a, size, del);
+    return row;
+  }));
+}
+function renderRecord(r) {
+  const was = recActive;
+  recActive = r.active; recFile = r.file;
+  $('rec-btn').classList.toggle('on', r.active);
+  $('rec-text').textContent = r.active ? `REC ${fmtTime(r.elapsed_s)}` : 'REC';
+  $('rec-btn').title = r.active ? `Recording ${r.file} (${r.stereo ? 'stereo' : 'mono'}) — click to stop` : 'Record the mix';
+  if (r.dropped_samples) $('rec-hint').textContent = `⚠ ${r.dropped_samples} samples dropped (disk too slow)`;
+  if (was !== r.active) quiet(loadRecordings());
+}
+
+// ---------- Join modal ----------
+const OS_LABEL = { windows: 'Windows', macos: 'macOS', linux: 'Linux', other: 'Other' };
+function visitorOs() {
+  const p = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent).toLowerCase();
+  return p.includes('win') ? 'windows' : p.includes('mac') ? 'macos' : p.includes('linux') ? 'linux' : '';
+}
+async function loadJoin() {
+  const info = await api('GET', '/api/downloads');
+  // The browser reached us by this host name, so musicians usually can too.
+  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  const addr = info.public_audio_addr || `${host}:${info.audio_port}`;
+  $('join-addr').textContent = addr;
+  $('join-copy').onclick = () => navigator.clipboard?.writeText(addr).then(() => {
+    $('join-copy').textContent = 'Copied'; setTimeout(() => { $('join-copy').textContent = 'Copy'; }, 1200);
+  });
+  $('join-hint').textContent = info.public_audio_addr ? '' : 'address derived from this page · NMP_PUBLIC_AUDIO_ADDR overrides it';
+  const box = $('downloads');
+  if (!info.clients.length) {
+    box.innerHTML = '<span class="hint">No client binaries on this server yet (see README, “Client downloads”).</span>';
     return;
   }
-  // A full redraw is fine at 4 Hz as long as we do not steal focus from an input being edited.
-  if (tbody.contains(document.activeElement)) return;
-  tbody.innerHTML = '';
-  for (const c of state.clients) {
+  const mine = visitorOs();
+  box.replaceChildren(...info.clients.map((c) => {
+    const a = document.createElement('a');
+    a.className = 'dl' + (c.os === mine ? ' mine' : '');
+    a.href = `/download/${encodeURIComponent(c.file)}`;
+    const b = document.createElement('b');
+    b.textContent = `${OS_LABEL[c.os] || c.os} · ${c.arch}`;
+    const s = document.createElement('span');
+    s.textContent = `${c.file} · ${(c.size / 1048576).toFixed(1)} MB`;
+    a.append(b, s);
+    return a;
+  }));
+}
+$('join-open').onclick = () => { $('join-modal').classList.add('open'); quiet(loadJoin()); };
+$('join-close').onclick = () => $('join-modal').classList.remove('open');
+$('join-modal').onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.classList.remove('open'); };
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('join-modal').classList.remove('open'); });
+
+// ---------- Session ----------
+$('logout').onclick = () => api('POST', '/api/logout').finally(() => { location.href = '/login'; });
+$('pw-btn').onclick = async () => {
+  const current = prompt('Current password:');
+  if (!current) return;
+  const next = prompt('New password (8+ characters):');
+  if (!next) return;
+  try { await api('PUT', '/api/me/password', { current, new: next }); alert('Password changed. Your audio client must use it from now on.'); }
+  catch (e) { alert(e.message); }
+};
+
+// ---------- Rendering ----------
+const cls = (v, warn, bad) => (v >= bad ? 'bad' : v >= warn ? 'warn' : 'ok');
+const fmtUptime = (s) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${Math.floor(s % 60)}s` : `${Math.floor(s)}s`; };
+
+function renderLinks(clients) {
+  const tbody = $('links');
+  if (!clients.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">No musician connected.</td></tr>';
+    return;
+  }
+  tbody.replaceChildren(...clients.map((c) => {
     const tr = document.createElement('tr');
-    const levelPct = Math.max(0, Math.min(100, (c.level_dbfs + 60) / 60 * 100));
-    const rtt = c.rtt_ms == null ? '-' : c.rtt_ms.toFixed(1) + ' ms';
-    tr.innerHTML = `
-      <td></td>
-      <td><div class="meter"><div style="width:${levelPct}%"></div></div></td>
-      <td><input type="range" min="0" max="2" step="0.01" value="${c.gain}" data-k="gain"></td>
-      <td><input type="checkbox" ${c.muted ? 'checked' : ''} data-k="muted"></td>
-      <td><input type="checkbox" ${c.self_monitor ? 'checked' : ''} data-k="self_monitor"></td>
-      <td class="${qualityClass(c.rtt_ms ?? 0, 40, 80)}">${rtt}</td>
-      <td class="${qualityClass(c.jitter_ms, 1, 3)}">${c.jitter_ms.toFixed(2)} ms</td>
-      <td>${c.jb_depth}/<input type="number" min="1" max="32" value="${c.jb_target}" data-k="jitter_target" style="width:50px">
-          (${(c.jb_target * state.frame_ms).toFixed(1)} ms)</td>
-      <td>${c.lost} / ${c.late} / ${c.underruns}</td>
-      <td><button data-kick>Kick</button></td>`;
-    tr.cells[0].textContent = `${c.name} (#${c.id})`; // textContent: never inject a client-provided name as HTML
-    tr.cells[0].title = c.addr;
-    tr.querySelectorAll('[data-k]').forEach((input) => input.addEventListener('change', () => {
-      const v = input.type === 'checkbox' ? input.checked : Number(input.value);
-      api('PUT', `/api/clients/${c.id}`, { [input.dataset.k]: v });
-    }));
-    tr.querySelector('[data-kick]').addEventListener('click', () => api('DELETE', `/api/clients/${c.id}`));
-    tbody.appendChild(tr);
-  }
+    const cells = [
+      [c.name, ''], [c.addr, ''],
+      [c.rtt_ms == null ? '—' : `${c.rtt_ms.toFixed(1)} ms`, cls(c.rtt_ms ?? 0, 40, 80)],
+      [`${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3)],
+      [`${c.jb_depth}/${c.jb_target}`, ''],
+      [c.lost, cls(c.lost, 1, 50)], [c.late, cls(c.late, 1, 50)], [c.underruns, cls(c.underruns, 1, 50)],
+    ];
+    for (const [text, k] of cells) {
+      const td = document.createElement('td');
+      td.textContent = text; td.className = 'num ' + k;
+      tr.appendChild(td);
+    }
+    tr.cells[0].style.color = hue(c.id);
+    return tr;
+  }));
 }
 
-function renderBeats(state) {
-  const n = state.metronome.beats_per_bar;
-  const beats = $('beats');
-  if (beats.children.length !== n) {
-    beats.innerHTML = '';
-    for (let i = 0; i < n; i++) beats.appendChild(Object.assign(document.createElement('div'), { className: 'beat' + (i === 0 ? ' first' : '') }));
+function render(state) {
+  $('engine-dot').className = 'dot ok';
+  $('engine-text').textContent = 'engine running';
+  $('fmt').textContent = `${state.sample_rate / 1000} kHz · ${state.frame_size} samples · ${state.frame_ms.toFixed(2)} ms/frame`;
+
+  const n = state.clients.length;
+  $('t-clients').textContent = n;
+  $('t-clients-sub').textContent = n ? state.clients.map((c) => c.name).join(', ') : 'waiting for players';
+  const budget = state.frame_ms * 1000;
+  $('t-mix').firstChild.nodeValue = state.mix_time_us.toFixed(0);
+  $('t-mix-bar').style.width = `${Math.min(100, (state.mix_time_us / budget) * 100)}%`;
+  $('t-late').textContent = state.late_ticks;
+  $('t-late').className = 'big num ' + (state.late_ticks ? 'warn' : 'ok');
+  $('t-up').textContent = fmtUptime(state.uptime_s);
+  $('t-up-sub').textContent = `${state.uptime_s.toFixed(0)} s`;
+
+  if (performance.now() - metroEditedAt > HOLD_MS) metro = { ...state.metronome };
+  renderMetro(state.metronome_beat);
+  const rec = state.record;
+  clickStrip.update({ gain: state.metronome.volume, muted: !state.metronome.enabled, recOn: rec.include_click, levelDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
+  masterStrip.update({ gain: state.master_gain, levelDb: state.master_level_dbfs, info: 'N−1 mixes\nsoft clip' });
+  renderSequence(state.sequence, rec);
+  renderRecord(rec);
+
+  const alive = new Set(state.clients.map((c) => c.id));
+  for (const [id, s] of strips) if (!alive.has(id)) { s.el.remove(); strips.delete(id); }
+  for (const c of state.clients) {
+    const rtt = c.rtt_ms == null ? '—' : c.rtt_ms.toFixed(1);
+    clientStrip(c).update({
+      gain: c.gain, muted: c.muted, selfOn: c.self_monitor, stereoOn: c.stereo, pan: c.pan,
+      jb: c.jb_target, levelDb: c.level_dbfs,
+      info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}`,
+    });
   }
-  [...beats.children].forEach((b, i) => b.classList.toggle('on', state.metronome.enabled && i === state.metronome_beat));
+  $('console-empty').style.display = n ? 'none' : '';
+  renderLinks(state.clients);
 }
 
-async function poll() {
-  try {
-    const state = await (await fetch('/api/state')).json();
-    $('engine').textContent =
-      `${state.sample_rate / 1000} kHz · ${state.frame_size} samples/frame (${state.frame_ms.toFixed(2)} ms) · ` +
-      `mix ${state.mix_time_us.toFixed(0)} µs/frame · late ticks ${state.late_ticks} · up ${state.uptime_s.toFixed(0)} s`;
-    setIfIdle($('m-enabled'), 'checked', state.metronome.enabled);
-    setIfIdle($('m-bpm'), 'value', state.metronome.bpm);
-    setIfIdle($('m-bpb'), 'value', state.metronome.beats_per_bar);
-    setIfIdle($('m-volume'), 'value', state.metronome.volume);
-    setIfIdle($('master'), 'value', state.master_gain);
-    renderBeats(state);
-    renderClients(state);
-  } catch (e) {
-    $('engine').textContent = 'server unreachable';
-  }
+// Server push instead of polling: one long-lived connection, no request per update.
+function connectState() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
+  ws.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (err) { console.warn(err); } };
+  ws.onclose = (e) => {
+    $('engine-dot').className = 'dot bad';
+    $('engine-text').textContent = 'server unreachable';
+    if (e.code === 4401) { location.href = '/login'; return; }
+    // A refused upgrade (expired session) is only visible as a close: /api/me redirects on 401.
+    quiet(api('GET', '/api/me'));
+    setTimeout(connectState, RECONNECT_MS);
+  };
 }
-setInterval(poll, 250);
-poll();
+
+api('GET', '/api/me').then((me) => {
+  $('who').textContent = me.username;
+  $('admin-link').hidden = !me.admin;
+}, () => {});
+renderMetro();
+quiet(loadLibrary());
+quiet(loadRecordings());
+connectState();
 </script>
 </body>
 </html>

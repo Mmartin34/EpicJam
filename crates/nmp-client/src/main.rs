@@ -8,7 +8,12 @@
 //! - `run`:     play with the band (capture instrument, play back the server mix).
 //! - `probe`:   headless network/server latency measurement (no audio hardware needed).
 
+// Release builds on Windows are GUI-subsystem programs: no console window when the
+// client is double-clicked. CLI subcommands re-attach to the terminal (see `console`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod audio;
+mod console;
 mod gui;
 mod net;
 mod probe;
@@ -48,12 +53,14 @@ enum Command {
 
 #[derive(clap::Args)]
 struct RunArgs {
-    /// Server UDP address, e.g. jam.example.com:7400
+    /// Server UDP address, e.g. jam.example.com (port 7400 if omitted) or jam.example.com:7400
     #[arg(long, short)]
     server: String,
-    /// Name displayed in the web panel.
-    #[arg(long, short, default_value = "musician")]
-    name: String,
+    #[command(flatten)]
+    credentials: Credentials,
+    /// Audio host / driver API (e.g. ASIO, WASAPI). Defaults to ASIO when a driver is installed.
+    #[arg(long)]
+    host: Option<String>,
     /// Input device (substring of its name). Default device if omitted.
     #[arg(long)]
     input_device: Option<String>,
@@ -66,9 +73,13 @@ struct RunArgs {
     /// Audio device buffer in frames. Lower = less latency, more risk of glitches. 0 = driver default.
     #[arg(long, default_value_t = 128)]
     buffer: u32,
-    /// Client jitter buffer target in frames (1 frame = 2.67 ms).
+    /// Client jitter buffer target in frames (1 frame = 2.67 ms). With the automatic
+    /// mode (default), the minimum the buffer shrinks back to.
     #[arg(long, default_value_t = 2)]
     jitter_frames: u32,
+    /// Keep the jitter buffer fixed instead of growing it after underruns.
+    #[arg(long)]
+    no_auto_jitter: bool,
     /// Linear input gain.
     #[arg(long, default_value_t = 1.0)]
     input_gain: f32,
@@ -81,13 +92,30 @@ struct RunArgs {
     /// Ask the server to include your own signal in your mix.
     #[arg(long)]
     self_monitor: bool,
+    /// Linear headphones level (mix + local monitor).
+    #[arg(long, default_value_t = 1.0)]
+    output_gain: f32,
+}
+
+/// Account created by the server admin (Users page).
+#[derive(clap::Args)]
+struct Credentials {
+    /// User name (also displayed in the mixer).
+    #[arg(long, short, alias = "name")]
+    user: String,
+    /// Password. Prefer the NMP_PASSWORD environment variable: command lines are visible
+    /// to other processes and saved in shell history.
+    #[arg(long, env = "NMP_PASSWORD", hide_env_values = true)]
+    password: String,
 }
 
 #[derive(clap::Args)]
 struct ProbeArgs {
-    /// Server UDP address, e.g. jam.example.com:7400
+    /// Server UDP address, e.g. jam.example.com (port 7400 if omitted) or jam.example.com:7400
     #[arg(long, short)]
     server: String,
+    #[command(flatten)]
+    credentials: Credentials,
     /// Probe duration in seconds.
     #[arg(long, default_value_t = 10)]
     seconds: u64,
@@ -97,6 +125,10 @@ struct ProbeArgs {
 }
 
 fn main() -> Result<()> {
+    // Any argument means CLI use (subcommand, --help...): print to the calling terminal.
+    if std::env::args_os().len() > 1 {
+        console::attach_parent_console();
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -106,7 +138,11 @@ fn main() -> Result<()> {
     let command = Cli::parse().command.unwrap_or(Command::Gui);
     if matches!(command, Command::Gui) {
         // The window handles its own lifecycle; no Ctrl+C handler needed.
-        return gui::run();
+        if let Err(e) = gui::run() {
+            console::report_fatal(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -122,7 +158,8 @@ fn main() -> Result<()> {
         Command::Probe(args) => {
             let conn = Connection::connect(
                 &args.server,
-                "latency-probe",
+                &args.credentials.user,
+                &args.credentials.password,
                 FLAG_SELF_MONITOR,
                 CONNECT_TIMEOUT,
             )?;
@@ -143,8 +180,15 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
     } else {
         0
     };
-    let conn = Connection::connect(&args.server, &args.name, flags, CONNECT_TIMEOUT)?;
+    let conn = Connection::connect(
+        &args.server,
+        &args.credentials.user,
+        &args.credentials.password,
+        flags,
+        CONNECT_TIMEOUT,
+    )?;
     let opts = audio::AudioOptions {
+        host: args.host,
         input_device: args.input_device,
         output_device: args.output_device,
         input_channel: args.input_channel,
@@ -155,7 +199,29 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
         args.local_monitor,
         args.test_tone,
     ));
-    let session = Session::start(conn, &opts, controls, args.jitter_frames)?;
+    controls.set_output_gain(args.output_gain);
+    let session = Session::start(
+        conn,
+        &opts,
+        controls,
+        args.jitter_frames,
+        !args.no_auto_jitter,
+    )?;
+    if let Some(i) = session.stream_info() {
+        println!(
+            "Audio: {} | in '{}' @ {} Hz | out '{}' @ {} Hz{}",
+            i.host,
+            i.input,
+            i.input_rate,
+            i.output,
+            i.output_rate,
+            if i.resampling() {
+                " (resampled to 48 kHz)"
+            } else {
+                ""
+            }
+        );
+    }
     println!(
         "Connected as #{}. Press Ctrl+C to leave.",
         session.client_id()
@@ -166,11 +232,13 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
         std::thread::sleep(Duration::from_secs(1));
         let s = session.status();
         println!(
-            "RTT {:6.2} ms | jitter buffer {}/{} ({:.1} ms) | lost {} late {} underruns {} dropped {}",
+            "RTT {:6.2} ms | {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} dropped {}",
             s.rtt_ms.unwrap_or(0.0),
+            if s.stereo { "stereo" } else { "mono" },
             s.jb_depth,
             s.jb_target,
             s.jb_target_ms(),
+            if s.jb_auto { ", auto" } else { "" },
             s.jitter.lost,
             s.jitter.late,
             s.jitter.underruns,

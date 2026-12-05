@@ -19,14 +19,26 @@ use std::fmt;
 pub enum CodecId {
     /// Signed 16-bit little-endian PCM, mono.
     Pcm16 = 1,
-    // Reserved: Opus = 2,
+    /// Signed 16-bit little-endian PCM, stereo interleaved (L, R, L, R...).
+    /// Used for the return mix when stereo is enabled (2x the downlink bandwidth).
+    Pcm16Stereo = 2,
+    // Reserved: Opus = 3,
 }
 
 impl CodecId {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Pcm16),
+            2 => Some(Self::Pcm16Stereo),
             _ => None,
+        }
+    }
+
+    /// Audio channels carried by one packet.
+    pub fn channels(self) -> usize {
+        match self {
+            Self::Pcm16 => 1,
+            Self::Pcm16Stereo => 2,
         }
     }
 }
@@ -62,9 +74,12 @@ pub trait AudioEncoder: Send {
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>);
 }
 
-/// Turns bytes back into a frame of f32 samples.
+/// Turns bytes back into a frame of f32 samples (interleaved when multichannel).
 pub trait AudioDecoder: Send {
     fn id(&self) -> CodecId;
+    fn channels(&self) -> usize {
+        self.id().channels()
+    }
     /// Decodes into `out`; `out.len()` is the expected number of samples.
     fn decode(&mut self, data: &[u8], out: &mut [f32]) -> Result<(), CodecError>;
 }
@@ -93,24 +108,54 @@ impl AudioDecoder for Pcm16 {
     }
 
     fn decode(&mut self, data: &[u8], out: &mut [f32]) -> Result<(), CodecError> {
-        if data.len() != out.len() * 2 {
-            return Err(CodecError::BadLength {
-                expected: out.len() * 2,
-                got: data.len(),
-            });
-        }
-        let (pairs, _) = data.as_chunks::<2>();
-        for (dst, &pair) in out.iter_mut().zip(pairs) {
-            *dst = i16::from_le_bytes(pair) as f32 / i16::MAX as f32;
-        }
-        Ok(())
+        decode_s16(data, out)
     }
+}
+
+/// Stateless 16-bit PCM, stereo interleaved. Same sample format as [`Pcm16`]: only
+/// the codec id (and thus the expected frame length) differs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Pcm16Stereo;
+
+impl AudioEncoder for Pcm16Stereo {
+    fn id(&self) -> CodecId {
+        CodecId::Pcm16Stereo
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) {
+        Pcm16.encode(pcm, out);
+    }
+}
+
+impl AudioDecoder for Pcm16Stereo {
+    fn id(&self) -> CodecId {
+        CodecId::Pcm16Stereo
+    }
+
+    fn decode(&mut self, data: &[u8], out: &mut [f32]) -> Result<(), CodecError> {
+        decode_s16(data, out)
+    }
+}
+
+fn decode_s16(data: &[u8], out: &mut [f32]) -> Result<(), CodecError> {
+    if data.len() != out.len() * 2 {
+        return Err(CodecError::BadLength {
+            expected: out.len() * 2,
+            got: data.len(),
+        });
+    }
+    let (pairs, _) = data.as_chunks::<2>();
+    for (dst, &pair) in out.iter_mut().zip(pairs) {
+        *dst = i16::from_le_bytes(pair) as f32 / i16::MAX as f32;
+    }
+    Ok(())
 }
 
 /// Factory: builds a decoder for a codec id received from the network.
 pub fn decoder_for(id: u8) -> Result<Box<dyn AudioDecoder>, CodecError> {
     match CodecId::from_u8(id) {
         Some(CodecId::Pcm16) => Ok(Box::new(Pcm16)),
+        Some(CodecId::Pcm16Stereo) => Ok(Box::new(Pcm16Stereo)),
         None => Err(CodecError::UnknownCodec(id)),
     }
 }

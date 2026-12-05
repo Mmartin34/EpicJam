@@ -2,21 +2,25 @@
 //!
 //! Shared, I/O-free building blocks used by both the server and the client:
 //!
+//! - [`auth`]: password key derivation and the UDP challenge/response.
 //! - [`protocol`]: binary UDP wire format (zero-copy decoding).
 //! - [`codec`]: audio payload encoders/decoders behind traits (PCM16 today, Opus later).
 //! - [`jitter`]: sequence-indexed jitter buffer with loss concealment and drift control.
 //! - [`metronome`]: sample-accurate click generator.
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
+//! - [`resample`]: low-latency sample-rate conversion (devices not running at 48 kHz).
 //! - [`stats`]: network quality estimators (RFC 3550 inter-arrival jitter).
 //!
 //! Everything here is deterministic and allocation-free on the hot path so it can be
 //! unit-tested in isolation and called from real-time audio callbacks.
 
+pub mod auth;
 pub mod codec;
 pub mod dsp;
 pub mod jitter;
 pub mod metronome;
 pub mod protocol;
+pub mod resample;
 pub mod stats;
 
 /// Global audio parameters shared by every participant of a session.

@@ -1,0 +1,174 @@
+/* Shared dark-bento stylesheet (control panel, login, admin). The palette matches the
+   desktop client (crates/nmp-client/src/gui.rs, module palette): keep them in sync. */
+:root {
+  --bg: #0b0d10; --card: #14171c; --card-2: #191d23; --line: #23272f;
+  --fg: #e8eaed; --muted: #8b93a1; --dim: #5b6270;
+  --accent: #8b7cff; --ok: #3ecf8e; --warn: #f5a623; --bad: #ff5c5c;
+  --radius: 18px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body {
+  font: 14px/1.4 Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: radial-gradient(1200px 600px at 10% -10%, #1a1640 0%, transparent 60%), var(--bg);
+  min-height: 100vh;
+}
+.num { font-variant-numeric: tabular-nums; }
+header { display: flex; align-items: center; gap: 14px; padding: 18px 24px 6px; }
+header h1 { margin: 0; font-size: 20px; letter-spacing: .3px; }
+header h1 span { color: var(--accent); }
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: 999px;
+        background: var(--card); border: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+.dot.bad { background: var(--bad); }
+header .spacer { flex: 1; }
+header .fmt { color: var(--muted); font-size: 12px; }
+
+.bento { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px; padding: 14px 24px 24px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px;
+        min-width: 0; }
+.label { font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); margin-bottom: 8px;
+         display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.big { font-size: 34px; font-weight: 650; line-height: 1.1; }
+.big small { font-size: 14px; color: var(--muted); font-weight: 500; margin-left: 4px; }
+.sub { color: var(--muted); font-size: 12px; margin-top: 6px; }
+.s3 { grid-column: span 3; } .s4 { grid-column: span 4; } .s5 { grid-column: span 5; } .s8 { grid-column: span 8; } .s12 { grid-column: span 12; }
+@media (max-width: 1100px) { .s3 { grid-column: span 6; } .s4, .s5, .s8 { grid-column: span 12; } }
+@media (max-width: 620px) { .s3 { grid-column: span 12; } }
+.bar { height: 6px; border-radius: 3px; background: var(--card-2); overflow: hidden; margin-top: 10px; }
+.bar > div { height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+
+button { font: inherit; color: var(--fg); background: var(--card-2); border: 1px solid var(--line);
+         border-radius: 10px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: #343a45; }
+button.on { background: var(--accent); border-color: var(--accent); color: #0b0d10; font-weight: 600; }
+
+/* Metronome card */
+.metro { display: flex; align-items: center; gap: 14px; }
+.metro .bpm { font-size: 56px; font-weight: 700; min-width: 3ch; text-align: center; }
+.metro .col { display: flex; flex-direction: column; gap: 6px; }
+.metro .col button { width: 40px; padding: 4px 0; }
+.beats { display: flex; gap: 8px; margin: 16px 0 12px; }
+.beat { flex: 1; height: 10px; border-radius: 5px; background: var(--card-2); transition: background .08s; }
+.beat.on { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+.beat.on.first { background: var(--warn); box-shadow: 0 0 12px var(--warn); }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; color: var(--muted); }
+.stepper { display: inline-flex; align-items: center; gap: 6px; }
+.stepper button { padding: 2px 9px; border-radius: 8px; }
+.stepper b { color: var(--fg); min-width: 2ch; text-align: center; }
+
+/* Link quality card */
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+tr:last-child td { border-bottom: 0; }
+.empty { color: var(--dim); padding: 18px 8px; }
+
+/* Mixer console, REAPER-like: vertical strips, dB-scaled faders and meters. */
+.console { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; align-items: stretch; }
+.strip { width: 108px; flex: 0 0 auto; background: var(--card-2); border: 1px solid var(--line); border-radius: 14px;
+         display: flex; flex-direction: column; align-items: stretch; padding: 8px; gap: 6px; position: relative; }
+.strip.special { background: #1b1a2a; }
+.strip.master { background: #221c2e; border-color: #3a2f55; }
+.strip .top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); min-height: 22px; }
+.strip .kick { padding: 0 6px; border-radius: 6px; font-size: 12px; line-height: 18px; color: var(--muted); }
+.strip .kick:hover { color: var(--bad); border-color: var(--bad); }
+.strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: 42px; white-space: pre-line; }
+.strip .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.strip .btns button { padding: 3px 0; font-size: 11px; font-weight: 700; border-radius: 6px; }
+.strip .btns button.mute.on { background: var(--bad); border-color: var(--bad); color: #fff; }
+.strip .btns button.self.on { background: var(--warn); border-color: var(--warn); color: #111; }
+.strip .jb { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.strip .jb button { padding: 0 6px; font-size: 11px; border-radius: 6px; }
+.strip .jb b { color: var(--fg); font-weight: 600; }
+
+.fz { display: flex; gap: 5px; height: 240px; justify-content: center; }
+.scale { position: relative; width: 22px; font-size: 9px; color: var(--dim); }
+.scale span { position: absolute; right: 0; transform: translateY(-50%); }
+.fader { position: relative; width: 26px; cursor: ns-resize; touch-action: none; }
+.fader::before { content: ""; position: absolute; left: 11px; width: 4px; top: 0; bottom: 0; border-radius: 2px;
+                 background: #0c0e12; box-shadow: inset 0 0 0 1px #2a2f38; }
+.fader .cap { position: absolute; left: 0; width: 26px; height: 34px; margin-top: -17px; border-radius: 6px;
+              background: linear-gradient(#5d6472, #3a404b 45%, #2a2f38 55%, #444b57); border: 1px solid #626a78;
+              box-shadow: 0 2px 6px rgba(0,0,0,.6); }
+.fader .cap::after { content: ""; position: absolute; left: 3px; right: 3px; top: 16px; height: 2px; background: #e8eaed; }
+.meter { position: relative; width: 10px; border-radius: 3px; background: #0c0e12; overflow: hidden;
+         box-shadow: inset 0 0 0 1px #2a2f38; }
+.meter .lvl { position: absolute; left: 0; right: 0; bottom: 0; height: 0;
+              background: linear-gradient(to top, #2fbf71 0%, #3ecf8e 70%, #f5a623 82%, #ff5c5c 95%);
+              background-size: 100% 240px; background-position: bottom; transition: height .09s linear; }
+.meter .hold { position: absolute; left: 0; right: 0; height: 2px; background: var(--fg); opacity: .8; bottom: 0; }
+.readout { text-align: center; font-size: 12px; background: #0c0e12; border: 1px solid var(--line); border-radius: 6px;
+           padding: 2px 0; }
+.name { text-align: center; font-size: 12px; font-weight: 600; padding: 5px 4px; border-radius: 7px; color: #0b0d10;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.console .placeholder { color: var(--dim); align-self: center; padding: 0 20px; }
+.hint { color: var(--dim); font-size: 11px; }
+
+/* Join card: server address + client downloads */
+.join { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+.addr { display: flex; align-items: center; gap: 10px; }
+.addr code { font: 600 22px/1.2 ui-monospace, "Cascadia Code", Consolas, monospace; background: var(--card-2);
+             border: 1px solid var(--line); border-radius: 12px; padding: 8px 14px; }
+.dls { display: flex; gap: 10px; flex-wrap: wrap; flex: 1; justify-content: flex-end; }
+.dl { display: flex; flex-direction: column; gap: 2px; padding: 10px 16px; border-radius: 12px; text-decoration: none;
+      color: var(--fg); background: var(--card-2); border: 1px solid var(--line); min-width: 170px; }
+.dl:hover { border-color: #343a45; }
+.dl b { font-size: 14px; }
+.dl span { font-size: 11px; color: var(--muted); }
+.dl.mine { background: var(--accent); border-color: var(--accent); color: #0b0d10; }
+.dl.mine span { color: #1d1747; }
+
+/* ---------- Header actions ---------- */
+header .actions { display: flex; gap: 8px; align-items: center; }
+header .who { color: var(--muted); font-size: 12px; }
+button.rec { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+button.rec .dot { width: 10px; height: 10px; background: var(--bad); box-shadow: none; }
+button.rec.on { background: var(--bad); border-color: var(--bad); color: #fff; }
+button.rec.on .dot { background: #fff; animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+button.primary { background: var(--accent); border-color: var(--accent); color: #0b0d10; font-weight: 600; }
+button.danger:hover { border-color: var(--bad); color: var(--bad); }
+button:disabled { opacity: .45; cursor: default; }
+
+/* ---------- Strip extras: record-include toggle ---------- */
+.strip .btns.three { grid-template-columns: 1fr 1fr 1fr; }
+.strip .btns button.recsel.on { background: var(--bad); border-color: var(--bad); color: #fff; }
+.strip .btns button.stereo.on { background: var(--ok); border-color: var(--ok); color: #111; }
+.strip .pan { display: flex; align-items: center; gap: 4px; font-size: 10px; color: var(--muted); }
+.strip .pan input { flex: 1; min-width: 0; height: 14px; accent-color: var(--accent); }
+.strip .pan b { width: 26px; text-align: right; color: var(--fg); font-weight: 600; }
+
+/* ---------- Modal ---------- */
+.modal { position: fixed; inset: 0; background: rgba(5,6,8,.72); display: none; align-items: center;
+         justify-content: center; z-index: 10; backdrop-filter: blur(4px); }
+.modal.open { display: flex; }
+.modal .card { width: min(760px, 92vw); max-height: 88vh; overflow: auto; }
+.modal .close { float: right; }
+
+/* ---------- Forms, lists ---------- */
+input[type=text], input[type=password], select {
+  font: inherit; color: var(--fg); background: var(--card-2); border: 1px solid var(--line);
+  border-radius: 10px; padding: 8px 12px; outline: none; }
+input[type=text]:focus, input[type=password]:focus, select:focus { border-color: var(--accent); }
+.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.field label { font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); }
+.error { color: var(--bad); font-size: 13px; min-height: 18px; }
+.list { display: flex; flex-direction: column; gap: 6px; }
+.list .item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px;
+              background: var(--card-2); border: 1px solid var(--line); font-size: 13px; }
+.list .item .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list .item a { color: var(--accent); text-decoration: none; }
+.row-gap { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.progress { position: relative; height: 8px; border-radius: 4px; background: var(--card-2); cursor: pointer; }
+.progress > div { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--accent); }
+.tag { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--card-2); border: 1px solid var(--line);
+       color: var(--muted); }
+.tag.admin { color: var(--accent); border-color: var(--accent); }
+.center-page { min-height: 100vh; display: flex; align-items: center; justify-content: center; }/* The hidden attribute must win over component display rules (e.g. mixer strips). */
+[hidden] { display: none !important; }
+/* Keep strips aligned when a strip has no M/S/R buttons (master). */
+.strip .btns { min-height: 24px; }.rec-settings { display: flex; gap: 6px; margin-bottom: 8px; }
+.rec-settings select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }

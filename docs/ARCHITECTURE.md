@@ -89,9 +89,14 @@ The server never lets anything slow touch the audio path.
   `control.rs`:
   * web -> engine: an mpsc command queue drained with `try_recv` at each tick;
   * engine -> web: a `ServerSnapshot` published every 100 ms with `try_lock`
-    (skipped if the web side is reading).
+    (skipped if the web side is reading). One web task serializes it once per period
+    and pushes it to every open panel over a WebSocket (`/api/ws`, `tokio::watch`:
+    a slow browser skips states, nothing queues). No polling: no HTTP request, header
+    or TLS round trip per update competing with the audio on the server uplink.
 
 Any future feature (video, recording, chat, auth) goes on the control-plane side.
+The client download service (`downloads.rs`, `/api/downloads`, `/download/{file}`)
+is an example: it only reads a folder of prebuilt binaries, never the engine.
 
 Scheduling detail: the engine uses a **non-blocking socket polled with 200 µs sleeps**
 until the tick deadline rather than `recv` with a timeout, because socket timeouts
@@ -107,9 +112,11 @@ endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation
 
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
-| Hello   | C -> S    | join (name, flags e.g. self-monitor)                 |
-| Welcome | S -> C    | session token, client id, audio format check         |
-| Reject  | S -> C    | server full                                          |
+| Hello     | C -> S  | join (user name, flags e.g. self-monitor)            |
+| Challenge | S -> C  | user's salt + fresh random nonce                     |
+| Auth      | C -> S  | nonce + HMAC-SHA256(Argon2id(password, salt), nonce) |
+| Welcome   | S -> C  | session token, client id, audio format check         |
+| Reject    | S -> C  | server full / bad credentials                        |
 | Audio   | both      | token, sequence number, codec id, payload            |
 | Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel)    |
 | Pong    | S -> C    | ping echo                                            |
@@ -129,7 +136,9 @@ buffering, for no gain with a native client and a public server.
   client, so if the NAT changes its public port (rebinding) the server just follows.
 * **Jitter**: absorbed by a jitter buffer on each side (`nmp-core/src/jitter.rs`),
   indexed by sequence number (handles reordering). Target depth is tunable per client
-  from the web panel: a fibre user may run at 1 frame, a Wi-Fi user needs more.
+  from the web panel: a fibre user may run at 1 frame, a Wi-Fi user needs more. The
+  client buffer is **adaptive** by default: +1 frame per underrun (max 8), -1 frame
+  after 30 s without underrun (down to the user's minimum).
 * **Loss**: missing frames are concealed by repeating the last frame with a fast fade,
   then playout continues. Late packets are discarded.
 * **Clock drift**: each sound card runs at its own rate (±100 ppm ≈ one frame every
@@ -145,15 +154,25 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   period is fixed by Windows (10 ms = 480 samples) regardless of the requested buffer.
   Measured on a laptop: frames leave in bursts of ~4, giving ~3.8 ms inter-arrival
   jitter and ~26 server underruns/s with a 2-frame server jitter buffer, even on
-  localhost. Workaround: ~5 frames for that musician. Real fix: ASIO (cpal `asio`
-  feature) or WASAPI low-latency shared mode (IAudioClient3). The GUI shows the
-  actual device block size so this is visible.
+  localhost. **Fix: ASIO**, compiled in on Windows and selected automatically when a
+  driver is installed. Measured with a Valeton GP-200 at 128 samples: 0.55 ms jitter,
+  0 lost/late, a few underruns per minute (clock drift). Only one ASIO driver can be
+  loaded per process, so input and output share it. The GUI shows the actual device
+  block size.
+* **Device sample rate**: the network is always 48 kHz. Devices that cannot run at
+  48 kHz (many guitar multi-effects are 44.1 kHz only) are converted inside the audio
+  callbacks by `nmp_core::resample`: polyphase windowed sinc (48 taps, Blackman,
+  256 phases), flat within 0.2 dB to 16 kHz, aliasing < -70 dB, **0.5 ms** of delay,
+  allocation-free, generic over the channel count. (A cubic interpolator saved
+  0.45 ms but audibly dulled and aliased the sequence.) The same converter is the
+  building block for future drift compensation.
 
 ## 7. Codec: PCM now, Opus later
 
-| Codec           | Algorithmic delay | Bitrate (mono)      | CPU        |
+| Codec           | Algorithmic delay | Bitrate             | CPU        |
 |-----------------|-------------------|---------------------|------------|
-| PCM16 (current) | 0                 | ~0.9 Mbit/s w/ headers | negligible |
+| PCM16 (uplink, mono) | 0            | ~0.9 Mbit/s w/ headers | negligible |
+| PCM16 stereo (return mix) | 0       | ~1.6 Mbit/s w/ headers | negligible |
 | Opus CELT 2.5 ms| +2.5 ms look-ahead| 64–128 kbit/s       | low        |
 
 PCM16 is the right start: zero delay, bit-exact (tests and latency probe rely on it),
@@ -165,12 +184,33 @@ a codec id, so Opus can be added without touching the engine or jitter buffer.
 
 * The server sends each musician an **N−1 mix** (everyone but themself), computed in
   O(N): sum the bus once, subtract each listener's own contribution.
+* The bus is **stereo**: musicians are mono sources placed with a balance pan law
+  (centre = unity on both sides, so the mono fold-down is unchanged); sequences are
+  stereo; clicks are centred. Each listener gets the stereo mix (`Pcm16Stereo`,
+  codec 2, protocol v3) or its mono fold-down (`Pcm16`), selectable per musician.
+  The client always plays stereo frames (mono mixes are duplicated on reception).
 * Musicians hear themselves **locally**: ideally with their audio interface's direct
   monitoring (zero latency), or with the client's software monitor
   (`--local-monitor`, lock-free ring between input and output callbacks).
 * `self_monitor` (Hello flag or web toggle) puts a musician back in their own mix:
   used by the latency probe, or to hear what the band hears.
 * A soft clipper protects against overload when many loud signals sum up.
+* **Sequences** (backing tracks with their own click, e.g. 5.0 AC3 files: music on
+  channels 1+2, click on 4+5) are decoded once by ffmpeg, off the audio thread
+  (`aresample` with a 64-tap filter and triangular dither), into a stereo music track
+  and a mono click track, 48 kHz i16, in memory (~70 MB for 4 min). The engine reads them
+  inside its tick like the metronome: no disk, no decoder, no added latency. Music
+  joins the bus (through the master gain), the sequence click joins the monitor click.
+  Replaced sequences are freed by a "garbage" thread, never on the audio thread.
+* **Recording** (`recorder.rs`): while active, the engine builds one extra mix per
+  tick — every musician (not N−1), plus the sources selected with the R buttons
+  (sequence, sequence click, metronome) — and pushes its 128 mono or 256 stereo
+  samples into a preallocated lock-free SPSC ring (4 s). A recorder thread pipes the
+  raw float samples to an ffmpeg process (MP3 320 kbps or FLAC 24-bit, stereo or mono,
+  chosen on the panel). No lock, allocation or I/O on the audio path; if
+  the recorder falls behind, samples are dropped and counted instead of blocking.
+  Measured: 0 late ticks while recording or decoding a sequence; the loopback test
+  `recording_tap_receives_the_mix_without_touching_live_audio` guards it.
 
 ## 9. Metronome
 
@@ -198,22 +238,42 @@ higher latency anyway (encoding alone > 30 ms). Rules:
    the home uplink and starves the audio. Optionally mark audio packets with DSCP EF.
 4. Accept that video lags audio: it is for visual cues, not for sync.
 
-## 11. Security (current state)
+## 11. Security
 
-* The session token prevents trivial spoofing but is **not authentication**.
-* The web panel has **no authentication**: the compose file binds it to localhost;
-  reach it via SSH tunnel or an authenticating reverse proxy.
-* Planned: session password in Hello, token-protected web API.
+* **Accounts** (`users.rs`, `<data>/users.json`): per user a random salt and
+  `key = Argon2id(password, salt)`; passwords are never stored. An `admin` account is
+  created on first start (`NMP_ADMIN_PASSWORD` or a random password logged once). The
+  last admin can be neither deleted nor demoted.
+* **Web panel**: HTTPS (rustls, `ring` provider; self-signed certificate generated in
+  `<data>/tls/` and reused, or `NMP_TLS_CERT`/`NMP_TLS_KEY`). Login sets a random
+  256-bit session cookie (`HttpOnly; Secure; SameSite=Strict`, 7 days, in memory: a
+  restart logs everyone out). Every request re-reads the user, so deleting or
+  demoting someone takes effect immediately. Admin-only: `/admin`, `/api/users*`.
+  Every logged-in user may drive the mixer, sequence and recording.
+* **Audio**: the UDP handshake is a challenge/response with the same key (see §5): the
+  password never travels, a captured exchange cannot be replayed (fresh nonce), and
+  unknown users get a challenge too (deterministic fake salt) so user names cannot
+  be probed. One session per user; deleting a user disconnects them. Audio packets
+  themselves are neither encrypted nor signed (latency and CPU): the random session
+  token only prevents blind injection.
+* Limitations: the stored key is password-equivalent for the audio handshake (keep
+  the data volume private); no login rate limiting yet (Argon2 slows guessing).
 
 ## 12. Roadmap
 
 1. ✅ **Foundations** — protocol, PCM codec, jitter buffer, N−1 mixer, server
-   metronome, web panel, latency probe, Docker, CI, desktop client GUI.
+   metronome, web panel, latency probe, Docker, CI, desktop client GUI, ASIO,
+   device sample-rate conversion, "dark bento" UIs with a console-style mixer.
 2. **Field tests** — measure with `nmp-client probe` and real musicians; tune buffers;
-   adaptive jitter-buffer target from the measured jitter; ASIO / low-latency WASAPI
-   on Windows (10 ms shared-mode blocks today).
+   adaptive jitter-buffer target from the measured jitter; drift compensation by
+   adjusting the resampler ratio from the jitter-buffer depth.
 3. **Audio quality** — adaptive resampling for drift (no frame skips), Opus codec,
-   stereo, per-listener personal mixes (each musician sets their own balance).
-4. **Timing** — latency-compensated local metronome; recording on the server.
-5. **Security** — session password, authenticated web panel.
+   ✅ stereo, per-listener personal mixes (each musician sets their own balance).
+   Lower latency option: 64-sample frames (1.33 ms) at 48 kHz, adaptive server-side
+   jitter buffer. (Lowering the sample rate would not help: buffers are sized in
+   samples, devices run at 44.1/48 kHz, and quality would suffer.)
+4. **Timing** — latency-compensated local metronome; ✅ server-side recording (MP3/FLAC)
+   and backing sequences.
+5. ✅ **Security** — accounts, HTTPS panel with login and user admin, authenticated
+   audio handshake. Next: login rate limiting, optional audio encryption.
 6. **Video** — WebRTC + SFU, as in §10.

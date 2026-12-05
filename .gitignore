@@ -3,3 +3,10 @@
 .vscode/
 .idea/
 *.log
+
+# Client binaries offered by the server (built by scripts/package-client.sh)
+/dist/clients/*
+!/dist/clients/.gitkeep
+
+# Native server data: users, TLS key, sequences, recordings (never commit)
+/data/

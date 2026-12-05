@@ -18,17 +18,43 @@
 //!   lets server replies through, so no port forwarding is needed on the musician side.
 //! - A random session `token` identifies the client independently of its address, so
 //!   a NAT rebinding (new public port) does not kill the session.
+//! - Joining is authenticated (see [`crate::auth`]):
+//!   `Hello(user)` -> `Challenge(salt, nonce)` -> `Auth(nonce, hmac)` -> `Welcome`.
+//!   The password never travels; only per-join handshake packets carry auth data.
 
+use crate::auth::{MAC_LEN, NONCE_LEN, SALT_LEN};
 use std::fmt;
 
 /// Magic bytes identifying our datagrams.
 pub const MAGIC: [u8; 2] = *b"NM";
-/// Protocol version; bump on any incompatible change.
-pub const VERSION: u8 = 1;
+/// Protocol version; bump on any incompatible change (v3: stereo return mix).
+pub const VERSION: u8 = 3;
 /// Upper bound for a datagram, kept below a typical 1500-byte MTU to avoid IP fragmentation.
 pub const MAX_PACKET_SIZE: usize = 1400;
 /// Maximum length of a client display name, in bytes.
 pub const MAX_NAME_LEN: usize = 32;
+/// UDP port the server listens on by default; clients assume it when none is given.
+pub const DEFAULT_AUDIO_PORT: u16 = 7400;
+
+/// Appends [`DEFAULT_AUDIO_PORT`] to a server address typed without a port.
+///
+/// Accepts `host`, `host:port`, `1.2.3.4`, `[::1]` and `[::1]:port`. A bare IPv6
+/// address without brackets is returned unchanged (its colons are ambiguous).
+pub fn with_default_port(addr: &str) -> String {
+    let addr = addr.trim();
+    let has_port = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':'))
+    } else {
+        // Any colon: either `host:port`, or an unbracketed IPv6 address (left alone).
+        addr.contains(':')
+    };
+    if has_port || addr.is_empty() {
+        addr.to_owned()
+    } else {
+        format!("{addr}:{DEFAULT_AUDIO_PORT}")
+    }
+}
 
 /// Hello flag: the client wants its own signal in its return mix (used for latency probes).
 pub const FLAG_SELF_MONITOR: u8 = 0b0000_0001;
@@ -46,6 +72,8 @@ enum Kind {
     Ping = 5,
     Pong = 6,
     Bye = 7,
+    Challenge = 8,
+    Auth = 9,
 }
 
 impl Kind {
@@ -58,6 +86,8 @@ impl Kind {
             5 => Self::Ping,
             6 => Self::Pong,
             7 => Self::Bye,
+            8 => Self::Challenge,
+            9 => Self::Auth,
             _ => return None,
         })
     }
@@ -68,14 +98,26 @@ impl Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     ServerFull = 1,
+    /// Unknown user or wrong password (deliberately not distinguished).
+    BadCredentials = 2,
     Unknown = 255,
 }
 
 /// A decoded datagram. Borrowed variants point into the receive buffer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Packet<'a> {
-    /// Client -> server: join request.
+    /// Client -> server: join request. `name` is the user name (also displayed).
     Hello { flags: u8, name: &'a str },
+    /// Server -> client: prove you know the password of `name`.
+    Challenge {
+        salt: [u8; SALT_LEN],
+        nonce: [u8; NONCE_LEN],
+    },
+    /// Client -> server: `mac = HMAC(derive_key(password, salt), nonce)`.
+    Auth {
+        nonce: [u8; NONCE_LEN],
+        mac: [u8; MAC_LEN],
+    },
     /// Server -> client: join accepted. The token must be echoed in subsequent packets.
     Welcome {
         token: u32,
@@ -191,6 +233,16 @@ impl<'a> Packet<'a> {
                 out.push(Kind::Bye as u8);
                 out.extend_from_slice(&token.to_le_bytes());
             }
+            Packet::Challenge { salt, nonce } => {
+                out.push(Kind::Challenge as u8);
+                out.extend_from_slice(salt);
+                out.extend_from_slice(nonce);
+            }
+            Packet::Auth { nonce, mac } => {
+                out.push(Kind::Auth as u8);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(mac);
+            }
         }
         if out.len() > MAX_PACKET_SIZE {
             return Err(ProtocolError::TooLarge);
@@ -228,6 +280,7 @@ impl<'a> Packet<'a> {
             Kind::Reject => Packet::Reject {
                 reason: match r.u8()? {
                     1 => RejectReason::ServerFull,
+                    2 => RejectReason::BadCredentials,
                     _ => RejectReason::Unknown,
                 },
             },
@@ -246,6 +299,14 @@ impl<'a> Packet<'a> {
                 client_time_us: r.u64()?,
             },
             Kind::Bye => Packet::Bye { token: r.u32()? },
+            Kind::Challenge => Packet::Challenge {
+                salt: r.array()?,
+                nonce: r.array()?,
+            },
+            Kind::Auth => Packet::Auth {
+                nonce: r.array()?,
+                mac: r.array()?,
+            },
         };
         Ok(packet)
     }
@@ -342,6 +403,17 @@ mod tests {
         });
         roundtrip(Packet::Pong { client_time_us: 99 });
         roundtrip(Packet::Bye { token: 7 });
+        roundtrip(Packet::Challenge {
+            salt: [1; 16],
+            nonce: [2; 16],
+        });
+        roundtrip(Packet::Auth {
+            nonce: [3; 16],
+            mac: [4; 32],
+        });
+        roundtrip(Packet::Reject {
+            reason: RejectReason::BadCredentials,
+        });
     }
 
     #[test]
@@ -361,20 +433,35 @@ mod tests {
     }
 
     #[test]
+    fn default_port_is_added_only_when_missing() {
+        assert_eq!(with_default_port("jam.example.com"), "jam.example.com:7400");
+        assert_eq!(with_default_port(" 10.0.0.2 "), "10.0.0.2:7400");
+        assert_eq!(with_default_port("10.0.0.2:9000"), "10.0.0.2:9000");
+        assert_eq!(with_default_port("[::1]"), "[::1]:7400");
+        assert_eq!(with_default_port("[::1]:9000"), "[::1]:9000");
+        assert_eq!(with_default_port("::1"), "::1");
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert_eq!(Packet::decode(b"NM"), Err(ProtocolError::TooShort));
         assert_eq!(Packet::decode(b"XX\x01\x01"), Err(ProtocolError::BadMagic));
+        // A v1 client gets a clean error instead of a garbled parse.
+        assert_eq!(
+            Packet::decode(b"NM\x01\x01"),
+            Err(ProtocolError::UnsupportedVersion(1))
+        );
         assert_eq!(
             Packet::decode(b"NM\x09\x01"),
             Err(ProtocolError::UnsupportedVersion(9))
         );
         assert_eq!(
-            Packet::decode(b"NM\x01\x63"),
+            Packet::decode(&[b'N', b'M', VERSION, 0x63]),
             Err(ProtocolError::UnknownKind(0x63))
         );
         // Truncated Welcome must not panic.
         assert_eq!(
-            Packet::decode(b"NM\x01\x02\x01\x02"),
+            Packet::decode(&[b'N', b'M', VERSION, 0x02, 0x01, 0x02]),
             Err(ProtocolError::TooShort)
         );
     }

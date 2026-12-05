@@ -1,6 +1,8 @@
 //! State of one connected musician on the server.
 
+use crate::config::EngineConfig;
 use crate::control::{ClientSnapshot, ClientUpdate};
+use crate::mixer::pan_gains;
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE};
 use nmp_core::codec::{decoder_for, AudioDecoder, CodecError};
 use nmp_core::dsp::{peak, to_dbfs};
@@ -22,6 +24,10 @@ pub struct ClientSession {
     pub muted: bool,
     /// Include the client's own signal in its return mix (latency tests, or no local monitoring).
     pub self_monitor: bool,
+    /// Position in the stereo mix (-1 left .. +1 right).
+    pub pan: f32,
+    /// Receives the stereo mix (2x downlink bandwidth) rather than the mono fold-down.
+    pub stereo: bool,
     /// Last RTT reported by the client.
     pub rtt_us: Option<u32>,
     /// Sequence number of the next mix packet sent to this client.
@@ -42,8 +48,7 @@ impl ClientSession {
         addr: SocketAddr,
         name: &str,
         self_monitor: bool,
-        jitter_target: u32,
-        jitter_capacity: usize,
+        cfg: &EngineConfig,
     ) -> Self {
         Self {
             id,
@@ -54,13 +59,15 @@ impl ClientSession {
             gain: 1.0,
             muted: false,
             self_monitor,
+            pan: 0.0,
+            stereo: cfg.stereo_mix,
             rtt_us: None,
             tx_seq: 0,
             frame: vec![0.0; FRAME_SIZE],
             decoder: decoder_for(nmp_core::codec::CodecId::Pcm16 as u8)
                 .expect("PCM16 always available"),
             decode_buf: vec![0.0; FRAME_SIZE],
-            jitter: JitterBuffer::new(FRAME_SIZE, jitter_capacity, jitter_target),
+            jitter: JitterBuffer::new(FRAME_SIZE, cfg.jitter_capacity, cfg.jitter_target),
             jitter_est: JitterEstimator::default(),
             peak: 0.0,
         }
@@ -95,13 +102,10 @@ impl ClientSession {
         &self.frame
     }
 
-    /// Gain actually applied in the mix (0 when muted).
-    pub fn effective_gain(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            self.gain
-        }
+    /// Left/right gains actually applied in the mix (0 when muted).
+    pub fn mix_gains(&self) -> [f32; 2] {
+        let g = if self.muted { 0.0 } else { self.gain };
+        pan_gains(g, self.pan)
     }
 
     pub fn apply(&mut self, update: ClientUpdate) {
@@ -113,6 +117,12 @@ impl ClientSession {
         }
         if let Some(s) = update.self_monitor {
             self.self_monitor = s;
+        }
+        if let Some(p) = update.pan.filter(|p| p.is_finite()) {
+            self.pan = p.clamp(-1.0, 1.0);
+        }
+        if let Some(s) = update.stereo {
+            self.stereo = s;
         }
         if let Some(t) = update.jitter_target {
             self.jitter.set_target_depth(t);
@@ -128,6 +138,8 @@ impl ClientSession {
             gain: self.gain,
             muted: self.muted,
             self_monitor: self.self_monitor,
+            pan: self.pan,
+            stereo: self.stereo,
             rtt_ms: self.rtt_us.map(|us| us as f64 / 1000.0),
             jitter_ms: self.jitter_est.jitter_us() / 1000.0,
             jb_depth: self.jitter.depth(),

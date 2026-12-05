@@ -24,13 +24,38 @@ jobs:
       - name: Install ALSA and windowing headers (cpal, eframe)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev
+      # ASIO build prerequisites: LLVM is preinstalled on windows-latest; fetch the
+      # Steinberg ASIO SDK ourselves (more reliable than asio-sys's PowerShell extraction).
+      - name: Prepare ASIO SDK and libclang
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL -A "Mozilla/5.0" -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
+          unzip -q "$RUNNER_TEMP/asiosdk.zip" -d "$RUNNER_TEMP"
+          echo "CPAL_ASIO_DIR=$(cygpath -w "$RUNNER_TEMP/ASIOSDK")" >> "$GITHUB_ENV"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Release client named nmp-client-<os>-<arch>[.exe], as served by the web panel.
+      - name: Package client
+        shell: bash
+        run: bash scripts/package-client.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-${{ matrix.os }}
+          path: dist/clients/nmp-client-*
 
   docker:
     name: Docker image
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Bake every platform's client into the image so the web panel offers them all.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: client-*
+          path: dist/clients
+          merge-multiple: true
       - run: docker build -t epicjam/nmp-server:ci .

@@ -1,8 +1,17 @@
 //! Server configuration (CLI flags, overridable with environment variables for Docker).
 
+use crate::users::AudioKeys;
 use clap::Parser;
-use std::net::SocketAddr;
+use nmp_core::protocol::DEFAULT_AUDIO_PORT;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+/// `0.0.0.0:7400`: the port clients assume when none is given.
+fn default_audio_bind() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_AUDIO_PORT))
+}
 
 /// Command-line arguments.
 #[derive(Debug, Clone, Parser)]
@@ -13,7 +22,7 @@ use std::time::Duration;
 )]
 pub struct ServerArgs {
     /// UDP address for audio traffic.
-    #[arg(long, env = "NMP_AUDIO_BIND", default_value = "0.0.0.0:7400")]
+    #[arg(long, env = "NMP_AUDIO_BIND", default_value_t = default_audio_bind())]
     pub audio_bind: SocketAddr,
 
     /// HTTP address for the web control panel.
@@ -24,6 +33,11 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_JITTER_FRAMES", default_value_t = 2)]
     pub jitter_frames: u32,
 
+    /// Send new musicians the mono fold-down of the mix instead of stereo (halves the
+    /// downlink: ~0.8 instead of ~1.6 Mbit/s). Can still be changed per musician.
+    #[arg(long, env = "NMP_MONO_MIX")]
+    pub mono_mix: bool,
+
     /// Maximum number of simultaneous musicians.
     #[arg(long, env = "NMP_MAX_CLIENTS", default_value_t = 16)]
     pub max_clients: usize,
@@ -31,13 +45,70 @@ pub struct ServerArgs {
     /// Seconds without any packet before a client is dropped.
     #[arg(long, env = "NMP_CLIENT_TIMEOUT_SECS", default_value_t = 5)]
     pub client_timeout_secs: u64,
+
+    /// Folder of client binaries offered for download on the web panel. Default: a
+    /// `clients` folder next to the server executable, else `./dist/clients`.
+    #[arg(long, env = "NMP_CLIENTS_DIR")]
+    pub clients_dir: Option<PathBuf>,
+
+    /// Audio address shown to musicians on the web panel (e.g. `jam.example.com:7400`),
+    /// when it differs from what the browser uses (NAT, Docker port mapping, proxy).
+    /// Default: the web page's host name + the audio port.
+    #[arg(long, env = "NMP_PUBLIC_AUDIO_ADDR")]
+    pub public_audio_addr: Option<String>,
+
+    /// Persistent data: users, TLS certificate, sequences, recordings.
+    #[arg(long, env = "NMP_DATA_DIR", default_value = "data")]
+    pub data_dir: PathBuf,
+
+    /// Password of the `admin` account created on first start (no user yet). If unset,
+    /// a random one is generated and printed once in the logs.
+    #[arg(long, env = "NMP_ADMIN_PASSWORD", hide_env_values = true)]
+    pub admin_password: Option<String>,
+
+    /// Serve plain HTTP instead of HTTPS (only behind a TLS-terminating reverse proxy).
+    #[arg(long, env = "NMP_NO_TLS")]
+    pub no_tls: bool,
+
+    /// PEM certificate and key. Default: self-signed pair in `<data>/tls/`, generated
+    /// on first start.
+    #[arg(long, env = "NMP_TLS_CERT", requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    #[arg(long, env = "NMP_TLS_KEY", requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Extra host names / IPs for the self-signed certificate (comma-separated).
+    #[arg(long, env = "NMP_TLS_HOSTNAMES", value_delimiter = ',')]
+    pub tls_hostnames: Vec<String>,
+
+    /// ffmpeg executable (sequence decoding, MP3 recording).
+    #[arg(long, env = "NMP_FFMPEG", default_value = "ffmpeg")]
+    pub ffmpeg: PathBuf,
+
+    /// Sequence channel mapping, 1-based: `music_left,music_right:click_left,click_right`.
+    #[arg(long, env = "NMP_SEQ_CHANNELS", default_value = "1,2:4,5")]
+    pub seq_channels: String,
 }
 
 impl ServerArgs {
-    pub fn engine_config(&self) -> EngineConfig {
+    /// Folder scanned for downloadable clients (see `clients_dir`).
+    pub fn resolved_clients_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.clients_dir {
+            return dir.clone();
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("clients")))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| PathBuf::from("dist/clients"))
+    }
+
+    pub fn engine_config(&self, users: Arc<AudioKeys>) -> EngineConfig {
         EngineConfig {
             bind: self.audio_bind,
+            users,
             jitter_target: self.jitter_frames,
+            stereo_mix: !self.mono_mix,
             max_clients: self.max_clients,
             client_timeout: Duration::from_secs(self.client_timeout_secs),
             ..EngineConfig::default()
@@ -53,21 +124,27 @@ pub struct EngineConfig {
     pub jitter_target: u32,
     /// Jitter buffer capacity (frames) = maximum reorder window.
     pub jitter_capacity: usize,
+    /// Default return mix of new clients: stereo (true) or mono fold-down.
+    pub stereo_mix: bool,
     pub max_clients: usize,
     pub client_timeout: Duration,
     /// How often the engine publishes a snapshot for the web UI.
     pub snapshot_interval: Duration,
+    /// Credentials accepted by the audio handshake (updated later with `SetUsers`).
+    pub users: Arc<AudioKeys>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            bind: "0.0.0.0:7400".parse().expect("valid literal"),
+            bind: default_audio_bind(),
             jitter_target: 2,
             jitter_capacity: 64,
+            stereo_mix: true,
             max_clients: 16,
             client_timeout: Duration::from_secs(5),
             snapshot_interval: Duration::from_millis(100),
+            users: Arc::default(),
         }
     }
 }
