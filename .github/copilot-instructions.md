@@ -71,3 +71,6 @@ cargo test --workspace
 - Docker build supports corporate networks via optional `http_proxy` and `EXTRA_CA_CERT`
   (base64 CA cert) build args, applied in the build stage only. Keep it that way: never
   bake proxy settings or certificates into the runtime image, and keep `Dockerfile` LF-only.
+- The server runtime image is `scratch` with a static musl binary (built on `rust:alpine`):
+  no shell, libc or CA store. Server dependencies must stay pure Rust (no OpenSSL or other
+  C shared libraries); the build fails if the binary has `NEEDED` dynamic entries.

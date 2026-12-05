@@ -28,6 +28,10 @@ Configuration via environment variables (see `docker-compose.yml`):
 `NMP_AUDIO_BIND`, `NMP_HTTP_BIND`, `NMP_JITTER_FRAMES`, `NMP_MAX_CLIENTS`,
 `NMP_CLIENT_TIMEOUT_SECS`, `RUST_LOG`.
 
+The image is a multi-stage build: a `rust:alpine` stage compiles a static musl binary,
+and the runtime image is `scratch` containing only that binary (~4 MB, no shell,
+runs as uid 10001).
+
 Without Docker: `cargo run --release -p nmp-server -- --help`.
 
 #### Behind a corporate proxy / TLS inspection (e.g. Zscaler)
