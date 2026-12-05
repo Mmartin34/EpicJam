@@ -645,7 +645,13 @@ async fn get_downloads(State(s): State<AppState>) -> Json<DownloadsInfo> {
     Json(DownloadsInfo {
         audio_port: j.audio_port,
         public_audio_addr: j.public_audio_addr.clone(),
-        clients: j.clients.list(),
+        // Listing may hash new binaries (tens of ms): keep it off the async workers.
+        clients: {
+            let dir = j.clients.clone();
+            tokio::task::spawn_blocking(move || dir.list())
+                .await
+                .unwrap_or_default()
+        },
     })
 }
 

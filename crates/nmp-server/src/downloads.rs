@@ -10,7 +10,10 @@
 //! must match one of them exactly, so path traversal (`..`, separators) is impossible.
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const PREFIX: &str = "nmp-client-";
 
@@ -22,6 +25,8 @@ pub struct ClientBinary {
     pub os: String,
     pub arch: String,
     pub size: u64,
+    /// Short SHA-256 of the file; the client shows the same id for itself.
+    pub fingerprint: String,
 }
 
 /// Parses `nmp-client-<os>-<arch>[.exe]`; other names are ignored (returns `None`).
@@ -39,15 +44,37 @@ pub fn parse_name(file: &str) -> Option<(String, String)> {
     Some((os.to_owned(), arch.to_owned()))
 }
 
+/// (size, mtime, fingerprint) of a file when it was last hashed.
+type CachedFingerprint = (u64, Option<SystemTime>, String);
+
 /// Folder of downloadable clients.
 #[derive(Debug, Clone)]
 pub struct ClientDir {
     dir: PathBuf,
+    /// file -> (size, mtime, fingerprint): binaries are only hashed when they change.
+    fingerprints: Arc<Mutex<HashMap<String, CachedFingerprint>>>,
 }
 
 impl ClientDir {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            fingerprints: Arc::default(),
+        }
+    }
+
+    fn fingerprint(&self, file: &str, size: u64, mtime: Option<SystemTime>) -> String {
+        let mut cache = self.fingerprints.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((s, m, fp)) = cache.get(file) {
+            if *s == size && *m == mtime {
+                return fp.clone();
+            }
+        }
+        let fp = std::fs::read(self.dir.join(file))
+            .map(|b| nmp_core::fingerprint::fingerprint(&b))
+            .unwrap_or_default();
+        cache.insert(file.to_owned(), (size, mtime, fp.clone()));
+        fp
     }
 
     pub fn path(&self) -> &Path {
@@ -65,11 +92,13 @@ impl ClientDir {
                 let meta = e.metadata().ok().filter(|m| m.is_file())?;
                 let file = e.file_name().into_string().ok()?;
                 let (os, arch) = parse_name(&file)?;
+                let fingerprint = self.fingerprint(&file, meta.len(), meta.modified().ok());
                 Some(ClientBinary {
                     file,
                     os,
                     arch,
                     size: meta.len(),
+                    fingerprint,
                 })
             })
             .collect();
@@ -120,6 +149,10 @@ mod tests {
         let list = d.list();
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].os.as_str(), list[0].size), ("linux", 3));
+        assert_eq!(
+            list[0].fingerprint,
+            nmp_core::fingerprint::fingerprint(b"bin")
+        );
         assert!(d.resolve("nmp-client-linux-x86_64").is_some());
         assert!(d.resolve("secret.txt").is_none());
         assert!(d.resolve("../nmp-client-linux-x86_64").is_none());

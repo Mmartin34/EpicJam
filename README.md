@@ -132,6 +132,10 @@ bash scripts/package-client.sh
 ```
 
 CI does this on Windows, Linux and macOS and bakes all three into the image it builds.
+
+**Which build am I running?** Each download shows an **id** (first 8 hex digits of the
+file's SHA-256). The client shows its own id at the top right of its window (hover for
+version and build time) and with `nmp-client version`. Same id = byte-identical build.
 The client is a single self-contained executable (the Windows one links the C runtime
 statically: no installer, no VC++ redistributable). On Linux/macOS run `chmod +x`
 after downloading; the macOS binary is unsigned (right-click > Open the first time).
@@ -241,7 +245,11 @@ input and output always use the same driver.
 
 **Sample rate**: the network runs at 48 kHz. Devices that cannot run at 48 kHz (many
 guitar multi-effects are 44.1 kHz only) are converted on the fly with a low-latency
-windowed-sinc resampler (flat to 20 kHz, ~0.5 ms); the window shows when this happens.
+windowed-sinc resampler (~0.5 ms); the window shows when this happens. If the driver
+reports a fatal error (e.g. a reset request), the client closes the session cleanly
+instead of streaming on; just connect again. Some old ASIO drivers are unstable
+(seen: Line 6 POD X3 crashes the client): use WASAPI with those.
+
 
 **Jitter buffer**: in **Auto** mode (default; `--no-auto-jitter` to disable) the
 client buffer grows by one frame after each dropout (up to 8 frames, ~21 ms) and

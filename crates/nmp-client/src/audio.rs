@@ -80,6 +80,9 @@ pub struct AudioControls {
     /// Samples per callback actually delivered by the driver (may differ from the request).
     input_block: AtomicU32,
     output_block: AtomicU32,
+    /// First fatal stream error reported by the driver (never touched by the audio
+    /// callbacks themselves; only by cpal's error callback and the UI thread).
+    stream_error: Mutex<Option<String>>,
 }
 
 impl AudioControls {
@@ -93,6 +96,7 @@ impl AudioControls {
             output_peak: AtomicU32::new(0),
             input_block: AtomicU32::new(0),
             output_block: AtomicU32::new(0),
+            stream_error: Mutex::new(None),
         };
         c.set_input_gain(input_gain);
         c.set_monitor_gain(monitor_gain);
@@ -126,6 +130,32 @@ impl AudioControls {
     /// Peak level played to the headphones since the previous call (resets it).
     pub fn take_output_peak(&self) -> f32 {
         f32::from_bits(self.output_peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// A fatal driver error (e.g. an ASIO reset request), if one happened. The session
+    /// must then be closed: continuing to stream after a driver asked for a reset is
+    /// what makes some drivers (Line 6 POD X3) crash and stay unusable until replugged.
+    pub fn stream_error(&self) -> Option<String> {
+        self.stream_error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// Forgets a previous session's error (the controls outlive sessions in the GUI).
+    pub fn clear_stream_error(&self) {
+        if let Ok(mut slot) = self.stream_error.lock() {
+            *slot = None;
+        }
+    }
+
+    fn report_stream_error(&self, direction: &str, e: &cpal::Error) {
+        // Xruns (driver overload) are recoverable: the stream keeps running.
+        if matches!(e.kind(), cpal::ErrorKind::Xrun) {
+            return;
+        }
+        tracing::error!("{direction} stream error: {e}");
+        // try_lock: cpal may call this from a driver thread; never wait there.
+        if let Ok(mut slot) = self.stream_error.try_lock() {
+            slot.get_or_insert_with(|| format!("audio driver error ({direction}): {e}"));
+        }
     }
 
     /// Last callback sizes (input, output) in device samples per channel; 0 = not started.
@@ -316,8 +346,29 @@ pub fn start(
             opts.input_channel
         );
     }
+    let asio = is_single_driver_host(host_name);
     let in_rate = pick_rate(&input, &in_supported, true);
     let out_rate = pick_rate(&output, &out_supported, false);
+    // ASIO: activate only the channels we use (up to the instrument's input, one
+    // stereo output pair), like DAWs do. Multi-channel devices (POD X3 Live: many
+    // inputs) otherwise get every buffer allocated and switched for nothing.
+    let out_device_channels = out_supported.channels() as usize;
+    let (in_open, out_open) = if asio {
+        (opts.input_channel + 1, out_device_channels.min(2))
+    } else {
+        (in_channels, out_device_channels)
+    };
+    tracing::debug!(
+        in_format = ?in_supported.sample_format(),
+        in_channels,
+        in_buffer = ?in_supported.buffer_size(),
+        out_format = ?out_supported.sample_format(),
+        out_channels = out_device_channels,
+        out_buffer = ?out_supported.buffer_size(),
+        in_open,
+        out_open,
+        "driver capabilities"
+    );
     let info = StreamInfo {
         host: host_name.to_owned(),
         input: input.to_string(),
@@ -341,7 +392,7 @@ pub fn start(
             monitor: monitor_tx,
         },
         channel: opts.input_channel,
-        channels: in_channels,
+        channels: in_open,
         controls: controls.clone(),
     };
     let playout = Playout {
@@ -352,7 +403,7 @@ pub fn start(
             monitor: monitor_rx,
         },
         resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
-        channels: out_supported.channels() as usize,
+        channels: out_open,
         controls,
         // Allow at most ~2 device buffers of backlog in the monitor path.
         monitor_backlog: opts
@@ -360,16 +411,31 @@ pub fn start(
             .map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
     };
 
-    let input_stream = build_input(&input, &in_supported, in_rate, opts.buffer_frames, capture)?;
+    // Step-by-step debug logs: if a native driver crashes the process, the last line
+    // printed tells which call killed it.
+    tracing::debug!(buffer = ?opts.buffer_frames, "opening input stream");
+    let input_stream = build_input(
+        &input,
+        &in_supported,
+        in_rate,
+        in_open,
+        opts.buffer_frames,
+        capture,
+    )?;
+    tracing::debug!("opening output stream");
     let output_stream = build_output(
         &output,
         &out_supported,
         out_rate,
+        out_open,
         opts.buffer_frames,
         playout,
     )?;
+    tracing::debug!("starting input stream");
     input_stream.play()?;
+    tracing::debug!("starting output stream");
     output_stream.play()?;
+    tracing::debug!("audio running");
     Ok(AudioStreams {
         _input: input_stream,
         _output: output_stream,
@@ -429,10 +495,12 @@ fn pick_rate(device: &cpal::Device, default: &SupportedStreamConfig, input: bool
 fn stream_config(
     supported: &SupportedStreamConfig,
     rate: u32,
+    channels: usize,
     buffer_frames: Option<u32>,
 ) -> StreamConfig {
     let mut cfg = supported.config();
     cfg.sample_rate = rate;
+    cfg.channels = channels as u16;
     cfg.buffer_size = buffer_frames
         .map(BufferSize::Fixed)
         .unwrap_or(BufferSize::Default);
@@ -458,10 +526,11 @@ fn build_input(
     device: &cpal::Device,
     supported: &SupportedStreamConfig,
     rate: u32,
+    channels: usize,
     buffer: Option<u32>,
     capture: Capture,
 ) -> Result<Stream> {
-    let cfg = stream_config(supported, rate, buffer);
+    let cfg = stream_config(supported, rate, channels, buffer);
     dispatch_format!(
         supported.sample_format(),
         input_stream,
@@ -476,10 +545,11 @@ fn build_output(
     device: &cpal::Device,
     supported: &SupportedStreamConfig,
     rate: u32,
+    channels: usize,
     buffer: Option<u32>,
     playout: Playout,
 ) -> Result<Stream> {
-    let cfg = stream_config(supported, rate, buffer);
+    let cfg = stream_config(supported, rate, channels, buffer);
     dispatch_format!(
         supported.sample_format(),
         output_stream,
@@ -495,6 +565,7 @@ where
     T: SizedSample,
     f32: FromSample<T>,
 {
+    let errors = capture.controls.clone();
     let stream = device.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -514,7 +585,7 @@ where
                 .input_block
                 .store(frames, Ordering::Relaxed);
         },
-        |e| tracing::error!("input stream error: {e}"),
+        move |e| errors.report_stream_error("input", &e),
         None,
     )?;
     Ok(stream)
@@ -529,6 +600,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = playout.channels;
+    let errors = playout.controls.clone();
     let stream = device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -555,7 +627,7 @@ where
                 .output_block
                 .store(frames, Ordering::Relaxed);
         },
-        |e| tracing::error!("output stream error: {e}"),
+        move |e| errors.report_stream_error("output", &e),
         None,
     )?;
     Ok(stream)

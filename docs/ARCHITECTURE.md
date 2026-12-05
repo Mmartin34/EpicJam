@@ -159,6 +159,11 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   0 lost/late, a few underruns per minute (clock drift). Only one ASIO driver can be
   loaded per process, so input and output share it. The GUI shows the actual device
   block size.
+* **ASIO driver robustness**: the client activates only the channels it uses and
+  closes the session cleanly on a fatal driver error (e.g. reset request) instead of
+  streaming on. Startup steps are logged at debug level (`RUST_LOG=debug`), so the
+  last log line locates a crash inside a driver. Some old drivers (seen: Line 6 POD
+  X3) crash in `ASIOCreateBuffers`: use WASAPI with those.
 * **Device sample rate**: the network is always 48 kHz. Devices that cannot run at
   48 kHz (many guitar multi-effects are 44.1 kHz only) are converted inside the audio
   callbacks by `nmp_core::resample`: polyphase windowed sinc (48 taps, Blackman,

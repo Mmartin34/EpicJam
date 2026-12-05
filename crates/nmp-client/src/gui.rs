@@ -265,6 +265,13 @@ impl ClientApp {
 
     /// Advances the connection state machine (called every frame).
     fn poll_connection(&mut self) {
+        if let Some(e) = self.session().and_then(|s| s.status().audio_error) {
+            // Dropping the session closes the driver cleanly (no streaming after a reset
+            // request, which crashes some ASIO drivers).
+            self.state = State::Idle;
+            self.error = Some(format!("{e}. Session closed: connect again."));
+            return;
+        }
         let State::Connecting(rx) = &self.state else {
             return;
         };
@@ -345,6 +352,17 @@ impl ClientApp {
                         .color(MUTED)
                         .size(12.0),
                 );
+                ui.label(
+                    RichText::new(format!("id {}", crate::build_info::fingerprint()))
+                        .color(DIM)
+                        .size(12.0)
+                        .monospace(),
+                )
+                .on_hover_text(format!(
+                    "EpicJam client {}\nCompare the id with the one shown under the download \
+                     on the server's \"Join the jam\" page.",
+                    crate::build_info::summary()
+                ));
             });
         });
         ui.add_space(GAP);

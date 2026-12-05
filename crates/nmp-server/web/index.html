@@ -477,7 +477,8 @@ async function loadJoin() {
     const b = document.createElement('b');
     b.textContent = `${OS_LABEL[c.os] || c.os} · ${c.arch}`;
     const s = document.createElement('span');
-    s.textContent = `${c.file} · ${(c.size / 1048576).toFixed(1)} MB`;
+    s.textContent = `${c.file} · ${(c.size / 1048576).toFixed(1)} MB · id ${c.fingerprint}`;
+    a.title = `The client shows the same id (top right of its window, or "nmp-client version") when it is this exact build.`;
     a.append(b, s);
     return a;
   }));

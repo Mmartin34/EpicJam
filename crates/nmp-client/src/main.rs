@@ -7,19 +7,21 @@
 //! - `devices`: list audio devices.
 //! - `run`:     play with the band (capture instrument, play back the server mix).
 //! - `probe`:   headless network/server latency measurement (no audio hardware needed).
+//! - `version`: version, build time and executable fingerprint.
 
 // Release builds on Windows are GUI-subsystem programs: no console window when the
 // client is double-clicked. CLI subcommands re-attach to the terminal (see `console`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod build_info;
 mod console;
 mod gui;
 mod net;
 mod probe;
 mod session;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use net::Connection;
 use nmp_core::protocol::FLAG_SELF_MONITOR;
@@ -49,6 +51,8 @@ enum Command {
     Run(RunArgs),
     /// Measure network + server latency without audio hardware.
     Probe(ProbeArgs),
+    /// Print version, build time and fingerprint (compare with the server's download page).
+    Version,
 }
 
 #[derive(clap::Args)]
@@ -136,6 +140,11 @@ fn main() -> Result<()> {
         .init();
 
     let command = Cli::parse().command.unwrap_or(Command::Gui);
+    if matches!(command, Command::Version) {
+        println!("EpicJam client {}", build_info::summary());
+        return Ok(());
+    }
+    tracing::info!("EpicJam client {}", build_info::summary());
     if matches!(command, Command::Gui) {
         // The window handles its own lifecycle; no Ctrl+C handler needed.
         if let Err(e) = gui::run() {
@@ -152,7 +161,7 @@ fn main() -> Result<()> {
     }
 
     match command {
-        Command::Gui => unreachable!("handled above"),
+        Command::Gui | Command::Version => unreachable!("handled above"),
         Command::Devices => audio::list_devices(),
         Command::Run(args) => run(args, shutdown),
         Command::Probe(args) => {
@@ -231,6 +240,11 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         let s = session.status();
+        if let Some(e) = s.audio_error {
+            // Close the driver cleanly right away (drop) instead of streaming on.
+            drop(session);
+            bail!("{e}. Session closed; reconnect to restart the audio.");
+        }
         println!(
             "RTT {:6.2} ms | {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} dropped {}",
             s.rtt_ms.unwrap_or(0.0),

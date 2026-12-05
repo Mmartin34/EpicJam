@@ -4,6 +4,7 @@
 //!
 //! - [`auth`]: password key derivation and the UDP challenge/response.
 //! - [`protocol`]: binary UDP wire format (zero-copy decoding).
+//! - [`fingerprint`]: short SHA-256 identifier of a binary (client version check).
 //! - [`codec`]: audio payload encoders/decoders behind traits (PCM16 today, Opus later).
 //! - [`jitter`]: sequence-indexed jitter buffer with loss concealment and drift control.
 //! - [`metronome`]: sample-accurate click generator.
@@ -17,6 +18,7 @@
 pub mod auth;
 pub mod codec;
 pub mod dsp;
+pub mod fingerprint;
 pub mod jitter;
 pub mod metronome;
 pub mod protocol;

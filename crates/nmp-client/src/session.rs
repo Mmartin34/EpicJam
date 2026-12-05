@@ -34,6 +34,9 @@ pub struct SessionStatus {
     pub rx_packets: u64,
     /// Time since the last mix packet; `None` if nothing was received yet.
     pub since_last_rx: Option<Duration>,
+    /// Fatal audio driver error: the caller must drop the session (see
+    /// `AudioControls::stream_error`).
+    pub audio_error: Option<String>,
 }
 
 impl SessionStatus {
@@ -49,6 +52,7 @@ pub struct Session {
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     streams: Option<AudioStreams>,
+    controls: Arc<AudioControls>,
 }
 
 impl Session {
@@ -74,6 +78,7 @@ impl Session {
             shutdown: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
             streams: None,
+            controls: controls.clone(),
         };
         // From here on, any error drops `session`, which cleans up what was started.
         session.threads.push(spawn_receiver(
@@ -88,6 +93,7 @@ impl Session {
             session.shutdown.clone(),
         )?);
         let sender = AudioSender::new(&session.conn, session.stats.clone())?;
+        controls.clear_stream_error();
         session.streams = Some(audio::start(
             audio_opts,
             controls,
@@ -141,6 +147,7 @@ impl Session {
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
             rx_packets,
             since_last_rx,
+            audio_error: self.controls.stream_error(),
         }
     }
 }
