@@ -68,3 +68,6 @@ cargo test --workspace
 - Manual end-to-end check without audio hardware: run the server, then
   `nmp-client probe --server 127.0.0.1:7400`; `late_ticks` in `/api/state` must stay 0.
 - The client binary on Linux needs `libasound2-dev` and `pkg-config`.
+- Docker build supports corporate networks via optional `http_proxy` and `EXTRA_CA_CERT`
+  (base64 CA cert) build args, applied in the build stage only. Keep it that way: never
+  bake proxy settings or certificates into the runtime image, and keep `Dockerfile` LF-only.

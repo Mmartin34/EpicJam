@@ -1,6 +1,12 @@
 services:
   nmp-server:
-    build: .
+    build:
+      context: .
+      # Optional, for corporate networks (see Dockerfile). Empty values = plain build.
+      args:
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        EXTRA_CA_CERT: ${EXTRA_CA_CERT:-}
     image: epicjam/nmp-server:latest
     restart: unless-stopped
     environment:

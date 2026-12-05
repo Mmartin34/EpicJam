@@ -30,6 +30,20 @@ Configuration via environment variables (see `docker-compose.yml`):
 
 Without Docker: `cargo run --release -p nmp-server -- --help`.
 
+#### Behind a corporate proxy / TLS inspection (e.g. Zscaler)
+
+The image build downloads crates, so it honours two optional variables, read from
+your environment by `docker compose build` (nothing is stored in the final image):
+
+* `http_proxy` — e.g. `http://proxy.example.com:80`; also used for HTTPS unless
+  `https_proxy` is set.
+* `EXTRA_CA_CERT` — base64-encoded CA certificate of the inspecting proxy (PEM, PEM
+  bundle or DER), added to the build's trust store.
+
+Unset = plain build. Note that a Zscaler client on the laptop may intercept Docker's
+traffic even at home without any proxy: an `SSL peer certificate ... unable to get
+local issuer certificate` error means `EXTRA_CA_CERT` is needed.
+
 ### Client
 
 Build (Linux needs `libasound2-dev` and `pkg-config`):
