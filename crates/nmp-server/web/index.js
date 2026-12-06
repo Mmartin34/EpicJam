@@ -1,0 +1,482 @@
+'use strict';
+// Receives the engine state pushed over a WebSocket (/api/ws, ~10 updates/s) and drives
+// the engine through the JSON API. All user-provided text
+// (musician names, addresses, file names) is inserted with textContent, never as HTML.
+const $ = (id) => document.getElementById(id);
+async function api(method, path, body, raw) {
+  const res = await fetch(path, {
+    method, headers: raw ? {} : { 'Content-Type': 'application/json' },
+    body: raw ?? (body === undefined ? undefined : JSON.stringify(body)),
+  });
+  if (res.status === 401) { location.href = '/login'; throw new Error('login required'); }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  return [201, 202, 204].includes(res.status) ? null : res.json();
+}
+const quiet = (p) => p.catch((e) => console.warn(e));
+
+const RECONNECT_MS = 1000;
+// After a local edit, ignore server values for a moment so the control does not jump back.
+const HOLD_MS = 800;
+const METER_FLOOR_DB = -60;
+const HOLD_PEAK_MS = 1500;
+
+// ---------- dB helpers and fader taper ----------
+// Cubic taper like hardware/REAPER faders: fine resolution around 0 dB.
+const posToGain = (pos, max) => max * pos * pos * pos;
+const gainToPos = (g, max) => Math.cbrt(Math.max(0, g) / max);
+const toDb = (g) => (g <= 1e-6 ? -Infinity : 20 * Math.log10(g));
+const fmtDb = (g) => { const d = toDb(g); return d === -Infinity ? '-inf' : (d > 0 ? '+' : '') + d.toFixed(1); };
+const meterFrac = (db) => Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB));
+const hue = (id) => `hsl(${(id * 67) % 360} 70% 62%)`;
+const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+// ---------- Reusable fader + meter strip ----------
+function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, onStereo, onRec, onPan, onJb, onKick }) {
+  const el = document.createElement('div');
+  el.className = 'strip' + (kind ? ' ' + kind : '');
+  const extra = [
+    onSelf ? '<button class="self" title="Hear own signal in return mix">S</button>' : '',
+    onStereo ? '<button class="stereo" title="Stereo return mix (off: mono, half the bandwidth)">ST</button>' : '',
+    onRec ? '<button class="recsel" title="Include in the recording">R</button>' : '',
+  ].filter(Boolean);
+  const btns = (onMute ? '<button class="mute" title="Mute">M</button>' : '<span></span>') +
+    (extra.length ? extra.join('') : '<span></span>');
+  el.innerHTML = `
+    <div class="top"><span class="title"></span>${onKick ? '<button class="kick admin-only" title="Kick">✕</button>' : ''}</div>
+    <div class="info num"></div>
+    <div class="btns${extra.length > 1 ? ' three' : ''}">${btns}</div>
+    <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Pan (double-click: centre)">
+      <input type="range" min="-100" max="100" step="1" value="0"><b class="num">C</b></div>
+    <div class="jb"${onJb ? '' : ' style="visibility:hidden"'}>JB <span><button data-d="-1">−</button> <b class="num">0</b> <button data-d="1">+</button></span></div>
+    <div class="fz"><div class="scale"></div><div class="fader"><div class="cap"></div></div>
+      <div class="meter"><div class="lvl"></div><div class="hold"></div></div></div>
+    <div class="readout num"></div>
+    <div class="name"></div>`;
+  el.querySelector('.title').textContent = title;
+  const nameEl = el.querySelector('.name');
+  nameEl.textContent = name; nameEl.title = name; nameEl.style.background = color;
+
+  const scale = el.querySelector('.scale');
+  for (const db of [6, 0, -6, -12, -24, -48]) {
+    const g = 10 ** (db / 20);
+    if (g > maxGain + 1e-6) continue;
+    const s = document.createElement('span');
+    s.textContent = db > 0 ? '+' + db : db;
+    s.style.top = `${(1 - gainToPos(g, maxGain)) * 100}%`;
+    scale.appendChild(s);
+  }
+
+  const fader = el.querySelector('.fader');
+  const cap = el.querySelector('.cap');
+  const readout = el.querySelector('.readout');
+  const lvl = el.querySelector('.lvl');
+  const hold = el.querySelector('.hold');
+  const st = { gain: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
+
+  const render = () => {
+    cap.style.top = `${(1 - gainToPos(st.gain, maxGain)) * 100}%`;
+    readout.textContent = fmtDb(st.gain);
+  };
+  const setLocal = (g, final) => {
+    st.gain = Math.max(0, Math.min(maxGain, g));
+    st.editedAt = performance.now();
+    render();
+    // Throttle network updates while dragging; always send the final value.
+    if (final || performance.now() - st.lastSent > 40) { st.lastSent = performance.now(); onGain(st.gain); }
+  };
+  const fromPointer = (e) => {
+    const r = fader.getBoundingClientRect();
+    return posToGain(1 - Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)), maxGain);
+  };
+  fader.addEventListener('pointerdown', (e) => { st.dragging = true; fader.setPointerCapture(e.pointerId); setLocal(fromPointer(e)); });
+  fader.addEventListener('pointermove', (e) => { if (st.dragging) setLocal(fromPointer(e)); });
+  fader.addEventListener('pointerup', (e) => { st.dragging = false; setLocal(fromPointer(e), true); });
+  fader.addEventListener('dblclick', () => setLocal(Math.min(1, maxGain), true));
+  fader.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const pos = gainToPos(st.gain, maxGain) - Math.sign(e.deltaY) * 0.01;
+    setLocal(posToGain(Math.max(0, Math.min(1, pos)), maxGain), true);
+  }, { passive: false });
+
+  const toggle = (cls, cb) => {
+    const b = el.querySelector('.' + cls);
+    if (b) b.addEventListener('click', () => { st.editedAt = performance.now(); b.classList.toggle('on'); cb(b.classList.contains('on')); });
+    return b;
+  };
+  const mute = toggle('mute', onMute);
+  const self = toggle('self', onSelf);
+  const stereo = toggle('stereo', onStereo);
+  const rec = toggle('recsel', onRec);
+  const panInput = el.querySelector('.pan input');
+  const panLabel = el.querySelector('.pan b');
+  const showPan = (v) => { panLabel.textContent = v === 0 ? 'C' : (v < 0 ? 'L' : 'R') + Math.abs(v); };
+  if (onPan) {
+    const sendPan = () => { st.editedAt = performance.now(); const v = Number(panInput.value); showPan(v); onPan(v / 100); };
+    panInput.addEventListener('input', sendPan);
+    panInput.addEventListener('dblclick', () => { panInput.value = 0; sendPan(); });
+  }
+  if (onJb) el.querySelectorAll('.jb button').forEach((b) => b.addEventListener('click', () => {
+    st.editedAt = performance.now();
+    const v = Math.max(1, Math.min(32, Number(el.querySelector('.jb b').textContent) + Number(b.dataset.d)));
+    el.querySelector('.jb b').textContent = v;
+    onJb(v);
+  }));
+  if (onKick) el.querySelector('.kick').addEventListener('click', onKick);
+
+  return {
+    el,
+    // Server -> UI. Skipped while the user is touching this strip.
+    update({ gain, muted, selfOn, stereoOn, recOn, pan, jb, levelDb, info }) {
+      const now = performance.now();
+      if (!st.dragging && now - st.editedAt > HOLD_MS) {
+        st.gain = gain; render();
+        if (mute) mute.classList.toggle('on', !!muted);
+        if (self) self.classList.toggle('on', !!selfOn);
+        if (stereo) stereo.classList.toggle('on', !!stereoOn);
+        if (rec) rec.classList.toggle('on', !!recOn);
+        if (onPan && pan !== undefined) { const v = Math.round(pan * 100); panInput.value = v; showPan(v); }
+        if (onJb && jb !== undefined) el.querySelector('.jb b').textContent = jb;
+      }
+      const db = levelDb ?? -Infinity;
+      lvl.style.height = `${meterFrac(db) * 100}%`;
+      if (db >= st.holdDb || now - st.holdAt > HOLD_PEAK_MS) { st.holdDb = db; st.holdAt = now; }
+      hold.style.bottom = `calc(${meterFrac(st.holdDb) * 100}% - 2px)`;
+      hold.style.opacity = st.holdDb > METER_FLOOR_DB ? 0.85 : 0;
+      if (info !== undefined) el.querySelector('.info').textContent = info;
+    },
+  };
+}
+
+// ---------- Fixed strips: sequence, sequence click, metronome click, master ----------
+let metro = { enabled: false, bpm: 120, beats_per_bar: 4, volume: 0.5 };
+let metroEditedAt = 0;
+const sendMetro = () => { metroEditedAt = performance.now(); quiet(api('PUT', '/api/metronome', metro)); renderMetro(); };
+const seqMix = (body) => quiet(api('PUT', '/api/sequence/mix', body));
+const recSrc = (body) => quiet(api('PUT', '/api/record/sources', body));
+
+const seqStrip = makeStrip({
+  title: 'SEQ', name: 'Sequence', color: '#56c2ff', maxGain: 2, kind: 'special',
+  onGain: (g) => seqMix({ music_gain: g }), onMute: (m) => seqMix({ music_muted: m }),
+  onRec: (v) => recSrc({ sequence: v }),
+});
+const seqClickStrip = makeStrip({
+  title: 'SEQ CLICK', name: 'Seq. click', color: '#f5a623', maxGain: 2, kind: 'special',
+  onGain: (g) => seqMix({ click_gain: g }), onMute: (m) => seqMix({ click_muted: m }),
+  onRec: (v) => recSrc({ sequence_click: v }),
+});
+const clickStrip = makeStrip({
+  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special',
+  onGain: (g) => { metro.volume = g; sendMetro(); },
+  onMute: (m) => { metro.enabled = !m; sendMetro(); },
+  onRec: (v) => recSrc({ click: v }),
+});
+const masterStrip = makeStrip({
+  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master',
+  onGain: (g) => quiet(api('PUT', '/api/master', { gain: g })),
+});
+
+const consoleEl = $('console');
+const strips = new Map(); // client id -> strip
+consoleEl.append(seqStrip.el, seqClickStrip.el, clickStrip.el, masterStrip.el);
+
+function clientStrip(c) {
+  let s = strips.get(c.id);
+  if (s) return s;
+  const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
+  s = makeStrip({
+    title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2,
+    onGain: (g) => put({ gain: g }), onMute: (m) => put({ muted: m }),
+    onSelf: (v) => put({ self_monitor: v }), onStereo: (v) => put({ stereo: v }),
+    onPan: (v) => put({ pan: v }), onJb: (v) => put({ jitter_target: v }),
+    onKick: () => quiet(api('DELETE', `/api/clients/${c.id}`)),
+  });
+  strips.set(c.id, s);
+  consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, click, master
+  return s;
+}
+
+// ---------- Metronome card ----------
+$('m-enabled').addEventListener('click', () => { metro.enabled = !metro.enabled; sendMetro(); });
+document.querySelectorAll('[data-bpm]').forEach((b) => b.addEventListener('click', () => {
+  metro.bpm = Math.max(20, Math.min(300, Math.round(metro.bpm) + Number(b.dataset.bpm))); sendMetro();
+}));
+document.querySelectorAll('[data-bpb]').forEach((b) => b.addEventListener('click', () => {
+  metro.beats_per_bar = Math.max(1, Math.min(16, metro.beats_per_bar + Number(b.dataset.bpb))); sendMetro();
+}));
+function renderMetro(beat) {
+  $('m-enabled').textContent = metro.enabled ? 'On' : 'Off';
+  $('m-enabled').classList.toggle('on', metro.enabled);
+  $('m-bpm').textContent = Math.round(metro.bpm);
+  $('m-bpb').textContent = metro.beats_per_bar;
+  const beats = $('beats');
+  if (beats.children.length !== metro.beats_per_bar) {
+    beats.replaceChildren(...Array.from({ length: metro.beats_per_bar }, (_, i) =>
+      Object.assign(document.createElement('div'), { className: 'beat' + (i === 0 ? ' first' : '') })));
+  }
+  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', metro.enabled && i === beat));
+}
+
+// ---------- Sequence card ----------
+let seqState = null;
+let busy = false;
+async function withBusy(label, fn) {
+  if (busy) return;
+  busy = true; $('seq-hint').textContent = label;
+  try { await fn(); $('seq-hint').textContent = ''; } catch (e) { $('seq-hint').textContent = e.message; }
+  busy = false;
+}
+async function loadLibrary(select) {
+  const lib = await api('GET', '/api/sequences');
+  const sel = $('seq-select');
+  const keep = select ?? sel.value;
+  sel.replaceChildren(...lib.files.map((f) => Object.assign(document.createElement('option'), {
+    value: f.name, textContent: `${f.name} (${(f.size / 1048576).toFixed(1)} MB)`,
+  })));
+  if (!lib.files.length) sel.append(Object.assign(document.createElement('option'), { value: '', textContent: 'No sequence: upload one' }));
+  if (keep) sel.value = keep;
+  if (!lib.ffmpeg) $('seq-hint').textContent = 'ffmpeg missing on the server: sequences disabled';
+  for (const id of ['seq-load', 'seq-upload-btn', 'seq-delete']) $(id).disabled = !lib.ffmpeg && id !== 'seq-delete';
+}
+$('seq-upload-btn').onclick = () => $('seq-file').click();
+$('seq-file').onchange = () => {
+  const f = $('seq-file').files[0];
+  if (!f) return;
+  withBusy(`Uploading ${f.name}…`, async () => {
+    await api('PUT', `/api/sequences/${encodeURIComponent(f.name)}`, undefined, f);
+    await loadLibrary(f.name);
+  });
+  $('seq-file').value = '';
+};
+$('seq-load').onclick = () => {
+  const name = $('seq-select').value;
+  if (name) withBusy('Decoding…', () => api('POST', `/api/sequences/${encodeURIComponent(name)}/load`));
+};
+$('seq-delete').onclick = () => {
+  const name = $('seq-select').value;
+  if (name && confirm(`Delete ${name} from the server?`)) withBusy('Deleting…', async () => {
+    await api('DELETE', `/api/sequences/${encodeURIComponent(name)}`);
+    await loadLibrary('');
+  });
+};
+$('seq-play').onclick = () => quiet(api('POST', '/api/sequence/transport', { play: !(seqState && seqState.playing) }));
+$('seq-stop').onclick = () => quiet(api('POST', '/api/sequence/transport', { play: false, seek_s: 0 }));
+$('seq-unload').onclick = () => quiet(api('POST', '/api/sequence/unload'));
+$('seq-progress').onclick = (e) => {
+  if (!seqState) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  quiet(api('POST', '/api/sequence/transport', { seek_s: (e.clientX - r.left) / r.width * seqState.duration_s }));
+};
+function renderSequence(s, rec) {
+  seqState = s;
+  $('seq-loaded').textContent = s ? `Loaded: ${s.name}` : 'No sequence loaded.';
+  $('seq-time').textContent = s ? `${fmtTime(s.position_s)} / ${fmtTime(s.duration_s)}` : '0:00 / 0:00';
+  $('seq-bar').style.width = s ? `${(s.position_s / Math.max(1, s.duration_s)) * 100}%` : '0';
+  $('seq-play').textContent = s && s.playing ? '❚❚ Pause' : '▶ Play';
+  for (const id of ['seq-play', 'seq-stop', 'seq-unload']) $(id).disabled = !s;
+  seqStrip.el.hidden = !s;
+  seqClickStrip.el.hidden = !s;
+  if (s) {
+    seqStrip.update({ gain: s.music_gain, muted: s.music_muted, recOn: rec.include_sequence, levelDb: s.music_level_dbfs, info: `${fmtTime(s.position_s)}\n${s.playing ? 'playing' : 'stopped'}` });
+    seqClickStrip.update({ gain: s.click_gain, muted: s.click_muted, recOn: rec.include_sequence_click, levelDb: s.click_level_dbfs, info: 'monitor\nclick' });
+  }
+}
+
+// ---------- Recording ----------
+let recActive = false;
+let recFile = null;
+$('rec-btn').onclick = async () => {
+  try {
+    await api('POST', recActive ? '/api/record/stop' : '/api/record/start');
+    if (recActive) setTimeout(loadRecordings, 300);
+  } catch (e) { alert(e.message); }
+};
+const sendRecSettings = () => quiet(api('PUT', '/api/record/settings', {
+  format: $('rec-format').value, stereo: $('rec-channels').value === 'stereo',
+}));
+$('rec-format').onchange = sendRecSettings;
+$('rec-channels').onchange = sendRecSettings;
+async function loadRecordings() {
+  const r = await api('GET', '/api/recordings');
+  $('rec-btn').disabled = !r.ffmpeg;
+  $('rec-hint').textContent = r.ffmpeg ? 'applies to the next recording' : 'ffmpeg missing on the server';
+  if (document.activeElement?.tagName !== 'SELECT') {
+    $('rec-format').value = r.settings.format;
+    $('rec-channels').value = r.settings.stereo ? 'stereo' : 'mono';
+  }
+  const box = $('recordings');
+  if (!r.files.length) { box.innerHTML = '<span class="hint">No recording yet.</span>'; return; }
+  box.replaceChildren(...r.files.map((f) => {
+    const row = document.createElement('div');
+    row.className = 'item';
+    const a = Object.assign(document.createElement('a'), { className: 'grow', href: `/recordings/${encodeURIComponent(f.file)}`, textContent: f.file });
+    const size = Object.assign(document.createElement('span'), { className: 'hint', textContent: `${(f.size / 1048576).toFixed(1)} MB` });
+    const del = Object.assign(document.createElement('button'), { className: 'danger admin-only', textContent: '✕', title: 'Delete' });
+    del.disabled = f.file === recFile;
+    del.onclick = () => confirm(`Delete ${f.file}?`) && api('DELETE', `/api/recordings/${encodeURIComponent(f.file)}`).then(loadRecordings, (e) => alert(e.message));
+    // Plays the take to the whole band through the SEQ strip (level, mute, transport).
+    const play = Object.assign(document.createElement('button'), { textContent: '▶', title: 'Play into the band mix (SEQ strip)' });
+    play.disabled = f.file === recFile || !r.ffmpeg;
+    play.onclick = async () => {
+      play.disabled = true;
+      try {
+        await api('POST', `/api/recordings/${encodeURIComponent(f.file)}/load`);
+        await api('POST', '/api/sequence/transport', { play: true, seek_s: 0 });
+      } catch (e) { alert(e.message); }
+      play.disabled = false;
+    };
+    row.append(a, size, play, del);
+    return row;
+  }));
+}
+function renderRecord(r) {
+  const was = recActive;
+  recActive = r.active; recFile = r.file;
+  $('rec-btn').classList.toggle('on', r.active);
+  $('rec-text').textContent = r.active ? `REC ${fmtTime(r.elapsed_s)}` : 'REC';
+  $('rec-btn').title = r.active ? `Recording ${r.file} (${r.stereo ? 'stereo' : 'mono'}) — click to stop` : 'Record the mix';
+  if (r.dropped_samples) $('rec-hint').textContent = `⚠ ${r.dropped_samples} samples dropped (disk too slow)`;
+  if (was !== r.active) quiet(loadRecordings());
+}
+
+// ---------- Join modal ----------
+const OS_LABEL = { windows: 'Windows', macos: 'macOS', linux: 'Linux', other: 'Other' };
+function visitorOs() {
+  const p = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent).toLowerCase();
+  return p.includes('win') ? 'windows' : p.includes('mac') ? 'macos' : p.includes('linux') ? 'linux' : '';
+}
+async function loadJoin() {
+  const info = await api('GET', '/api/downloads');
+  // The browser reached us by this host name, so musicians usually can too.
+  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  const addr = info.public_audio_addr || `${host}:${info.audio_port}`;
+  $('join-addr').textContent = addr;
+  $('join-copy').onclick = () => navigator.clipboard?.writeText(addr).then(() => {
+    $('join-copy').textContent = 'Copied'; setTimeout(() => { $('join-copy').textContent = 'Copy'; }, 1200);
+  });
+  $('join-hint').textContent = info.public_audio_addr ? '' : 'address derived from this page · NMP_PUBLIC_AUDIO_ADDR overrides it';
+  const box = $('downloads');
+  if (!info.clients.length) {
+    box.innerHTML = '<span class="hint">No client binaries on this server yet (see README, “Client downloads”).</span>';
+    return;
+  }
+  const mine = visitorOs();
+  box.replaceChildren(...info.clients.map((c) => {
+    const a = document.createElement('a');
+    a.className = 'dl' + (c.os === mine ? ' mine' : '');
+    a.href = `/download/${encodeURIComponent(c.file)}`;
+    const b = document.createElement('b');
+    b.textContent = `${OS_LABEL[c.os] || c.os} · ${c.arch}`;
+    const s = document.createElement('span');
+    s.textContent = `${c.file} · ${(c.size / 1048576).toFixed(1)} MB · id ${c.fingerprint}`;
+    a.title = `The client shows the same id (top right of its window, or "nmp-client version") when it is this exact build.`;
+    a.append(b, s);
+    return a;
+  }));
+}
+$('join-open').onclick = () => { $('join-modal').classList.add('open'); quiet(loadJoin()); };
+$('join-close').onclick = () => $('join-modal').classList.remove('open');
+$('join-modal').onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.classList.remove('open'); };
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('join-modal').classList.remove('open'); });
+
+// ---------- Session ----------
+$('logout').onclick = () => api('POST', '/api/logout').finally(() => { location.href = '/login'; });
+$('pw-btn').onclick = async () => {
+  const current = prompt('Current password:');
+  if (!current) return;
+  const next = prompt('New password (10+ characters):');
+  if (!next) return;
+  try { await api('PUT', '/api/me/password', { current, new: next }); alert('Password changed. Your other browsers are logged out, and your audio client must use the new password from now on.'); }
+  catch (e) { alert(e.message); }
+};
+
+// ---------- Rendering ----------
+const cls = (v, warn, bad) => (v >= bad ? 'bad' : v >= warn ? 'warn' : 'ok');
+const fmtUptime = (s) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${Math.floor(s % 60)}s` : `${Math.floor(s)}s`; };
+
+function renderLinks(clients) {
+  const tbody = $('links');
+  if (!clients.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">No musician connected.</td></tr>';
+    return;
+  }
+  tbody.replaceChildren(...clients.map((c) => {
+    const tr = document.createElement('tr');
+    const cells = [
+      [c.name, ''], [c.addr, ''],
+      [c.rtt_ms == null ? '—' : `${c.rtt_ms.toFixed(1)} ms`, cls(c.rtt_ms ?? 0, 40, 80)],
+      [`${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3)],
+      [`${c.jb_depth}/${c.jb_target}`, ''],
+      [c.lost, cls(c.lost, 1, 50)], [c.late, cls(c.late, 1, 50)], [c.underruns, cls(c.underruns, 1, 50)],
+    ];
+    for (const [text, k] of cells) {
+      const td = document.createElement('td');
+      td.textContent = text; td.className = 'num ' + k;
+      tr.appendChild(td);
+    }
+    tr.cells[0].style.color = hue(c.id);
+    return tr;
+  }));
+}
+
+function render(state) {
+  $('engine-dot').className = 'dot ok';
+  $('engine-text').textContent = 'engine running';
+  $('fmt').textContent = `${state.sample_rate / 1000} kHz · ${state.frame_size} samples · ${state.frame_ms.toFixed(2)} ms/frame`;
+
+  const n = state.clients.length;
+  $('t-clients').textContent = n;
+  $('t-clients-sub').textContent = n ? state.clients.map((c) => c.name).join(', ') : 'waiting for players';
+  const budget = state.frame_ms * 1000;
+  $('t-mix').firstChild.nodeValue = state.mix_time_us.toFixed(0);
+  $('t-mix-bar').style.width = `${Math.min(100, (state.mix_time_us / budget) * 100)}%`;
+  $('t-late').textContent = state.late_ticks;
+  $('t-late').className = 'big num ' + (state.late_ticks ? 'warn' : 'ok');
+  $('t-up').textContent = fmtUptime(state.uptime_s);
+  $('t-up-sub').textContent = `${state.uptime_s.toFixed(0)} s`;
+
+  if (performance.now() - metroEditedAt > HOLD_MS) metro = { ...state.metronome };
+  renderMetro(state.metronome_beat);
+  const rec = state.record;
+  clickStrip.update({ gain: state.metronome.volume, muted: !state.metronome.enabled, recOn: rec.include_click, levelDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
+  masterStrip.update({ gain: state.master_gain, levelDb: state.master_level_dbfs, info: 'N−1 mixes\nsoft clip' });
+  renderSequence(state.sequence, rec);
+  renderRecord(rec);
+
+  const alive = new Set(state.clients.map((c) => c.id));
+  for (const [id, s] of strips) if (!alive.has(id)) { s.el.remove(); strips.delete(id); }
+  for (const c of state.clients) {
+    const rtt = c.rtt_ms == null ? '—' : c.rtt_ms.toFixed(1);
+    clientStrip(c).update({
+      gain: c.gain, muted: c.muted, selfOn: c.self_monitor, stereoOn: c.stereo, pan: c.pan,
+      jb: c.jb_target, levelDb: c.level_dbfs,
+      info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${c.stereo_input ? ' · stereo in' : ''}`,
+    });
+  }
+  $('console-empty').style.display = n ? 'none' : '';
+  renderLinks(state.clients);
+}
+
+// Server push instead of polling: one long-lived connection, no request per update.
+function connectState() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
+  ws.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (err) { console.warn(err); } };
+  ws.onclose = (e) => {
+    $('engine-dot').className = 'dot bad';
+    $('engine-text').textContent = 'server unreachable';
+    if (e.code === 4401) { location.href = '/login'; return; }
+    // A refused upgrade (expired session) is only visible as a close: /api/me redirects on 401.
+    quiet(api('GET', '/api/me'));
+    setTimeout(connectState, RECONNECT_MS);
+  };
+}
+
+api('GET', '/api/me').then((me) => {
+  $('who').textContent = me.username;
+  $('admin-link').hidden = !me.admin;
+  // Kick, upload and delete are admin-only on the server; hide them for the others.
+  document.body.classList.toggle('is-admin', me.admin);
+}, () => {});
+renderMetro();
+quiet(loadLibrary());
+quiet(loadRecordings());
+connectState();

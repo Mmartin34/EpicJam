@@ -13,6 +13,8 @@ services:
     environment:
       NMP_AUDIO_BIND: "0.0.0.0:7400"
       NMP_HTTP_BIND: "0.0.0.0:8080"
+      # Starting jitter buffer per musician (frames of 2.67 ms); it then adapts
+      # (NMP_JITTER_FIXED=true to keep it fixed).
       NMP_JITTER_FRAMES: "2"
       NMP_MAX_CLIENTS: "16"
       RUST_LOG: "info"
@@ -24,17 +26,33 @@ services:
       # Address shown to musicians on the web panel, if the page host name is not it.
       # NMP_PUBLIC_AUDIO_ADDR: "jam.example.com:7400"
     volumes:
-      # Users, TLS certificate, sequences and recordings survive rebuilds and restarts.
+      # Users, secrets, TLS certificate, sequences and recordings survive rebuilds.
       - epicjam-data:/data
       # Serve client binaries from the host instead of the ones baked into the image.
       # - ./dist/clients:/clients:ro
     ports:
       - "7400:7400/udp"
-      # HTTPS panel. Bound to localhost by default: expose it (e.g. "8080:8080/tcp")
-      # only if musicians must reach it directly; it requires a login.
+      # HTTPS panel. Bound to localhost by default. To reach it from the Internet,
+      # prefer docker-compose.proxy.yml (real Let's Encrypt certificate); otherwise
+      # publish it with "8080:8080/tcp" (self-signed certificate).
       - "127.0.0.1:8080:8080/tcp"
-    # Lower latency on a Linux host: skip Docker's NAT layer entirely.
-    # Uncomment and remove the `ports:` section above (not supported on Docker Desktop).
+    # --- Hardening (the image is `scratch`: no shell, no package manager) ---
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Lets the (non-root) audio engine use real-time scheduling (SCHED_FIFO 70):
+    # fewer late ticks under load, no capability needed.
+    ulimits:
+      rtprio: 80
+    pids_limit: 256
+    mem_limit: 1g
+    # Lower latency on a dedicated Linux host: skip Docker's NAT (saves a few tens of
+    # microseconds per packet) at the cost of network isolation. Uncomment and remove
+    # `ports:` (not supported on Docker Desktop).
     # network_mode: host
 
 volumes:

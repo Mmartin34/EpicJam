@@ -1,0 +1,41 @@
+[Unit]
+Description=EpicJam networked music performance server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=epicjam
+Group=epicjam
+EnvironmentFile=/etc/epicjam/epicjam.env
+ExecStart=/opt/epicjam/bin/nmp-server
+Restart=on-failure
+RestartSec=2
+
+# Real-time scheduling for the audio engine thread (no root, no capability needed).
+LimitRTPRIO=80
+
+# Hardening: the server only needs its data directory and the network.
+StateDirectory=epicjam
+ReadWritePaths=/var/lib/epicjam
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

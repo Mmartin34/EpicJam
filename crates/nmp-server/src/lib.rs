@@ -17,6 +17,7 @@ pub mod downloads;
 pub mod engine;
 pub mod mixer;
 pub mod recorder;
+pub mod rt;
 pub mod sequence;
 pub mod session;
 pub mod tls;

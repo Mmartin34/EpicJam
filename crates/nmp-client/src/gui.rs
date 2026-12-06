@@ -70,6 +70,8 @@ struct Settings {
     input_device: Option<String>,
     output_device: Option<String>,
     input_channel: usize,
+    /// Send `input_channel` and the next one as a stereo pair.
+    stereo_input: bool,
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
     jitter_frames: u32,
@@ -91,6 +93,7 @@ impl Default for Settings {
             input_device: None,
             output_device: None,
             input_channel: 0,
+            stereo_input: false,
             buffer: 128,
             jitter_frames: 2,
             auto_jitter: true,
@@ -303,6 +306,7 @@ impl ClientApp {
             input_device: self.settings.input_device.clone(),
             output_device: self.settings.output_device.clone(),
             input_channel: self.settings.input_channel,
+            stereo_input: self.settings.stereo_input,
             buffer_frames: (self.settings.buffer > 0).then_some(self.settings.buffer),
         }
     }
@@ -491,13 +495,28 @@ impl ClientApp {
                     ui.end_row();
 
                     ui.label(RichText::new("Channel").color(MUTED));
-                    let channels = self.selected_input().map_or(2, |d| d.channels.max(1));
-                    self.settings.input_channel =
-                        self.settings.input_channel.min(channels as usize - 1);
-                    let mut shown = self.settings.input_channel + 1;
-                    ui.add(egui::DragValue::new(&mut shown).range(1..=channels as usize))
-                        .on_hover_text("Channel of your audio interface carrying the instrument.");
-                    self.settings.input_channel = shown - 1;
+                    let channels = self.selected_input().map_or(2, |d| d.channels.max(1)) as usize;
+                    // A stereo pair needs two channels: N and N+1.
+                    self.settings.stereo_input &= channels >= 2;
+                    let last = channels - 1 - usize::from(self.settings.stereo_input);
+                    self.settings.input_channel = self.settings.input_channel.min(last);
+                    ui.horizontal(|ui| {
+                        let mut shown = self.settings.input_channel + 1;
+                        ui.add(egui::DragValue::new(&mut shown).range(1..=last + 1))
+                            .on_hover_text(
+                                "Channel of your audio interface carrying the instrument.",
+                            );
+                        self.settings.input_channel = shown - 1;
+                        if self.settings.stereo_input {
+                            ui.label(RichText::new(format!("+ {}", shown + 1)).color(DIM));
+                        }
+                        ui.add_enabled_ui(channels >= 2, |ui| {
+                            toggle(ui, &mut self.settings.stereo_input, "Stereo").on_hover_text(
+                                "Send this channel and the next as a stereo pair \
+                                 (keyboards, stereo effects). Doubles your upload.",
+                            );
+                        });
+                    });
                     ui.end_row();
 
                     ui.label(RichText::new("Output").color(MUTED));

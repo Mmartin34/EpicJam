@@ -1,0 +1,49 @@
+# Internet-facing panel with a real certificate (Let's Encrypt), instead of the
+# self-signed one: musicians get no browser warning, and nobody can impersonate the
+# server (which would expose their passwords and the client downloads).
+#
+# Requirements: a DNS name pointing to your public IP (a dynamic DNS name works) and
+# ports 80/tcp + 443/tcp forwarded to this machine (7400/udp as before).
+#
+#   EPICJAM_DOMAIN=jam.example.com docker compose \
+#     -f docker-compose.yml -f docker-compose.proxy.yml up -d --build
+#
+# Caddy obtains and renews the certificate, terminates HTTPS (WebSocket included) and
+# forwards to EpicJam over the internal Docker network; EpicJam then serves plain HTTP,
+# never published on the host.
+services:
+  nmp-server:
+    environment:
+      NMP_NO_TLS: "true"
+      # The browser still talks HTTPS (to Caddy): keep the cookie Secure.
+      NMP_COOKIE_SECURE: "true"
+      NMP_PUBLIC_AUDIO_ADDR: "${EPICJAM_DOMAIN:?set EPICJAM_DOMAIN}:7400"
+    ports: !override
+      - "7400:7400/udp"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - nmp-server
+    environment:
+      EPICJAM_DOMAIN: ${EPICJAM_DOMAIN:?set EPICJAM_DOMAIN}
+    command: caddy reverse-proxy --from ${EPICJAM_DOMAIN} --to nmp-server:8080
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+    volumes:
+      - caddy-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy-data:

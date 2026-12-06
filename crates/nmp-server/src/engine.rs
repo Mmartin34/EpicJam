@@ -36,6 +36,7 @@ use nmp_core::auth::{self, NONCE_LEN};
 use nmp_core::codec::{AudioEncoder, Pcm16, Pcm16Stereo};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
+use nmp_core::protocol::{self, split_tag};
 use nmp_core::protocol::{Packet, RejectReason, FLAG_SELF_MONITOR, MAX_PACKET_SIZE};
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
@@ -57,9 +58,15 @@ const HOUSEKEEPING_EVERY: u64 = 10;
 const MAX_BEHIND_FRAMES: u64 = 8;
 /// Meter decay per tick (~ -20 dB/s at 375 ticks/s), like the per-client meters.
 const PEAK_DECAY: f32 = 0.994;
-/// Pending handshakes: bounded so a flood of Hellos cannot grow memory.
-const MAX_PENDING: usize = 64;
-const PENDING_TIMEOUT: Duration = Duration::from_secs(5);
+/// A handshake cookie (the `Challenge` nonce) is valid this long.
+const COOKIE_LIFETIME_S: u32 = 10;
+/// Failed audio logins tolerated per source IP and per minute before its `Auth`
+/// packets are ignored (slows online password guessing).
+const AUTH_FAILS_PER_MINUTE: u32 = 10;
+/// Source IPs tracked for failed logins (fixed table, oldest entry recycled).
+const FAIL_TABLE_LEN: usize = 128;
+/// Accepted nonces remembered to refuse a replayed `Auth` within the cookie lifetime.
+const USED_NONCES: usize = 64;
 
 /// Anything whose destruction must not happen on the audio thread.
 type Garbage = Box<dyn Send>;
@@ -92,6 +99,7 @@ impl Drop for RunningEngine {
 pub fn spawn(cfg: EngineConfig) -> io::Result<RunningEngine> {
     let socket = UdpSocket::bind(cfg.bind)?;
     socket.set_nonblocking(true)?;
+    crate::rt::mark_low_latency(&socket);
     let local_addr = socket.local_addr()?;
     let (control, engine_control) = control::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -115,13 +123,12 @@ pub fn spawn(cfg: EngineConfig) -> io::Result<RunningEngine> {
     })
 }
 
-/// A client between `Hello` and `Auth`.
-struct Pending {
-    addr: SocketAddr,
-    name: String,
-    flags: u8,
-    nonce: [u8; NONCE_LEN],
+/// Failed audio logins of one source IP in the current one-minute window.
+#[derive(Clone, Copy)]
+struct AuthFailures {
+    ip: std::net::IpAddr,
     since: Instant,
+    count: u32,
 }
 
 struct Recording {
@@ -145,7 +152,9 @@ struct Engine {
     control: EngineControl,
     garbage: Sender<Garbage>,
     users: Arc<AudioKeys>,
-    pending: Vec<Pending>,
+    auth_failures: Vec<AuthFailures>,
+    used_nonces: [[u8; NONCE_LEN]; USED_NONCES],
+    next_used_nonce: usize,
     sessions: Vec<ClientSession>,
     next_id: u16,
     mixer: Mixer,
@@ -184,7 +193,9 @@ impl Engine {
             socket,
             control,
             garbage,
-            pending: Vec::with_capacity(MAX_PENDING),
+            auth_failures: Vec::with_capacity(FAIL_TABLE_LEN),
+            used_nonces: [[0; NONCE_LEN]; USED_NONCES],
+            next_used_nonce: 0,
             sessions: Vec::new(),
             next_id: 1,
             mixer: Mixer::new(FRAME_SIZE),
@@ -215,6 +226,15 @@ impl Engine {
     }
 
     fn run(mut self, shutdown: &AtomicBool) {
+        if crate::rt::promote_current_thread() {
+            info!("audio engine running with real-time priority");
+        } else {
+            warn!(
+                "audio engine could not get real-time priority (Linux: raise the rtprio limit: \
+                 `ulimits: rtprio` in docker-compose.yml, LimitRTPRIO in systemd, or \
+                 `ulimit -r 80`); late ticks are more likely under load"
+            );
+        }
         let mut anchor = Instant::now();
         let mut tick: u64 = 0;
         while !shutdown.load(Ordering::Relaxed) {
@@ -273,58 +293,87 @@ impl Engine {
     fn handle_datagram(&mut self, len: usize, from: SocketAddr) {
         // `Packet` borrows the buffer: move it out of `self` so handlers can take `&mut self`.
         let buf = std::mem::take(&mut self.recv_buf);
-        match Packet::decode(&buf[..len]) {
-            Ok(packet) => self.handle_packet(packet, from),
-            Err(e) => debug!(%from, "dropping invalid datagram: {e}"),
+        let datagram = &buf[..len];
+        if protocol::is_session_packet(datagram) {
+            match split_tag(datagram).map(|(body, tag)| (Packet::decode(body), body, tag)) {
+                Some((Ok(packet), body, tag)) => self.on_session_packet(packet, body, tag, from),
+                Some((Err(e), ..)) => debug!(%from, "dropping invalid datagram: {e}"),
+                None => debug!(%from, "dropping untagged datagram"),
+            }
+        } else {
+            match Packet::decode(datagram) {
+                Ok(Packet::Hello { flags, name }) => self.on_hello(flags, name, from),
+                Ok(Packet::Auth {
+                    flags,
+                    name,
+                    nonce,
+                    mac,
+                }) => self.on_auth(flags, name, &nonce, &mac, from),
+                // Server-to-client packets are ignored if received.
+                Ok(_) => {}
+                Err(e) => debug!(%from, "dropping invalid datagram: {e}"),
+            }
         }
         self.recv_buf = buf;
     }
 
-    fn handle_packet(&mut self, packet: Packet<'_>, from: SocketAddr) {
+    /// `Audio`, `Ping` or `Bye` of an established session. The tag is checked before
+    /// anything else, so the cleartext token alone can neither inject audio, follow a
+    /// "NAT rebinding" to another address, nor end the session.
+    fn on_session_packet(&mut self, packet: Packet<'_>, body: &[u8], tag: &[u8], from: SocketAddr) {
+        let token = match packet {
+            Packet::Audio { token, .. } | Packet::Ping { token, .. } | Packet::Bye { token } => {
+                token
+            }
+            _ => return,
+        };
+        let Some(pos) = self.sessions.iter().position(|s| s.token == token) else {
+            return;
+        };
+        if !auth::verify_tag(self.sessions[pos].session_key(), body, tag) {
+            debug!(%from, "dropping packet with a bad session tag");
+            return;
+        }
         let arrival_us = self.started.elapsed().as_micros() as u64;
+        let s = &mut self.sessions[pos];
+        if s.addr != from {
+            info!(client = s.id, old = %s.addr, new = %from, "client address changed (NAT rebinding)");
+            s.addr = from;
+        }
+        s.last_seen = Instant::now();
         match packet {
-            Packet::Hello { flags, name } => self.on_hello(flags, name, from),
-            Packet::Auth { nonce, mac } => self.on_auth(&nonce, &mac, from),
             Packet::Audio {
-                token,
                 seq,
                 codec,
                 payload,
+                ..
             } => {
-                if let Some(s) = self.session_by_token(token, from) {
-                    if let Err(e) = s.on_audio(seq, codec, payload, arrival_us) {
-                        debug!(client = s.id, "bad audio payload: {e}");
-                    }
+                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us) {
+                    debug!(client = s.id, "bad audio payload: {e}");
                 }
             }
             Packet::Ping {
-                token,
                 client_time_us,
                 last_rtt_us,
+                ..
             } => {
-                if let Some(s) = self.session_by_token(token, from) {
-                    if last_rtt_us > 0 {
-                        s.rtt_us = Some(last_rtt_us);
-                    }
-                    self.send_to(&Packet::Pong { client_time_us }, from);
+                if last_rtt_us > 0 {
+                    s.rtt_us = Some(last_rtt_us);
                 }
+                self.send_to(&Packet::Pong { client_time_us }, from);
             }
-            Packet::Bye { token } => {
-                if let Some(pos) = self.sessions.iter().position(|s| s.token == token) {
-                    let s = self.sessions.remove(pos);
-                    info!(client = s.id, name = %s.name, "client left");
-                }
+            Packet::Bye { .. } => {
+                let s = self.sessions.remove(pos);
+                info!(client = s.id, name = %s.name, "client left");
             }
-            // Server-to-client packets are ignored if received.
-            Packet::Welcome { .. }
-            | Packet::Reject { .. }
-            | Packet::Pong { .. }
-            | Packet::Challenge { .. } => {}
+            _ => {}
         }
     }
 
-    /// Step 1 of the handshake: answer with the user's salt and a fresh nonce.
-    fn on_hello(&mut self, flags: u8, name: &str, from: SocketAddr) {
+    /// Step 1 of the handshake: answer with the user's salt and a stateless cookie as
+    /// nonce. Nothing is stored, so spoofed Hellos cannot fill any table, and the
+    /// reply is never larger than the (padded) Hello: no amplification.
+    fn on_hello(&mut self, _flags: u8, name: &str, from: SocketAddr) {
         // Repeated Hello after a lost Welcome: the session already exists.
         if let Some(s) = self
             .sessions
@@ -340,60 +389,60 @@ impl Engine {
         let salt = self
             .users
             .get(name)
-            .map_or_else(|| fake_salt(name), |(salt, _)| *salt);
-        let nonce = crate::users::random_bytes::<NONCE_LEN>();
-        self.pending
-            .retain(|p| p.addr != from && p.since.elapsed() < PENDING_TIMEOUT);
-        if self.pending.len() >= MAX_PENDING {
-            self.pending.remove(0);
-        }
-        self.pending.push(Pending {
-            addr: from,
-            name: name.to_owned(),
-            flags,
-            nonce,
-            since: Instant::now(),
-        });
+            .map_or_else(|| fake_salt(&self.cfg.secret, name), |(salt, _)| *salt);
+        let nonce = cookie(&self.cfg.secret, from, name, unix_secs());
         self.send_to(&Packet::Challenge { salt, nonce }, from);
     }
 
-    /// Step 2: check the HMAC, then create the session.
-    fn on_auth(&mut self, nonce: &[u8; NONCE_LEN], mac: &[u8], from: SocketAddr) {
-        let Some(pos) = self
-            .pending
-            .iter()
-            .position(|p| p.addr == from && &p.nonce == nonce)
-        else {
-            return; // stale or forged: ignore (the client retries with a new Hello)
-        };
-        let p = self.pending.swap_remove(pos);
-        let ok = self
-            .users
-            .get(&p.name)
-            .is_some_and(|(_, key)| auth::verify_response(key, nonce, mac));
+    /// Step 2: check the cookie and the HMAC, then create the session.
+    fn on_auth(
+        &mut self,
+        flags: u8,
+        name: &str,
+        nonce: &[u8; NONCE_LEN],
+        mac: &[u8],
+        from: SocketAddr,
+    ) {
+        if !cookie_valid(&self.cfg.secret, from, name, nonce, unix_secs())
+            || self.used_nonces.contains(nonce)
+        {
+            return; // stale, forged or replayed: ignore (the client retries with a Hello)
+        }
+        if self.too_many_failures(from) {
+            debug!(%from, "ignoring Auth: too many failed logins");
+            return;
+        }
+        let key = self.users.get(name).map(|(_, key)| *key);
+        let ok = key.is_some_and(|key| auth::verify_response(&key, nonce, mac));
         if !ok {
-            warn!(%from, user = %p.name, "rejecting client: bad credentials");
+            // One line per failure: easy to feed to fail2ban.
+            warn!(%from, user = %name, "audio login failed: bad credentials");
+            self.record_failure(from);
             self.reject(RejectReason::BadCredentials, from);
             return;
         }
+        let key = key.expect("checked above");
+        self.used_nonces[self.next_used_nonce] = *nonce;
+        self.next_used_nonce = (self.next_used_nonce + 1) % USED_NONCES;
         if self.sessions.len() >= self.cfg.max_clients {
             warn!(%from, "rejecting client: server full");
             self.reject(RejectReason::ServerFull, from);
             return;
         }
         // One session per user: a reconnect replaces the previous one.
-        self.sessions.retain(|s| s.name != p.name);
+        self.sessions.retain(|s| s.name != name);
         let id = self.allocate_id();
         let token = u32::from_le_bytes(crate::users::random_bytes::<4>());
         let session = ClientSession::new(
             id,
             token,
             from,
-            &p.name,
-            p.flags & FLAG_SELF_MONITOR != 0,
+            name,
+            flags & FLAG_SELF_MONITOR != 0,
+            auth::session_key(&key, nonce),
             &self.cfg,
         );
-        info!(client = id, user = %p.name, %from, "client joined");
+        info!(client = id, user = %name, %from, "client joined");
         let packet = welcome(&session);
         self.sessions.push(session);
         self.send_to(&packet, from);
@@ -403,15 +452,33 @@ impl Engine {
         self.send_to(&Packet::Reject { reason }, to);
     }
 
-    /// Finds a session by token and follows NAT rebinding (same token, new address).
-    fn session_by_token(&mut self, token: u32, from: SocketAddr) -> Option<&mut ClientSession> {
-        let s = self.sessions.iter_mut().find(|s| s.token == token)?;
-        if s.addr != from {
-            info!(client = s.id, old = %s.addr, new = %from, "client address changed (NAT rebinding)");
-            s.addr = from;
+    fn too_many_failures(&self, from: SocketAddr) -> bool {
+        self.auth_failures.iter().any(|f| {
+            f.ip == from.ip()
+                && f.since.elapsed() < Duration::from_secs(60)
+                && f.count >= AUTH_FAILS_PER_MINUTE
+        })
+    }
+
+    fn record_failure(&mut self, from: SocketAddr) {
+        let now = Instant::now();
+        if let Some(f) = self.auth_failures.iter_mut().find(|f| f.ip == from.ip()) {
+            if f.since.elapsed() >= Duration::from_secs(60) {
+                (f.since, f.count) = (now, 0);
+            }
+            f.count += 1;
+            return;
         }
-        s.last_seen = Instant::now();
-        Some(s)
+        let entry = AuthFailures {
+            ip: from.ip(),
+            since: now,
+            count: 1,
+        };
+        if self.auth_failures.len() < FAIL_TABLE_LEN {
+            self.auth_failures.push(entry);
+        } else if let Some(oldest) = self.auth_failures.iter_mut().min_by_key(|f| f.since) {
+            *oldest = entry;
+        }
     }
 
     fn allocate_id(&mut self) -> u16 {
@@ -687,15 +754,90 @@ fn welcome(s: &ClientSession) -> Packet<'static> {
     }
 }
 
-/// Deterministic per-name salt for unknown users (stable across Hellos, so retries
-/// look identical to those of a real user). Not secret: it protects nothing.
-fn fake_salt(name: &str) -> [u8; auth::SALT_LEN] {
-    use std::hash::{Hash, Hasher};
-    let mut out = [0u8; auth::SALT_LEN];
-    for (i, chunk) in out.chunks_mut(8).enumerate() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (name, i).hash(&mut h);
-        chunk.copy_from_slice(&h.finish().to_le_bytes());
-    }
+/// Stable per-name decoy salt for unknown users, keyed by the server secret so it
+/// cannot be computed offline (which would reveal which user names are real).
+fn fake_salt(secret: &auth::Key, name: &str) -> [u8; auth::SALT_LEN] {
+    let h = auth::keyed_hash(secret, &[b"decoy-salt", name.as_bytes()]);
+    h[..auth::SALT_LEN].try_into().expect("32 >= 16")
+}
+
+fn unix_secs() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32)
+}
+
+/// Bytes identifying a client address (IP + port), without allocating.
+fn addr_bytes(addr: SocketAddr) -> ([u8; 18], usize) {
+    let mut out = [0u8; 18];
+    let n = match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            out[..4].copy_from_slice(&ip.octets());
+            4
+        }
+        std::net::IpAddr::V6(ip) => {
+            out[..16].copy_from_slice(&ip.octets());
+            16
+        }
+    };
+    out[n..n + 2].copy_from_slice(&addr.port().to_le_bytes());
+    (out, n + 2)
+}
+
+/// Stateless handshake cookie: `time (4 bytes) || HMAC(secret, addr, name, time)[..12]`.
+/// Only the server can mint it, and it binds the answer to this address and user.
+fn cookie(secret: &auth::Key, addr: SocketAddr, name: &str, now: u32) -> [u8; NONCE_LEN] {
+    let (a, n) = addr_bytes(addr);
+    let t = now.to_le_bytes();
+    let h = auth::keyed_hash(secret, &[b"cookie", &a[..n], name.as_bytes(), &t]);
+    let mut out = [0u8; NONCE_LEN];
+    out[..4].copy_from_slice(&t);
+    out[4..].copy_from_slice(&h[..NONCE_LEN - 4]);
     out
+}
+
+fn cookie_valid(
+    secret: &auth::Key,
+    addr: SocketAddr,
+    name: &str,
+    nonce: &[u8; NONCE_LEN],
+    now: u32,
+) -> bool {
+    let t = u32::from_le_bytes(nonce[..4].try_into().expect("4 bytes"));
+    let fresh = now.wrapping_sub(t) <= COOKIE_LIFETIME_S;
+    // Recomputed and compared in constant time (keys_equal on the full 16 bytes).
+    let expected = cookie(secret, addr, name, t);
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    a[..NONCE_LEN].copy_from_slice(&expected);
+    b[..NONCE_LEN].copy_from_slice(nonce);
+    fresh && auth::keys_equal(&a, &b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_bind_address_name_and_time() {
+        let secret = [1u8; 32];
+        let a: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        let b: SocketAddr = "1.2.3.4:5001".parse().unwrap();
+        let c = cookie(&secret, a, "alice", 1000);
+        assert!(cookie_valid(&secret, a, "alice", &c, 1005));
+        assert!(
+            !cookie_valid(&secret, a, "alice", &c, 1000 + COOKIE_LIFETIME_S + 1),
+            "expired"
+        );
+        assert!(
+            !cookie_valid(&secret, b, "alice", &c, 1005),
+            "other address"
+        );
+        assert!(!cookie_valid(&secret, a, "bob", &c, 1005), "other user");
+        assert!(
+            !cookie_valid(&[2u8; 32], a, "alice", &c, 1005),
+            "other secret"
+        );
+        assert_ne!(fake_salt(&secret, "x"), fake_salt(&[2u8; 32], "x"));
+    }
 }

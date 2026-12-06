@@ -28,9 +28,10 @@ use nmp_core::resample::{PullResampler, PushResampler};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Capacity of the software local-monitor ring (input -> output), in samples.
-const MONITOR_RING: usize = 4096;
-/// Monitor backlog allowed when the driver picks the buffer size.
+/// Capacity of the software local-monitor ring (input -> output), in samples
+/// (interleaved L/R pairs).
+const MONITOR_RING: usize = 8192;
+/// Monitor backlog allowed when the driver picks the buffer size, in frames.
 const DEFAULT_MONITOR_BACKLOG: usize = 512;
 /// Name of the ASIO host as reported by cpal.
 const ASIO: &str = "ASIO";
@@ -46,6 +47,8 @@ pub struct AudioOptions {
     pub output_device: Option<String>,
     /// Which channel of the input device carries the instrument (0-based).
     pub input_channel: usize,
+    /// Send `input_channel` and `input_channel + 1` as a stereo pair (2x uplink).
+    pub stereo_input: bool,
     /// Requested device buffer in frames (`None` = driver default).
     pub buffer_frames: Option<u32>,
 }
@@ -219,19 +222,28 @@ pub fn host_names() -> Vec<String> {
         .collect()
 }
 
-/// ASIO when at least one ASIO driver is installed, otherwise the platform default.
+/// Low-latency audio APIs, best first: ASIO (Windows), PipeWire (modern Linux, with
+/// a per-stream quantum and real-time scheduling), JACK.
+const LOW_LATENCY_HOSTS: [&str; 3] = [ASIO, "PipeWire", "JACK"];
+
+/// The first low-latency host that is running and has devices, otherwise the platform
+/// default (WASAPI, ALSA, CoreAudio).
 pub fn preferred_host() -> String {
-    let asio_has_devices = cpal::available_hosts()
-        .into_iter()
-        .find(|id| id.name() == ASIO)
-        .and_then(|id| cpal::host_from_id(id).ok())
-        .and_then(|h| h.devices().ok().map(|mut d| d.next().is_some()))
-        .unwrap_or(false);
-    if asio_has_devices {
-        ASIO.to_owned()
-    } else {
-        cpal::default_host().id().name().to_owned()
-    }
+    let available = cpal::available_hosts();
+    LOW_LATENCY_HOSTS
+        .iter()
+        .find_map(|want| {
+            let id = available
+                .iter()
+                .find(|id| id.name().eq_ignore_ascii_case(want))?;
+            let host = cpal::host_from_id(*id).ok()?;
+            host.devices()
+                .ok()?
+                .next()
+                .is_some()
+                .then(|| id.name().to_owned())
+        })
+        .unwrap_or_else(|| cpal::default_host().id().name().to_owned())
 }
 
 /// True for host names whose input and output must use the same driver (ASIO).
@@ -340,10 +352,11 @@ pub fn start(
     let in_supported = input.default_input_config()?;
     let out_supported = output.default_output_config()?;
     let in_channels = in_supported.channels() as usize;
-    if opts.input_channel >= in_channels {
+    let last_channel = opts.input_channel + usize::from(opts.stereo_input);
+    if last_channel >= in_channels {
         bail!(
             "input channel {} out of range (device has {in_channels})",
-            opts.input_channel
+            last_channel + 1
         );
     }
     let asio = is_single_driver_host(host_name);
@@ -354,7 +367,7 @@ pub fn start(
     // inputs) otherwise get every buffer allocated and switched for nothing.
     let out_device_channels = out_supported.channels() as usize;
     let (in_open, out_open) = if asio {
-        (opts.input_channel + 1, out_device_channels.min(2))
+        (last_channel + 1, out_device_channels.min(2))
     } else {
         (in_channels, out_device_channels)
     };
@@ -385,9 +398,12 @@ pub fn start(
 
     let capture = Capture {
         resampler: (in_rate != SAMPLE_RATE).then(|| PushResampler::new(in_rate, SAMPLE_RATE)),
+        stereo: opts.stereo_input,
         sink: CaptureSink {
             sender,
-            frame: Vec::with_capacity(FRAME_SIZE),
+            stereo: opts.stereo_input,
+            frame_len: FRAME_SIZE * (1 + usize::from(opts.stereo_input)),
+            frame: Vec::with_capacity(2 * FRAME_SIZE),
             tone: Tone::default(),
             monitor: monitor_tx,
         },
@@ -405,8 +421,8 @@ pub fn start(
         resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
         channels: out_open,
         controls,
-        // Allow at most ~2 device buffers of backlog in the monitor path.
-        monitor_backlog: opts
+        // Allow at most ~2 device buffers of backlog in the monitor path (L/R pairs).
+        monitor_backlog: 2 * opts
             .buffer_frames
             .map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
     };
@@ -571,12 +587,19 @@ where
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             let block = capture.begin_block();
             let mut peak = 0.0f32;
+            let read = |frame: &[T], ch: usize| {
+                frame
+                    .get(ch)
+                    .map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
+            };
             for frame in data.chunks(capture.channels) {
-                let s = frame
-                    .get(capture.channel)
-                    .map(|&v| <f32 as FromSample<T>>::from_sample_(v))
-                    .unwrap_or(0.0);
-                capture.process(s, &block, &mut peak);
+                let l = read(frame, capture.channel);
+                let r = if capture.stereo {
+                    read(frame, capture.channel + 1)
+                } else {
+                    l
+                };
+                capture.process([l, r], &block, &mut peak);
             }
             publish_peak(&capture.controls.input_peak, peak);
             let frames = (data.len() / capture.channels) as u32;
@@ -643,7 +666,9 @@ struct BlockSettings {
 /// Input side state, owned by the input callback.
 struct Capture {
     /// `None` when the device already runs at 48 kHz.
-    resampler: Option<PushResampler<1>>,
+    resampler: Option<PushResampler<2>>,
+    /// Read `channel` and `channel + 1` (else `channel` on both sides).
+    stereo: bool,
     sink: CaptureSink,
     channel: usize,
     channels: usize,
@@ -659,15 +684,15 @@ impl Capture {
         }
     }
 
-    /// Processes one device-rate input sample.
+    /// Processes one device-rate input frame (L, R; equal for a mono source).
     #[inline]
-    fn process(&mut self, input: f32, block: &BlockSettings, peak: &mut f32) {
-        let x = input * block.gain;
+    fn process(&mut self, input: [f32; 2], block: &BlockSettings, peak: &mut f32) {
+        let x = input.map(|s| s * block.gain);
         match &mut self.resampler {
             None => self.sink.emit(x, block, peak),
             Some(r) => {
                 let sink = &mut self.sink;
-                r.push([x], |[s]| sink.emit(s, block, peak));
+                r.push(x, |s| sink.emit(s, block, peak));
             }
         }
     }
@@ -676,21 +701,36 @@ impl Capture {
 /// 48 kHz side of the capture path: test tone, local monitor, framing, sending.
 struct CaptureSink {
     sender: AudioSender,
+    /// Frames are interleaved L/R when true, mono (left) otherwise.
+    stereo: bool,
+    /// Samples per network frame: `FRAME_SIZE`, or twice that in stereo.
+    frame_len: usize,
     frame: Vec<f32>,
     tone: Tone,
+    /// Interleaved L/R pairs.
     monitor: rtrb::Producer<f32>,
 }
 
 impl CaptureSink {
     #[inline]
-    fn emit(&mut self, s: f32, block: &BlockSettings, peak: &mut f32) {
-        let s = if block.tone { self.tone.next() } else { s };
-        if block.monitor {
-            let _ = self.monitor.push(s); // ring full -> drop (output side is not consuming)
+    fn emit(&mut self, s: [f32; 2], block: &BlockSettings, peak: &mut f32) {
+        let [l, r] = if block.tone {
+            let t = self.tone.next();
+            [t, t]
+        } else {
+            s
+        };
+        // Whole pairs only, so L/R never swap; ring full -> drop (output not consuming).
+        if block.monitor && self.monitor.slots() >= 2 {
+            let _ = self.monitor.push(l);
+            let _ = self.monitor.push(r);
         }
-        *peak = peak.max(s.abs());
-        self.frame.push(s);
-        if self.frame.len() == FRAME_SIZE {
+        *peak = peak.max(l.abs()).max(r.abs());
+        self.frame.push(l);
+        if self.stereo {
+            self.frame.push(r);
+        }
+        if self.frame.len() == self.frame_len {
             self.sender.send_frame(&self.frame);
             self.frame.clear();
         }
@@ -745,9 +785,10 @@ impl MixSource {
         }
         let mut s = [self.frame[2 * self.pos], self.frame[2 * self.pos + 1]];
         self.pos += 1;
-        if let Ok(v) = self.monitor.pop() {
-            let m = v * monitor_gain;
-            s = [s[0] + m, s[1] + m];
+        if self.monitor.slots() >= 2 {
+            if let (Ok(l), Ok(r)) = (self.monitor.pop(), self.monitor.pop()) {
+                s = [s[0] + l * monitor_gain, s[1] + r * monitor_gain];
+            }
         }
         s
     }
@@ -755,7 +796,8 @@ impl MixSource {
     /// Input and output devices may run on different clocks: never let the
     /// monitor ring grow, or local monitoring latency would creep up.
     fn trim_monitor_backlog(&mut self, max: usize) {
-        let excess = self.monitor.slots().saturating_sub(max);
+        // Even count: drop whole L/R pairs.
+        let excess = self.monitor.slots().saturating_sub(max) & !1;
         if excess > 0 {
             if let Ok(chunk) = self.monitor.read_chunk(excess) {
                 chunk.commit_all();

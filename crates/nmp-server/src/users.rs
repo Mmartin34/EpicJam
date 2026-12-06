@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const MIN_PASSWORD_LEN: usize = 8;
-const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const MIN_PASSWORD_LEN: usize = 10;
+/// Web sessions expire after a day: an exposed panel should not keep stolen cookies
+/// valid for long.
+const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 const SESSION_TOKEN_LEN: usize = 32;
 
 /// Audio-handshake credentials of every user: what the engine needs, nothing more.
@@ -49,6 +51,36 @@ pub struct UserInfo {
 pub struct UserStore {
     path: PathBuf,
     users: Vec<StoredUser>,
+}
+
+/// Writes a file readable by the server's user only (users, secrets).
+fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    std::fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Random server secret in `<dir>/secret.key`, created on first start. Keys the
+/// stateless UDP handshake cookies and the decoy salts of unknown users, so it must
+/// be stable across restarts (else comparing salts before/after reveals real users).
+pub fn server_secret(dir: &Path) -> Result<Key> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("secret.key");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            unhex::<KEY_LEN>(text.trim()).with_context(|| format!("invalid {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let secret = random_bytes::<KEY_LEN>();
+            write_private(&path, hex(&secret).as_bytes())?;
+            Ok(secret)
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
 /// Fresh random bytes from the OS.
@@ -153,7 +185,11 @@ impl UserStore {
 
     /// Checks a password (Argon2: ~20-50 ms, call from a blocking context).
     pub fn verify(&self, username: &str, password: &str) -> Option<UserInfo> {
-        let u = self.users.iter().find(|u| u.username == username)?;
+        let Some(u) = self.users.iter().find(|u| u.username == username) else {
+            // Same cost as a real check, so response time does not reveal user names.
+            let _ = auth::derive_key(password, &[0u8; SALT_LEN]);
+            return None;
+        };
         let salt = unhex::<SALT_LEN>(&u.salt)?;
         let stored = unhex::<KEY_LEN>(&u.key)?;
         auth::keys_equal(&auth::derive_key(password, &salt), &stored).then(|| UserInfo {
@@ -237,7 +273,7 @@ impl UserStore {
         let text = serde_json::to_string_pretty(&UsersFile {
             users: self.users.clone(),
         })?;
-        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+        write_private(&tmp, text.as_bytes())?;
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("cannot replace {}", self.path.display()))
     }

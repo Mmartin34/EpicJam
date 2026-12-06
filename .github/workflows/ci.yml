@@ -21,9 +21,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Install ALSA and windowing headers (cpal, eframe)
+      - name: Install PipeWire, ALSA and windowing headers (cpal, eframe)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libdbus-1-dev clang pkg-config libxkbcommon-dev libwayland-dev libx11-dev
       # ASIO build prerequisites: LLVM is preinstalled on windows-latest; fetch the
       # Steinberg ASIO SDK ourselves (more reliable than asio-sys's PowerShell extraction).
       - name: Prepare ASIO SDK and libclang
@@ -52,7 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Bake every platform's client into the image so the web panel offers them all.
+      # Bake every platform's client into the image so the web panel offers them all
+      # (the image builds its own Linux client on Ubuntu, which replaces the CI one).
       - uses: actions/download-artifact@v4
         with:
           pattern: client-*

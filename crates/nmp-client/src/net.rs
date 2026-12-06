@@ -7,9 +7,9 @@
 use anyhow::{bail, Context, Result};
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth;
-use nmp_core::codec::{decoder_for, AudioDecoder, AudioEncoder, Pcm16};
+use nmp_core::codec::{decoder_for, AudioDecoder, AudioEncoder, Pcm16, Pcm16Stereo};
 use nmp_core::jitter::JitterBuffer;
-use nmp_core::protocol::{with_default_port, Packet, RejectReason, MAX_PACKET_SIZE};
+use nmp_core::protocol::{seal, with_default_port, Packet, RejectReason, MAX_PACKET_SIZE};
 use std::io::ErrorKind;
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -45,6 +45,8 @@ pub struct NetStats {
 /// An accepted session with the server.
 pub struct Connection {
     socket: UdpSocket,
+    /// Signs every packet we send (see `nmp_core::auth::packet_tag`).
+    session_key: auth::Key,
     pub token: u32,
     pub client_id: u16,
 }
@@ -81,6 +83,7 @@ impl Connection {
         };
         let socket = UdpSocket::bind(bind)?;
         socket.connect(addr)?;
+        crate::rt::mark_low_latency(&socket);
         socket.set_read_timeout(Some(HELLO_RETRY))?;
 
         let mut hello = Vec::new();
@@ -109,19 +112,26 @@ impl Connection {
                         }
                     };
                     let mac = auth::challenge_response(&k, &nonce);
-                    Packet::Auth { nonce, mac }.encode(&mut auth)?;
+                    Packet::Auth {
+                        flags,
+                        name,
+                        nonce,
+                        mac,
+                    }
+                    .encode(&mut auth)?;
                     let _ = socket.send(&auth);
+                    let session_key = auth::session_key(&k, &nonce);
                     // Wait for the verdict before sending a new Hello.
                     if let Ok(len) = socket.recv(&mut buf) {
-                        if let Some(conn) = Self::verdict(&buf[..len], &socket)? {
+                        if let Some(conn) = Self::verdict(&buf[..len], &socket, session_key)? {
                             return Ok(conn);
                         }
                     }
                 }
-                Ok(Packet::Welcome { .. }) | Ok(Packet::Reject { .. }) => {
-                    if let Some(conn) = Self::verdict(&buf[..len], &socket)? {
-                        return Ok(conn);
-                    }
+                // A Welcome without our Auth just before cannot be used: we would not
+                // know the session key. Only a Reject is meaningful here.
+                Ok(Packet::Reject { .. }) => {
+                    Self::verdict(&buf[..len], &socket, [0; auth::KEY_LEN])?;
                 }
                 _ => {}
             }
@@ -133,7 +143,7 @@ impl Connection {
     }
 
     /// Interprets a Welcome/Reject; `Ok(None)` for any other packet.
-    fn verdict(packet: &[u8], socket: &UdpSocket) -> Result<Option<Self>> {
+    fn verdict(packet: &[u8], socket: &UdpSocket, session_key: auth::Key) -> Result<Option<Self>> {
         match Packet::decode(packet) {
             Ok(Packet::Welcome {
                 token,
@@ -147,6 +157,7 @@ impl Connection {
                 info!(client_id, "connected");
                 Ok(Some(Self {
                     socket: socket.try_clone()?,
+                    session_key,
                     token,
                     client_id,
                 }))
@@ -168,7 +179,9 @@ impl Connection {
     /// Best-effort graceful leave.
     pub fn bye(&self) {
         let mut buf = Vec::new();
-        if (Packet::Bye { token: self.token }).encode(&mut buf).is_ok() {
+        if (Packet::Bye { token: self.token }).encode(&mut buf).is_ok()
+            && seal(&mut buf, &self.session_key).is_ok()
+        {
             let _ = self.socket.send(&buf);
         }
     }
@@ -178,6 +191,7 @@ impl Connection {
 pub struct AudioSender {
     socket: UdpSocket,
     token: u32,
+    session_key: auth::Key,
     seq: u32,
     encoder: Box<dyn AudioEncoder>,
     payload: Vec<u8>,
@@ -186,22 +200,30 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
-    pub fn new(conn: &Connection, stats: Arc<NetStats>) -> Result<Self> {
+    /// `stereo`: frames are interleaved L/R (`2 * FRAME_SIZE` samples), sent as
+    /// `Pcm16Stereo` (2x uplink bandwidth).
+    pub fn new(conn: &Connection, stats: Arc<NetStats>, stereo: bool) -> Result<Self> {
         let socket = conn.socket()?;
         // Never block the audio callback: if the OS send buffer is full, drop the frame.
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             token: conn.token,
+            session_key: conn.session_key,
             seq: 0,
-            encoder: Box::new(Pcm16),
-            payload: Vec::with_capacity(FRAME_SIZE * 2),
+            encoder: if stereo {
+                Box::new(Pcm16Stereo)
+            } else {
+                Box::new(Pcm16)
+            },
+            payload: Vec::with_capacity(FRAME_SIZE * 4),
             packet: Vec::with_capacity(MAX_PACKET_SIZE),
             stats,
         })
     }
 
-    /// Sends one frame of exactly `FRAME_SIZE` samples. Allocation-free.
+    /// Sends one frame (`FRAME_SIZE` samples, or `2 * FRAME_SIZE` interleaved in
+    /// stereo). Allocation-free.
     pub fn send_frame(&mut self, frame: &[f32]) {
         self.payload.clear();
         self.encoder.encode(frame, &mut self.payload);
@@ -211,7 +233,10 @@ impl AudioSender {
             codec: self.encoder.id() as u8,
             payload: &self.payload,
         };
-        if packet.encode(&mut self.packet).is_ok() && self.socket.send(&self.packet).is_ok() {
+        if packet.encode(&mut self.packet).is_ok()
+            && seal(&mut self.packet, &self.session_key).is_ok()
+            && self.socket.send(&self.packet).is_ok()
+        {
             self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
         }
         self.seq = self.seq.wrapping_add(1);
@@ -247,6 +272,8 @@ pub fn spawn_receiver<S: FrameSink>(
     let handle = std::thread::Builder::new()
         .name("nmp-net-rx".into())
         .spawn(move || {
+            // Frames must reach the jitter buffer as soon as they arrive.
+            crate::rt::promote_current_thread();
             let mut buf = [0u8; 2048];
             let mut frame = vec![0.0f32; 2 * FRAME_SIZE];
             let mut mono = vec![0.0f32; FRAME_SIZE];
@@ -324,6 +351,7 @@ pub fn spawn_pinger(
 ) -> Result<JoinHandle<()>> {
     let socket = conn.socket()?;
     let token = conn.token;
+    let session_key = conn.session_key;
     let handle = std::thread::Builder::new()
         .name("nmp-net-ping".into())
         .spawn(move || {
@@ -334,7 +362,7 @@ pub fn spawn_pinger(
                     client_time_us: now_us(),
                     last_rtt_us: stats.rtt_us.load(Ordering::Relaxed),
                 };
-                if ping.encode(&mut buf).is_ok() {
+                if ping.encode(&mut buf).is_ok() && seal(&mut buf, &session_key).is_ok() {
                     let _ = socket.send(&buf);
                 }
                 std::thread::sleep(PING_INTERVAL);

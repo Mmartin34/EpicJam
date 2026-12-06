@@ -8,7 +8,7 @@ use nmp_core::audio::{frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioEncoder, Pcm16};
 use nmp_core::metronome::MetronomeSettings;
-use nmp_core::protocol::{Packet, RejectReason};
+use nmp_core::protocol::{seal, Packet, RejectReason};
 use nmp_server::config::EngineConfig;
 use nmp_server::control::{ClientUpdate, ControlCommand};
 use nmp_server::engine;
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 struct FakeClient {
     socket: UdpSocket,
     token: u32,
+    session_key: auth::Key,
 }
 
 const PASSWORD: &str = "test-password";
@@ -58,13 +59,27 @@ impl FakeClient {
             let Ok(Packet::Challenge { salt, nonce }) = Packet::decode(&rx[..n]) else {
                 continue;
             };
-            let mac = auth::challenge_response(&auth::derive_key(password, &salt), &nonce);
+            let key = auth::derive_key(password, &salt);
+            let mac = auth::challenge_response(&key, &nonce);
             let mut auth_pkt = Vec::new();
-            Packet::Auth { nonce, mac }.encode(&mut auth_pkt).unwrap();
+            Packet::Auth {
+                flags: 0,
+                name,
+                nonce,
+                mac,
+            }
+            .encode(&mut auth_pkt)
+            .unwrap();
             socket.send(&auth_pkt).unwrap();
             if let Ok(n) = socket.recv(&mut rx) {
                 match Packet::decode(&rx[..n]) {
-                    Ok(Packet::Welcome { token, .. }) => return Ok(Self { socket, token }),
+                    Ok(Packet::Welcome { token, .. }) => {
+                        return Ok(Self {
+                            socket,
+                            token,
+                            session_key: auth::session_key(&key, &nonce),
+                        })
+                    }
                     Ok(Packet::Reject { reason }) => return Err(reason),
                     _ => {}
                 }
@@ -78,6 +93,11 @@ impl FakeClient {
     }
 
     fn send(&self, seq: u32, frame: &[f32]) {
+        self.send_with_key(seq, frame, &self.session_key);
+    }
+
+    /// Sends an audio packet tagged with `key` (the right one, or a forged one).
+    fn send_with_key(&self, seq: u32, frame: &[f32], key: &auth::Key) {
         let mut payload = Vec::new();
         Pcm16.encode(frame, &mut payload);
         let mut buf = Vec::new();
@@ -89,6 +109,7 @@ impl FakeClient {
         }
         .encode(&mut buf)
         .unwrap();
+        seal(&mut buf, key).unwrap();
         self.socket.send(&buf).unwrap();
     }
 }
@@ -315,4 +336,38 @@ fn recording_tap_receives_the_mix_without_touching_live_audio() {
     // Alice's tone is in the recording (the recording is not an N-1 mix).
     assert!(recorded.iter().any(|&s| (s - 0.25).abs() < 0.01));
     assert!(ring.is_abandoned(), "engine released the tap on stop");
+}
+
+#[test]
+fn token_without_session_key_cannot_hijack_or_inject() {
+    let engine = engine::spawn(EngineConfig {
+        snapshot_interval: Duration::from_millis(10),
+        ..config()
+    })
+    .unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let addr = alice.socket.local_addr().unwrap().to_string();
+    // An attacker who read Alice's token sends loud audio from another socket.
+    let attacker = FakeClient {
+        socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+        token: alice.token,
+        session_key: [0xAA; 32],
+    };
+    attacker.socket.connect(engine.local_addr).unwrap();
+    let loud = vec![0.9f32; FRAME_SIZE];
+    for seq in 0..40 {
+        attacker.send(seq, &loud);
+        alice.send(seq, &vec![0.0; FRAME_SIZE]);
+        std::thread::sleep(frames_to_duration(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let snap = engine.control.snapshot();
+    let a = &snap.clients[0];
+    assert_eq!(a.addr, addr, "session must not follow the attacker");
+    assert!(
+        a.level_dbfs < -60.0,
+        "attacker audio injected: {} dBFS",
+        a.level_dbfs
+    );
+    engine.stop();
 }

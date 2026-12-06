@@ -19,16 +19,25 @@
 //! - A random session `token` identifies the client independently of its address, so
 //!   a NAT rebinding (new public port) does not kill the session.
 //! - Joining is authenticated (see [`crate::auth`]):
-//!   `Hello(user)` -> `Challenge(salt, nonce)` -> `Auth(nonce, hmac)` -> `Welcome`.
-//!   The password never travels; only per-join handshake packets carry auth data.
+//!   `Hello(user)` -> `Challenge(salt, nonce)` -> `Auth(user, nonce, hmac)` -> `Welcome`.
+//!   The password never travels. The nonce is a stateless server cookie, so the
+//!   server keeps no per-handshake state (nothing to flood), and `Hello` is padded to
+//!   [`HELLO_MIN_LEN`] so a spoofed one is never answered with more bytes than it has.
+//! - Every client -> server `Audio`, `Ping` and `Bye` ends with an [`auth::TAG_LEN`]
+//!   byte tag ([`auth::packet_tag`] under the session key): the token only routes,
+//!   the tag proves the sender. Server -> client packets carry no tag.
+//!
+//! [`auth::TAG_LEN`]: crate::auth::TAG_LEN
+//! [`auth::packet_tag`]: crate::auth::packet_tag
 
-use crate::auth::{MAC_LEN, NONCE_LEN, SALT_LEN};
+use crate::auth::{self, Key, MAC_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
 use std::fmt;
 
 /// Magic bytes identifying our datagrams.
 pub const MAGIC: [u8; 2] = *b"NM";
-/// Protocol version; bump on any incompatible change (v3: stereo return mix).
-pub const VERSION: u8 = 3;
+/// Protocol version; bump on any incompatible change (v3: stereo return mix,
+/// v4: stereo uplink, stateless authenticated handshake, tagged client packets).
+pub const VERSION: u8 = 4;
 /// Upper bound for a datagram, kept below a typical 1500-byte MTU to avoid IP fragmentation.
 pub const MAX_PACKET_SIZE: usize = 1400;
 /// Maximum length of a client display name, in bytes.
@@ -58,6 +67,9 @@ pub fn with_default_port(addr: &str) -> String {
 
 /// Hello flag: the client wants its own signal in its return mix (used for latency probes).
 pub const FLAG_SELF_MONITOR: u8 = 0b0000_0001;
+/// Minimum `Hello` size (zero-padded): at least as large as the `Challenge` reply,
+/// so the server cannot be used to amplify a spoofed request.
+pub const HELLO_MIN_LEN: usize = 64;
 
 const HEADER_LEN: usize = 4;
 
@@ -113,8 +125,11 @@ pub enum Packet<'a> {
         salt: [u8; SALT_LEN],
         nonce: [u8; NONCE_LEN],
     },
-    /// Client -> server: `mac = HMAC(derive_key(password, salt), nonce)`.
+    /// Client -> server: `mac = HMAC(derive_key(password, salt), nonce)`. Repeats the
+    /// user and flags because the server keeps no handshake state.
     Auth {
+        flags: u8,
+        name: &'a str,
         nonce: [u8; NONCE_LEN],
         mac: [u8; MAC_LEN],
     },
@@ -186,6 +201,7 @@ impl<'a> Packet<'a> {
                 let name = truncate_utf8(name, MAX_NAME_LEN);
                 out.push(name.len() as u8);
                 out.extend_from_slice(name.as_bytes());
+                out.resize(out.len().max(HELLO_MIN_LEN), 0);
             }
             Packet::Welcome {
                 token,
@@ -238,8 +254,17 @@ impl<'a> Packet<'a> {
                 out.extend_from_slice(salt);
                 out.extend_from_slice(nonce);
             }
-            Packet::Auth { nonce, mac } => {
+            Packet::Auth {
+                flags,
+                name,
+                nonce,
+                mac,
+            } => {
                 out.push(Kind::Auth as u8);
+                out.push(*flags);
+                let name = truncate_utf8(name, MAX_NAME_LEN);
+                out.push(name.len() as u8);
+                out.extend_from_slice(name.as_bytes());
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(mac);
             }
@@ -265,10 +290,11 @@ impl<'a> Packet<'a> {
         let mut r = Reader::new(&buf[HEADER_LEN..]);
         let packet = match kind {
             Kind::Hello => {
+                if buf.len() < HELLO_MIN_LEN {
+                    return Err(ProtocolError::TooShort);
+                }
                 let flags = r.u8()?;
-                let len = r.u8()? as usize;
-                let name =
-                    std::str::from_utf8(r.bytes(len)?).map_err(|_| ProtocolError::InvalidUtf8)?;
+                let name = r.name()?;
                 Packet::Hello { flags, name }
             }
             Kind::Welcome => Packet::Welcome {
@@ -304,12 +330,38 @@ impl<'a> Packet<'a> {
                 nonce: r.array()?,
             },
             Kind::Auth => Packet::Auth {
+                flags: r.u8()?,
+                name: r.name()?,
                 nonce: r.array()?,
                 mac: r.array()?,
             },
         };
         Ok(packet)
     }
+}
+
+/// True for the client packet kinds that carry a session tag (`Audio`, `Ping`, `Bye`).
+pub fn is_session_packet(datagram: &[u8]) -> bool {
+    datagram
+        .get(3)
+        .is_some_and(|&k| k == Kind::Audio as u8 || k == Kind::Ping as u8 || k == Kind::Bye as u8)
+}
+
+/// Appends the session tag to an encoded client packet (see module docs).
+pub fn seal(packet: &mut Vec<u8>, session_key: &Key) -> Result<(), ProtocolError> {
+    let tag = auth::packet_tag(session_key, packet);
+    packet.extend_from_slice(&tag);
+    if packet.len() > MAX_PACKET_SIZE {
+        return Err(ProtocolError::TooLarge);
+    }
+    Ok(())
+}
+
+/// Splits a tagged client datagram into `(packet, tag)`. The packet must then be
+/// decoded, and its tag checked with [`auth::verify_tag`] once the session is known.
+pub fn split_tag(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+    let n = datagram.len().checked_sub(TAG_LEN)?;
+    (n >= HEADER_LEN).then(|| datagram.split_at(n))
 }
 
 /// Returns the longest prefix of `s` that fits in `max` bytes without splitting a char.
@@ -358,6 +410,15 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Result<u64, ProtocolError> {
         Ok(u64::from_le_bytes(self.array()?))
     }
+    /// Length-prefixed UTF-8 user name.
+    fn name(&mut self) -> Result<&'a str, ProtocolError> {
+        let len = self.u8()? as usize;
+        if len > MAX_NAME_LEN {
+            return Err(ProtocolError::TooLarge);
+        }
+        std::str::from_utf8(self.bytes(len)?).map_err(|_| ProtocolError::InvalidUtf8)
+    }
+
     fn rest(&mut self) -> &'a [u8] {
         let rest = &self.buf[self.pos..];
         self.pos = self.buf.len();
@@ -408,12 +469,51 @@ mod tests {
             nonce: [2; 16],
         });
         roundtrip(Packet::Auth {
+            flags: FLAG_SELF_MONITOR,
+            name: "keys",
             nonce: [3; 16],
             mac: [4; 32],
         });
         roundtrip(Packet::Reject {
             reason: RejectReason::BadCredentials,
         });
+    }
+
+    #[test]
+    fn hello_is_padded_and_short_hellos_are_refused() {
+        let mut buf = Vec::new();
+        Packet::Hello {
+            flags: 0,
+            name: "a",
+        }
+        .encode(&mut buf)
+        .unwrap();
+        assert_eq!(
+            buf.len(),
+            HELLO_MIN_LEN,
+            "no amplification: Hello >= Challenge"
+        );
+        let mut challenge = Vec::new();
+        Packet::Challenge {
+            salt: [0; SALT_LEN],
+            nonce: [0; NONCE_LEN],
+        }
+        .encode(&mut challenge)
+        .unwrap();
+        assert!(challenge.len() <= HELLO_MIN_LEN);
+        assert_eq!(Packet::decode(&buf[..20]), Err(ProtocolError::TooShort));
+    }
+
+    #[test]
+    fn sealed_packets_split_and_verify() {
+        let key = [9u8; 32];
+        let mut buf = Vec::new();
+        Packet::Bye { token: 5 }.encode(&mut buf).unwrap();
+        seal(&mut buf, &key).unwrap();
+        let (packet, tag) = split_tag(&buf).unwrap();
+        assert_eq!(Packet::decode(packet), Ok(Packet::Bye { token: 5 }));
+        assert!(auth::verify_tag(&key, packet, tag));
+        assert!(split_tag(&buf[..6]).is_none());
     }
 
     #[test]

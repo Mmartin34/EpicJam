@@ -33,6 +33,11 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_JITTER_FRAMES", default_value_t = 2)]
     pub jitter_frames: u32,
 
+    /// Keep each client's jitter buffer fixed instead of adapting it (by default it
+    /// grows after an underrun and shrinks, down to 1 frame, when the link allows).
+    #[arg(long, env = "NMP_JITTER_FIXED")]
+    pub jitter_fixed: bool,
+
     /// Send new musicians the mono fold-down of the mix instead of stereo (halves the
     /// downlink: ~0.8 instead of ~1.6 Mbit/s). Can still be changed per musician.
     #[arg(long, env = "NMP_MONO_MIX")]
@@ -70,6 +75,16 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_NO_TLS")]
     pub no_tls: bool,
 
+    /// Mark the session cookie `Secure` even with `--no-tls`: set it when a reverse
+    /// proxy serves the panel over HTTPS (default: Secure only when we serve HTTPS).
+    #[arg(long, env = "NMP_COOKIE_SECURE")]
+    pub cookie_secure: bool,
+
+    /// Exit 0 if the web panel accepts TCP connections, 1 otherwise (container
+    /// health check: the runtime image has no shell nor curl).
+    #[arg(long)]
+    pub healthcheck: bool,
+
     /// PEM certificate and key. Default: self-signed pair in `<data>/tls/`, generated
     /// on first start.
     #[arg(long, env = "NMP_TLS_CERT", requires = "tls_key")]
@@ -103,11 +118,17 @@ impl ServerArgs {
             .unwrap_or_else(|| PathBuf::from("dist/clients"))
     }
 
-    pub fn engine_config(&self, users: Arc<AudioKeys>) -> EngineConfig {
+    pub fn engine_config(
+        &self,
+        users: Arc<AudioKeys>,
+        secret: nmp_core::auth::Key,
+    ) -> EngineConfig {
         EngineConfig {
             bind: self.audio_bind,
             users,
+            secret,
             jitter_target: self.jitter_frames,
+            jitter_auto: !self.jitter_fixed,
             stereo_mix: !self.mono_mix,
             max_clients: self.max_clients,
             client_timeout: Duration::from_secs(self.client_timeout_secs),
@@ -115,6 +136,9 @@ impl ServerArgs {
         }
     }
 }
+
+/// Upper bound of adaptive server jitter buffers (frames, ~21 ms).
+pub const AUTO_JITTER_MAX: u32 = 8;
 
 /// Runtime configuration of the audio engine (independent of the CLI, easy to build in tests).
 #[derive(Debug, Clone)]
@@ -124,6 +148,9 @@ pub struct EngineConfig {
     pub jitter_target: u32,
     /// Jitter buffer capacity (frames) = maximum reorder window.
     pub jitter_capacity: usize,
+    /// Adaptive jitter buffers (see `nmp_core::jitter`), between 1 and
+    /// [`AUTO_JITTER_MAX`] frames.
+    pub jitter_auto: bool,
     /// Default return mix of new clients: stereo (true) or mono fold-down.
     pub stereo_mix: bool,
     pub max_clients: usize,
@@ -132,6 +159,8 @@ pub struct EngineConfig {
     pub snapshot_interval: Duration,
     /// Credentials accepted by the audio handshake (updated later with `SetUsers`).
     pub users: Arc<AudioKeys>,
+    /// Server secret keying handshake cookies and decoy salts (`users::server_secret`).
+    pub secret: nmp_core::auth::Key,
 }
 
 impl Default for EngineConfig {
@@ -140,11 +169,13 @@ impl Default for EngineConfig {
             bind: default_audio_bind(),
             jitter_target: 2,
             jitter_capacity: 64,
+            jitter_auto: true,
             stereo_mix: true,
             max_clients: 16,
             client_timeout: Duration::from_secs(5),
             snapshot_interval: Duration::from_millis(100),
             users: Arc::default(),
+            secret: crate::users::random_bytes(),
         }
     }
 }

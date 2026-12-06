@@ -19,6 +19,7 @@ mod console;
 mod gui;
 mod net;
 mod probe;
+mod rt;
 mod session;
 
 use anyhow::{bail, Result};
@@ -74,6 +75,10 @@ struct RunArgs {
     /// Input channel carrying the instrument (0-based).
     #[arg(long, default_value_t = 0)]
     input_channel: usize,
+    /// Send `--input-channel` and the next channel as a stereo pair (keyboards,
+    /// stereo effects; doubles the uplink to ~1.6 Mbit/s).
+    #[arg(long)]
+    stereo_input: bool,
     /// Audio device buffer in frames. Lower = less latency, more risk of glitches. 0 = driver default.
     #[arg(long, default_value_t = 128)]
     buffer: u32,
@@ -201,6 +206,7 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
         input_device: args.input_device,
         output_device: args.output_device,
         input_channel: args.input_channel,
+        stereo_input: args.stereo_input,
         buffer_frames: (args.buffer > 0).then_some(args.buffer),
     };
     let controls = Arc::new(audio::AudioControls::new(

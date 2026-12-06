@@ -109,9 +109,24 @@ pub fn ffmpeg_available(ffmpeg: &Path) -> bool {
 pub fn decode(ffmpeg: &Path, path: &Path, name: &str, map: ChannelMap) -> Result<Sequence> {
     let pcm = run_ffmpeg(ffmpeg, path, &map.pan_filter()).or_else(|e| {
         tracing::warn!(%name, "channel map {map:?} failed ({e:#}); loading as music only");
-        run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[0])
-            .or_else(|_| run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[1]))
+        decode_music_only(ffmpeg, path)
     })?;
+    Ok(split(name, &pcm))
+}
+
+/// Decodes a plain stereo (or mono) file as music with a silent click, e.g. a
+/// recording played back into the band mix.
+pub fn decode_music(ffmpeg: &Path, path: &Path, name: &str) -> Result<Sequence> {
+    Ok(split(name, &decode_music_only(ffmpeg, path)?))
+}
+
+fn decode_music_only(ffmpeg: &Path, path: &Path) -> Result<Vec<i16>> {
+    run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[0])
+        .or_else(|_| run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[1]))
+}
+
+/// Splits interleaved [music L, music R, click] into a [`Sequence`].
+fn split(name: &str, pcm: &[i16]) -> Sequence {
     let frames = pcm.as_chunks::<3>().0;
     let mut music = Vec::with_capacity(frames.len() * 2);
     let mut click = Vec::with_capacity(frames.len());
@@ -119,17 +134,46 @@ pub fn decode(ffmpeg: &Path, path: &Path, name: &str, map: ChannelMap) -> Result
         music.extend_from_slice(&[l, r]);
         click.push(c);
     }
-    Ok(Sequence {
+    Sequence {
         name: name.to_owned(),
         music: music.into(),
         click: click.into(),
+    }
+}
+
+/// ffmpeg demuxer for an accepted extension. Forcing it means an uploaded file is
+/// parsed only as what its name claims (no content sniffing into playlists etc.).
+fn demuxer(path: &Path) -> Result<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    Ok(match ext.as_str() {
+        "ac3" => "ac3",
+        "eac3" => "eac3",
+        "wav" => "wav",
+        "flac" => "flac",
+        "mp3" => "mp3",
+        "ogg" => "ogg",
+        "m4a" => "mov",
+        _ => bail!("unsupported file type"),
     })
 }
 
 /// Runs ffmpeg with `filter` (which must output 3 channels), returns interleaved s16.
-fn run_ffmpeg(ffmpeg: &Path, path: &Path, filter: &str) -> Result<Vec<i16>> {
+pub(crate) fn run_ffmpeg(ffmpeg: &Path, path: &Path, filter: &str) -> Result<Vec<i16>> {
     let out = Command::new(ffmpeg)
-        .args(["-nostdin", "-v", "error", "-i"])
+        // Local files only (an uploaded playlist cannot make ffmpeg fetch URLs), and
+        // the demuxer is chosen from the validated extension.
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+        ])
+        .args(["-f", demuxer(path)?, "-i"])
         .arg(path)
         .args(["-af", &format!("{filter},{RESAMPLE}")])
         .args(["-ac", "3", "-f", "s16le", "-acodec", "pcm_s16le", "-"])

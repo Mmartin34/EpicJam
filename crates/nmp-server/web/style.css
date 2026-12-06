@@ -172,3 +172,4 @@ input[type=text]:focus, input[type=password]:focus, select:focus { border-color:
 /* Keep strips aligned when a strip has no M/S/R buttons (master). */
 .strip .btns { min-height: 24px; }.rec-settings { display: flex; gap: 6px; margin-bottom: 8px; }
 .rec-settings select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }
+body:not(.is-admin) .admin-only { display: none !important; }

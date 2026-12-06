@@ -18,6 +18,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = ServerArgs::parse();
+    if args.healthcheck {
+        let port = args.http_bind.port();
+        let ok = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(2),
+        )
+        .is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     let data = args.data_dir.clone();
     let (users, generated) = UserStore::open(&data, args.admin_password.as_deref())
         .context("cannot open the users store")?;
@@ -39,7 +48,15 @@ async fn main() -> anyhow::Result<()> {
         Some(tls::ensure_certificate(&data, &args.tls_hostnames)?)
     };
 
-    let engine = engine::spawn(args.engine_config(users.audio_keys()))
+    if let Some(fp) = tls
+        .as_ref()
+        .and_then(|(cert, _)| tls::certificate_fingerprint(cert))
+    {
+        tracing::info!("TLS certificate SHA-256: {fp}");
+    }
+    let secret =
+        nmp_server::users::server_secret(&data).context("cannot open the server secret")?;
+    let engine = engine::spawn(args.engine_config(users.audio_keys(), secret))
         .context("failed to start audio engine")?;
 
     let join = web::JoinInfo {
@@ -58,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
             recordings_dir: data.join("recordings"),
             channel_map,
         },
-        secure_cookies: tls.is_some(),
+        secure_cookies: tls.is_some() || args.cookie_secure,
     };
     web::serve(args.http_bind, ctx, tls, shutdown_signal())
         .await

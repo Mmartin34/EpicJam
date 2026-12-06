@@ -22,14 +22,24 @@
 //! without audible frame skips.
 //!
 //! **Adaptive mode** (optional): each underrun raises the target by one frame (up to a
-//! maximum); after [`RELAX_FRAMES`] frames without underrun it lowers it by one (down
-//! to the user's minimum). Latency then follows the real conditions instead of a
-//! worst-case guess: a too-small fixed target causes a dropout every few hundred ms.
+//! maximum). After [`RELAX_FRAMES`] frames without underrun it lowers it by one (down
+//! to the minimum), but only if the buffer always held at least one spare frame during
+//! that window: shrinking is then safe, so a link that really needs its depth is not
+//! "tested" with a dropout every 30 s. Latency follows the real conditions instead of
+//! a worst-case guess.
+//!
+//! **Latency trimming** (always on): after a burst (late packets arriving together)
+//! the queue would otherwise stay deeper than the target forever, since sender and
+//! receiver run at the same rate. If the depth stayed above the target for a whole
+//! [`TRIM_FRAMES`] window, the oldest frame is dropped: one 2.7 ms skip, then the
+//! latency is back to the target.
 //!
 //! All buffers are allocated up front: `push` and `pop` never allocate.
 
 /// Frames without underrun before an adaptive buffer shrinks by one (~30 s).
 pub const RELAX_FRAMES: u64 = 11_250;
+/// Window for latency trimming (~1 s).
+pub const TRIM_FRAMES: u32 = 375;
 
 /// Counters exposed for monitoring.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +57,8 @@ pub struct JitterStats {
     pub resyncs: u64,
     /// Target changes made by the adaptive mode.
     pub adaptations: u64,
+    /// Frames skipped to bring the latency back to the target (also in `dropped`).
+    pub trims: u64,
 }
 
 /// What `pop` produced.
@@ -82,6 +94,11 @@ pub struct JitterBuffer {
     /// `(min, max)` target in adaptive mode.
     adaptive: Option<(u32, u32)>,
     clean_frames: u64,
+    /// Lowest depth seen before a pop in the current relax window.
+    min_depth: u32,
+    /// Lowest depth seen before a pop in the current trim window, and its length.
+    trim_min_depth: u32,
+    trim_frames: u32,
 }
 
 impl JitterBuffer {
@@ -109,6 +126,9 @@ impl JitterBuffer {
             stats: JitterStats::default(),
             adaptive: None,
             clean_frames: 0,
+            min_depth: u32::MAX,
+            trim_min_depth: u32::MAX,
+            trim_frames: 0,
         };
         jb.set_target_depth(target_depth);
         jb
@@ -131,6 +151,7 @@ impl JitterBuffer {
             self.set_target_depth(self.target_depth.clamp(lo, hi));
         }
         self.clean_frames = 0;
+        self.min_depth = u32::MAX;
     }
 
     pub fn adaptive(&self) -> Option<(u32, u32)> {
@@ -223,6 +244,8 @@ impl JitterBuffer {
             self.primed = false;
             self.stats.underruns += 1;
             self.clean_frames = 0;
+            self.min_depth = u32::MAX;
+            (self.trim_frames, self.trim_min_depth) = (0, u32::MAX);
             if let Some((_, hi)) = self.adaptive {
                 if self.target_depth < hi {
                     self.set_target_depth(self.target_depth + 1);
@@ -232,12 +255,30 @@ impl JitterBuffer {
             self.conceal(out);
             return PopOutcome::Concealed;
         }
+        // Latency trimming: depth above target for a whole window -> skip one frame.
+        self.trim_min_depth = self.trim_min_depth.min(self.depth());
+        self.trim_frames += 1;
+        if self.trim_frames >= TRIM_FRAMES {
+            if self.trim_min_depth > self.target_depth {
+                self.clear_slot(next);
+                next = next.wrapping_add(1);
+                self.next_seq = Some(next);
+                self.stats.dropped += 1;
+                self.stats.trims += 1;
+            }
+            (self.trim_frames, self.trim_min_depth) = (0, u32::MAX);
+        }
         if let Some((lo, _)) = self.adaptive {
             self.clean_frames += 1;
-            if self.clean_frames >= RELAX_FRAMES && self.target_depth > lo {
-                self.set_target_depth(self.target_depth - 1);
-                self.stats.adaptations += 1;
+            self.min_depth = self.min_depth.min(self.depth());
+            if self.clean_frames >= RELAX_FRAMES {
+                // Depth >= 2 before every pop = at least one spare frame all along.
+                if self.target_depth > lo && self.min_depth >= 2 {
+                    self.set_target_depth(self.target_depth - 1);
+                    self.stats.adaptations += 1;
+                }
                 self.clean_frames = 0;
+                self.min_depth = u32::MAX;
             }
         }
 
@@ -410,5 +451,48 @@ mod tests {
         }
         assert_eq!(b.target_depth(), 2);
         assert_eq!(b.stats().adaptations, 2);
+    }
+
+    #[test]
+    fn excess_depth_is_trimmed_then_adaptive_shrinks_safely() {
+        let mut b = jb(2);
+        b.set_adaptive(Some((1, 5)));
+        let mut out = [0.0; N];
+        // A burst left 3 frames queued (below the overrun limit, so nothing would ever
+        // remove them without trimming); then a perfectly steady stream.
+        for seq in 0..3 {
+            b.push(seq, &frame(1.0));
+        }
+        let n = (RELAX_FRAMES + 4 * TRIM_FRAMES as u64) as u32;
+        for seq in 3..3 + n {
+            b.push(seq, &frame(1.0));
+            assert_ne!(b.pop(&mut out), PopOutcome::Concealed);
+        }
+        assert_eq!(b.target_depth(), 1, "a steady link runs at 1 frame");
+        assert!(b.depth() <= 1, "latency trimmed: depth {}", b.depth());
+        assert_eq!(b.stats().underruns, 0);
+        assert!(b.stats().trims >= 3);
+    }
+
+    #[test]
+    fn adaptive_does_not_shrink_without_spare_frame() {
+        let mut b = jb(2);
+        b.set_adaptive(Some((1, 5)));
+        let mut out = [0.0; N];
+        b.push(0, &frame(1.0));
+        b.push(1, &frame(1.0));
+        let mut seq = 2u32;
+        // Bursty link: two frames every other tick, arriving just after the pop, so
+        // the depth before a pop regularly falls to 1 (no spare frame).
+        for i in 0..2 * RELAX_FRAMES {
+            b.pop(&mut out);
+            if i % 2 == 1 {
+                b.push(seq, &frame(1.0));
+                b.push(seq + 1, &frame(1.0));
+                seq += 2;
+            }
+        }
+        assert_eq!(b.target_depth(), 2);
+        assert_eq!(b.stats().underruns, 0);
     }
 }

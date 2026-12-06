@@ -92,7 +92,11 @@ impl Session {
             session.stats.clone(),
             session.shutdown.clone(),
         )?);
-        let sender = AudioSender::new(&session.conn, session.stats.clone())?;
+        let sender = AudioSender::new(
+            &session.conn,
+            session.stats.clone(),
+            audio_opts.stereo_input,
+        )?;
         controls.clear_stream_error();
         session.streams = Some(audio::start(
             audio_opts,

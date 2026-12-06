@@ -10,3 +10,6 @@
 
 # Native server data: users, TLS key, sequences, recordings (never commit)
 /data/
+# Native server packages and their scratch folders (scripts/package-*.sh)
+/dist/*.tar.gz
+/dist/.*/

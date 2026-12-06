@@ -10,11 +10,15 @@ use sha2::{Digest, Sha256};
 pub const LEN: usize = 8;
 
 pub fn fingerprint(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+    sha256(bytes)
         .iter()
         .take(LEN / 2)
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 #[cfg(test)]

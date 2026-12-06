@@ -18,12 +18,12 @@ Latency budget of the current prototype (48 kHz, 128-sample frames = 2.67 ms):
 |----------------------------------------|----------------|------------------------------------------|
 | Sound card input buffer                | 2.7 ms         | `--buffer 128`                           |
 | Uplink (client -> server)              | RTT / 2        | the ISP, out of our control              |
-| Server jitter buffer                   | 2 × 2.7 ms     | `NMP_JITTER_FRAMES`, tunable per client  |
+| Server jitter buffer                   | 1–2 × 2.7 ms   | adaptive from `NMP_JITTER_FRAMES`, per client |
 | Server tick alignment                  | 0–2.7 ms       | waiting for the next mix tick            |
 | Downlink (server -> client)            | RTT / 2        |                                          |
-| Client jitter buffer                   | 2 × 2.7 ms     | `--jitter-frames`                        |
+| Client jitter buffer                   | 2 × 2.7 ms     | `--jitter-frames` (minimum, adaptive)    |
 | Sound card output buffer               | 2.7 ms         | + driver safety margin                   |
-| **Total**                              | **≈ 17 ms + RTT** |                                       |
+| **Total**                              | **≈ 14–17 ms + RTT** |                                    |
 
 With a 15 ms RTT to a well-placed server this is ~32 ms mouth-to-ear: playable.
 Takeaway: **server location and wired connections matter more than any code
@@ -67,7 +67,7 @@ flowchart LR
 |--------------|-------------------------------------------------------------------------|-----|
 | `nmp-core`   | Wire protocol, codecs, jitter buffer, metronome, DSP, stats estimators  | none (pure, unit-tested) |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
-| `nmp-client` | Audio devices (cpal), networking threads, desktop GUI (egui), latency probe | audio, UDP |
+| `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe | audio, UDP |
 
 `nmp-core` has no I/O so the hard parts (jitter buffer, protocol parsing, click
 generation) are deterministic and tested without sockets or sound cards.
@@ -98,6 +98,11 @@ Any future feature (video, recording, chat, auth) goes on the control-plane side
 The client download service (`downloads.rs`, `/api/downloads`, `/download/{file}`)
 is an example: it only reads a folder of prebuilt binaries, never the engine.
 
+The engine thread asks for **real-time scheduling** (`rt.rs`: SCHED_FIFO 70 on Linux,
+highest priority on Windows; best effort). In Docker this only needs the `rtprio`
+ulimit (no capability, non-root user), in systemd `LimitRTPRIO`. The client's
+network receive thread does the same, so frames reach its jitter buffer on time.
+
 Scheduling detail: the engine uses a **non-blocking socket polled with 200 µs sleeps**
 until the tick deadline rather than `recv` with a timeout, because socket timeouts
 have millisecond-level granularity on Windows (measured: 2795 late ticks in 16 s with
@@ -110,17 +115,24 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
+Protocol version 4.
+
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
-| Hello     | C -> S  | join (user name, flags e.g. self-monitor)            |
-| Challenge | S -> C  | user's salt + fresh random nonce                     |
-| Auth      | C -> S  | nonce + HMAC-SHA256(Argon2id(password, salt), nonce) |
+| Hello     | C -> S  | join (user name, flags e.g. self-monitor), zero-padded to 64 bytes |
+| Challenge | S -> C  | user's salt + nonce (a stateless server cookie)      |
+| Auth      | C -> S  | user, flags, nonce + HMAC-SHA256(Argon2id(password, salt), nonce) |
 | Welcome   | S -> C  | session token, client id, audio format check         |
 | Reject    | S -> C  | server full / bad credentials                        |
-| Audio   | both      | token, sequence number, codec id, payload            |
-| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel)    |
+| Audio   | both      | token, sequence number, codec id, payload (+ tag C -> S) |
+| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + tag |
 | Pong    | S -> C    | ping echo                                            |
-| Bye     | C -> S    | graceful leave                                       |
+| Bye     | C -> S    | graceful leave + tag                                 |
+
+Every client -> server `Audio`, `Ping` and `Bye` ends with an 8-byte **tag**:
+`HMAC(session_key, packet)` truncated, where `session_key = HMAC(key, "session" ||
+nonce)` is known only to the client (from the password) and the server. The token
+only routes packets; the tag proves the sender (cost: 0.4 µs per packet, 8 bytes).
 
 **Why raw UDP**: TCP (and anything built on it, like WebSockets) retransmits and
 blocks on loss (head-of-line blocking): a lost packet would delay every following
@@ -133,12 +145,22 @@ buffering, for no gain with a native client and a public server.
 * **NAT / firewalls**: the client always sends first, which opens a mapping in the
   home router (works behind CGNAT too). Continuous audio + 2 Hz pings keep it open.
   Only the server needs an open UDP port. A random **session token** identifies the
-  client, so if the NAT changes its public port (rebinding) the server just follows.
+  client, so if the NAT changes its public port (rebinding) the server follows, but
+  only for packets carrying a valid session tag (§5).
+* **QoS**: audio sockets mark their packets **DSCP EF** (expedited forwarding).
+  Routers and Wi-Fi access points that honour it (WMM voice queue) send them first.
 * **Jitter**: absorbed by a jitter buffer on each side (`nmp-core/src/jitter.rs`),
   indexed by sequence number (handles reordering). Target depth is tunable per client
-  from the web panel: a fibre user may run at 1 frame, a Wi-Fi user needs more. The
-  client buffer is **adaptive** by default: +1 frame per underrun (max 8), -1 frame
-  after 30 s without underrun (down to the user's minimum).
+  from the web panel: a fibre user may run at 1 frame, a Wi-Fi user needs more. Both
+  sides are **adaptive** by default: +1 frame per underrun (max 8), -1 frame after
+  30 s without underrun, but only if the buffer always kept a spare frame during
+  that window (so a link that needs its depth is never "tested" with a dropout). The
+  server goes down to 1 frame, the client to the user's minimum.
+* **Latency trimming**: after a burst, late packets arriving together leave the queue
+  deeper than its target, forever (sender and receiver run at the same rate). If the
+  depth stays above target for 1 s, the oldest frame is dropped: one 2.7 ms skip and
+  the latency is back to target, instead of up to +5 ms per side until the next
+  overrun.
 * **Loss**: missing frames are concealed by repeating the last frame with a fast fade,
   then playout continues. Late packets are discarded.
 * **Clock drift**: each sound card runs at its own rate (±100 ppm ≈ one frame every
@@ -189,10 +211,12 @@ a codec id, so Opus can be added without touching the engine or jitter buffer.
 
 * The server sends each musician an **N−1 mix** (everyone but themself), computed in
   O(N): sum the bus once, subtract each listener's own contribution.
-* The bus is **stereo**: musicians are mono sources placed with a balance pan law
-  (centre = unity on both sides, so the mono fold-down is unchanged); sequences are
-  stereo; clicks are centred. Each listener gets the stereo mix (`Pcm16Stereo`,
-  codec 2, protocol v3) or its mono fold-down (`Pcm16`), selectable per musician.
+* The bus is **stereo**: sessions store interleaved stereo frames (a mono uplink is
+  duplicated), placed with a balance pan law (centre = unity on both sides, so the
+  mono fold-down is unchanged); sequences are stereo; clicks are centred. Each
+  listener gets the stereo mix (`Pcm16Stereo`, codec 2) or its mono fold-down
+  (`Pcm16`), selectable per musician. A musician may also **send** stereo (two
+  input channels, e.g. a keyboard: `--stereo-input`), at twice the uplink.
   The client always plays stereo frames (mono mixes are duplicated on reception).
 * Musicians hear themselves **locally**: ideally with their audio interface's direct
   monitoring (zero latency), or with the client's software monitor
@@ -216,6 +240,10 @@ a codec id, so Opus can be added without touching the engine or jitter buffer.
   the recorder falls behind, samples are dropped and counted instead of blocking.
   Measured: 0 late ticks while recording or decoding a sequence; the loopback test
   `recording_tap_receives_the_mix_without_touching_live_audio` guards it.
+* **Playback of a take**: a recording can be loaded in place of the sequence
+  (decoded by ffmpeg, off-thread) so the whole band listens to it through the SEQ
+  strip (level, mute, transport, R). No engine code: it is just a sequence without
+  a click.
 
 ## 9. Metronome
 
@@ -240,7 +268,7 @@ higher latency anyway (encoding alone > 30 ms). Rules:
    control built-in), with an SFU container next to the server in the compose stack
    (e.g. LiveKit or mediasoup). The web panel only does the signalling/UI.
 3. Cap video bitrate per musician (e.g. 300–500 kbit/s, 360p) so it never saturates
-   the home uplink and starves the audio. Optionally mark audio packets with DSCP EF.
+   the home uplink and starves the audio (audio packets are already marked DSCP EF).
 4. Accept that video lags audio: it is for visual cues, not for sync.
 
 ## 11. Security
@@ -250,35 +278,69 @@ higher latency anyway (encoding alone > 30 ms). Rules:
   created on first start (`NMP_ADMIN_PASSWORD` or a random password logged once). The
   last admin can be neither deleted nor demoted.
 * **Web panel**: HTTPS (rustls, `ring` provider; self-signed certificate generated in
-  `<data>/tls/` and reused, or `NMP_TLS_CERT`/`NMP_TLS_KEY`). Login sets a random
-  256-bit session cookie (`HttpOnly; Secure; SameSite=Strict`, 7 days, in memory: a
-  restart logs everyone out). Every request re-reads the user, so deleting or
-  demoting someone takes effect immediately. Admin-only: `/admin`, `/api/users*`.
-  Every logged-in user may drive the mixer, sequence and recording.
+  `<data>/tls/` and reused, its SHA-256 logged at startup, or `NMP_TLS_CERT` /
+  `NMP_TLS_KEY`; for Internet exposure prefer `docker-compose.proxy.yml`: Caddy with
+  Let's Encrypt). Login sets a random 256-bit session cookie (`HttpOnly; Secure;
+  SameSite=Strict`, 24 h, in memory). Every request re-reads the user, so deleting
+  or demoting someone takes effect immediately; changing one's password logs out
+  the other browsers. **Login throttling**: 5 failures per 5 min per IP and per user
+  name (HTTP 429), each failure logged (fail2ban-friendly); unknown users cost the
+  same Argon2 time as real ones. Responses carry a strict CSP (scripts are external
+  files, no inline JS), `nosniff`, `X-Frame-Options: DENY`, `no-referrer`; errors
+  never expose paths or ffmpeg output. Passwords: 10+ characters.
+* **Roles**: admins manage users, kick musicians, upload and delete sequences and
+  delete recordings. Every logged-in user may drive the mixer, transport and
+  recording.
+* **Uploads and ffmpeg**: uploads stream to disk (512 MB cap, never held in memory);
+  ffmpeg runs with `-protocol_whitelist file,pipe` and a demuxer forced from the
+  validated extension, so an uploaded file cannot make it fetch URLs.
 * **Audio**: the UDP handshake is a challenge/response with the same key (see §5): the
-  password never travels, a captured exchange cannot be replayed (fresh nonce), and
-  unknown users get a challenge too (deterministic fake salt) so user names cannot
-  be probed. One session per user; deleting a user disconnects them. Audio packets
-  themselves are neither encrypted nor signed (latency and CPU): the random session
-  token only prevents blind injection.
+  password never travels and a captured exchange cannot be replayed. The nonce is a
+  **stateless cookie** (`time || HMAC(secret, address, user, time)`, valid 10 s,
+  recently used ones refused): no handshake table to flood. `Hello` is padded to
+  the size of its answer: no amplification. Unknown users get a decoy salt keyed by
+  the server secret (`<data>/secret.key`), so user names cannot be probed. Failed
+  audio logins are limited to 10 per minute per IP. After joining, every client
+  packet is **tagged** (§5): knowing the cleartext token is not enough to inject
+  audio, redirect the return mix or end someone's session. Audio is not encrypted
+  (latency and CPU), and an authenticated musician could still point their own
+  return mix at another address.
+* **Deployment**: the image is `scratch` (static server + static minimal ffmpeg, no
+  shell); the compose file runs it non-root, read-only, with every capability
+  dropped and `no-new-privileges`. The systemd unit of the native package applies
+  the equivalent sandboxing.
 * Limitations: the stored key is password-equivalent for the audio handshake (keep
-  the data volume private); no login rate limiting yet (Argon2 slows guessing).
+  the data volume private).
 
-## 12. Roadmap
+## 12. Deployment
+
+* **Docker** (`Dockerfile`, multi-stage): static musl server, a minimal static ffmpeg
+  compiled with only the decoders, encoders and filters EpicJam uses, and the Linux
+  client built on Ubuntu; the runtime image is `scratch` (~47 MB, of which ~22 MB are
+  the downloadable clients; it was 232 MB with Alpine's ffmpeg).
+* **Native Linux**: `scripts/package-server.sh` builds (in Docker) a tarball with the
+  same static binaries, a hardened systemd unit and `install.sh`.
+* **Linux client**: cpal's **PipeWire** host (low-latency quantum per stream, input
+  and output in the same graph cycle, real-time audio threads), chosen automatically,
+  ALSA as fallback. Built on the oldest targeted Ubuntu (26.04 LTS) so it runs on
+  newer ones; needs `libpipewire-0.3` and `libasound2` (present on Ubuntu Desktop).
+
+## 13. Roadmap
 
 1. ✅ **Foundations** — protocol, PCM codec, jitter buffer, N−1 mixer, server
    metronome, web panel, latency probe, Docker, CI, desktop client GUI, ASIO,
    device sample-rate conversion, "dark bento" UIs with a console-style mixer.
 2. **Field tests** — measure with `nmp-client probe` and real musicians; tune buffers;
-   adaptive jitter-buffer target from the measured jitter; drift compensation by
-   adjusting the resampler ratio from the jitter-buffer depth.
+   ✅ adaptive jitter buffers and latency trimming on both sides; drift compensation
+   by adjusting the resampler ratio from the jitter-buffer depth.
 3. **Audio quality** — adaptive resampling for drift (no frame skips), Opus codec,
-   ✅ stereo, per-listener personal mixes (each musician sets their own balance).
-   Lower latency option: 64-sample frames (1.33 ms) at 48 kHz, adaptive server-side
-   jitter buffer. (Lowering the sample rate would not help: buffers are sized in
-   samples, devices run at 44.1/48 kHz, and quality would suffer.)
-4. **Timing** — latency-compensated local metronome; ✅ server-side recording (MP3/FLAC)
-   and backing sequences.
-5. ✅ **Security** — accounts, HTTPS panel with login and user admin, authenticated
-   audio handshake. Next: login rate limiting, optional audio encryption.
+   ✅ stereo (return mix and uplink), per-listener personal mixes (each musician sets
+   their own balance). Lower latency option: 64-sample frames (1.33 ms) at 48 kHz.
+   (Lowering the sample rate would not help: buffers are sized in samples, devices
+   run at 44.1/48 kHz, and quality would suffer.)
+4. **Timing** — latency-compensated local metronome; ✅ server-side recording (MP3/FLAC),
+   playback of takes into the mix, and backing sequences.
+5. ✅ **Security** — accounts, HTTPS panel with login, roles and throttling,
+   authenticated handshake and tagged audio packets, hardened container. Next:
+   optional audio encryption.
 6. **Video** — WebRTC + SFU, as in §10.

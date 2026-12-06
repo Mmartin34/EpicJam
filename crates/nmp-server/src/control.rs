@@ -143,7 +143,10 @@ pub struct ClientSnapshot {
     pub muted: bool,
     pub self_monitor: bool,
     pub pan: f32,
+    /// Receives the stereo return mix.
     pub stereo: bool,
+    /// Sends a stereo signal (pan then acts as a balance).
+    pub stereo_input: bool,
     /// Round-trip time reported by the client (ping/pong), if known.
     pub rtt_ms: Option<f64>,
     /// RFC 3550 inter-arrival jitter of the uplink, in ms.

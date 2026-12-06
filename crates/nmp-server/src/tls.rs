@@ -4,6 +4,22 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+/// SHA-256 fingerprint of the first certificate of a PEM file, formatted like the
+/// browsers show it (`AB:CD:...`). Logged at startup: musicians can compare it with
+/// the browser's certificate viewer before accepting a self-signed certificate.
+pub fn certificate_fingerprint(cert_pem: &Path) -> Option<String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+    let der = CertificateDer::pem_file_iter(cert_pem).ok()?.next()?.ok()?;
+    let hash = nmp_core::fingerprint::sha256(&der);
+    Some(
+        hash.iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
 /// Returns `(cert.pem, key.pem)` paths, generating a self-signed pair if needed.
 pub fn ensure_certificate(data_dir: &Path, extra_names: &[String]) -> Result<(PathBuf, PathBuf)> {
     let dir = data_dir.join("tls");

@@ -33,7 +33,8 @@
 //! | PUT    | `/api/record/settings`            | `{ format: mp3|flac, stereo }`   |
 //! | GET    | `/api/recordings`                 | -> list + settings               |
 //! | GET    | `/recordings/{file}`              | MP3 / FLAC download              |
-//! | DELETE | `/api/recordings/{file}`          |                                  |
+//! | POST   | `/api/recordings/{file}/load`     | play it into the mix (SEQ strip) |
+//! | DELETE | `/api/recordings/{file}`          | admin                            |
 //! | GET    | `/api/users`                      | admin: list                      |
 //! | POST   | `/api/users`                      | admin: `{ username, password, admin }` |
 //! | PUT    | `/api/users/{name}`               | admin: `{ password?, admin? }`   |
@@ -47,21 +48,24 @@ use crate::downloads::{ClientBinary, ClientDir};
 use crate::recorder::{self, ActiveRecording, RecordSettings};
 use crate::sequence::{self, ChannelMap, Library};
 use crate::users::{UserInfo, UserStore, WebSessions};
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ConnectInfo;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
+use http_body_util::BodyExt;
 use nmp_core::metronome::MetronomeSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
@@ -69,6 +73,19 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const LOGIN_HTML: &str = include_str!("../web/login.html");
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+const INDEX_JS: &str = include_str!("../web/index.js");
+const ADMIN_JS: &str = include_str!("../web/admin.js");
+const LOGIN_JS: &str = include_str!("../web/login.js");
+/// Scripts are external files (no inline JS), so the policy can forbid inline
+/// scripts: an injected `<script>` or `onerror=` would not run.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                   img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+                   base-uri 'none'; form-action 'self'";
+/// Failed logins allowed per client IP and per user name in [`LOGIN_WINDOW`].
+const LOGIN_FAILURES: u32 = 5;
+const LOGIN_WINDOW: Duration = Duration::from_secs(300);
+/// Bound on tracked keys, so a flood of random names cannot grow memory.
+const LOGIN_TRACKED_MAX: usize = 10_000;
 const COOKIE: &str = "epicjam_session";
 /// Largest accepted sequence upload.
 const MAX_UPLOAD: usize = 512 * 1024 * 1024;
@@ -119,7 +136,39 @@ struct AppState {
     recording: Arc<Mutex<Option<ActiveRecording>>>,
     record_settings: Arc<Mutex<RecordSettings>>,
     state_push: Arc<StatePush>,
+    login_failures: Arc<Mutex<LoginFailures>>,
     secure_cookies: bool,
+}
+
+/// Failed web logins per key (`ip:...` and `user:...`) in the current window.
+#[derive(Default)]
+struct LoginFailures(HashMap<String, (Instant, u32)>);
+
+impl LoginFailures {
+    fn blocked(&self, key: &str) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|(since, n)| since.elapsed() < LOGIN_WINDOW && *n >= LOGIN_FAILURES)
+    }
+
+    fn record(&mut self, key: String) {
+        if self.0.len() >= LOGIN_TRACKED_MAX {
+            self.0
+                .retain(|_, (since, _)| since.elapsed() < LOGIN_WINDOW);
+            if self.0.len() >= LOGIN_TRACKED_MAX {
+                return; // still full of fresh entries: under attack, keep the old ones
+            }
+        }
+        let e = self.0.entry(key).or_insert((Instant::now(), 0));
+        if e.0.elapsed() >= LOGIN_WINDOW {
+            *e = (Instant::now(), 0);
+        }
+        e.1 += 1;
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.0.remove(key);
+    }
 }
 
 /// Fan-out of the engine state to every open panel.
@@ -166,6 +215,7 @@ pub fn router(ctx: WebContext) -> Router {
             tx: Arc::new(watch::Sender::new(Utf8Bytes::default())),
             started: Once::new(),
         }),
+        login_failures: Arc::default(),
         secure_cookies: ctx.secure_cookies,
     };
     let protected = Router::new()
@@ -199,6 +249,7 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/recordings", get(list_recordings))
         .route("/recordings/{file}", get(download_recording))
         .route("/api/recordings/{file}", delete(delete_recording))
+        .route("/api/recordings/{file}/load", post(load_recording))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{name}", put(update_user).delete(delete_user))
         .layer(middleware::from_fn_with_state(state.clone(), require_login));
@@ -206,17 +257,51 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/login", get(|| async { Html(LOGIN_HTML) }))
         .route("/api/login", post(login))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/assets/style.css", get(|| asset("text/css", STYLE_CSS)))
         .route(
-            "/assets/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    STYLE_CSS,
-                )
-            }),
+            "/assets/index.js",
+            get(|| asset("text/javascript", INDEX_JS)),
+        )
+        .route(
+            "/assets/admin.js",
+            get(|| asset("text/javascript", ADMIN_JS)),
+        )
+        .route(
+            "/assets/login.js",
+            get(|| asset("text/javascript", LOGIN_JS)),
         )
         .merge(protected)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn asset(kind: &'static str, body: &'static str) -> Response {
+    (
+        [(header::CONTENT_TYPE, format!("{kind}; charset=utf-8"))],
+        body,
+    )
+        .into_response()
+}
+
+/// Defense in depth on every response: no MIME sniffing, no framing (clickjacking),
+/// no referrer leak, and a CSP that only allows our own scripts.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 /// Serves the panel (HTTPS when `tls` is given) until `shutdown` resolves.
@@ -243,15 +328,18 @@ pub async fn serve(
             tracing::info!(%addr, "web control panel listening (https)");
             axum_server::bind_rustls(addr, config)
                 .handle(handle)
-                .serve(app.into_make_service())
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
         }
         None => {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!(%addr, "web control panel listening (http, TLS disabled)");
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown)
+            .await
         }
     }
 }
@@ -317,8 +405,27 @@ struct LoginBody {
     password: String,
 }
 
-async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Response {
+async fn login(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(b): Json<LoginBody>,
+) -> Response {
+    // Behind a reverse proxy every client has the proxy's IP: the per-user limit
+    // still protects each account.
+    let ip_key = format!("ip:{}", peer.ip());
+    let user_key = format!("user:{}", b.username);
+    {
+        let f = lock(&s.login_failures);
+        if f.blocked(&ip_key) || f.blocked(&user_key) {
+            tracing::warn!(ip = %peer.ip(), user = %b.username, "web login refused: too many failures");
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts, try again in a few minutes",
+            );
+        }
+    }
     let users = s.users.clone();
+    let username = b.username.clone();
     // Argon2 takes tens of ms: keep it off the async workers.
     let verified =
         tokio::task::spawn_blocking(move || lock(&users).verify(&b.username, &b.password))
@@ -327,6 +434,7 @@ async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Response 
             .flatten();
     match verified {
         Some(user) => {
+            lock(&s.login_failures).clear(&user_key);
             let token = lock(&s.sessions).create(&user.username);
             tracing::info!(user = %user.username, "web login");
             (
@@ -338,7 +446,14 @@ async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Response 
             )
                 .into_response()
         }
-        None => error(StatusCode::UNAUTHORIZED, "wrong user name or password"),
+        None => {
+            // One line per failure: easy to feed to fail2ban.
+            tracing::warn!(ip = %peer.ip(), user = %username, "web login failed");
+            let mut f = lock(&s.login_failures);
+            f.record(ip_key);
+            f.record(user_key);
+            error(StatusCode::UNAUTHORIZED, "wrong user name or password")
+        }
     }
 }
 
@@ -376,6 +491,7 @@ async fn change_own_password(
     Extension(u): Extension<CurrentUser>,
     Json(b): Json<PasswordChange>,
 ) -> Response {
+    let username = u.0.username.clone();
     let state = s.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut store = lock(&state.users);
@@ -389,7 +505,27 @@ async fn change_own_password(
     })
     .await;
     match res {
-        Ok(Ok(keys)) => dispatch(&s.control, ControlCommand::SetUsers(keys)),
+        Ok(Ok(keys)) => {
+            let resp = dispatch(&s.control, ControlCommand::SetUsers(keys));
+            if !resp.status().is_success() {
+                return resp;
+            }
+            // Log out every other browser (a suspected leak is why people change
+            // passwords), and keep this one logged in with a fresh session.
+            let token = {
+                let mut sessions = lock(&s.sessions);
+                sessions.remove_user(&username);
+                sessions.create(&username)
+            };
+            (
+                [(
+                    header::SET_COOKIE,
+                    cookie(&s, &token, WebSessions::ttl().as_secs()),
+                )],
+                StatusCode::NO_CONTENT,
+            )
+                .into_response()
+        }
         Ok(Err(r)) => r,
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -619,7 +755,14 @@ async fn put_client(
     dispatch(&c, ControlCommand::UpdateClient { id, update })
 }
 
-async fn delete_client(State(c): State<ControlHandle>, Path(id): Path<u16>) -> Response {
+async fn delete_client(
+    State(c): State<ControlHandle>,
+    Extension(u): Extension<CurrentUser>,
+    Path(id): Path<u16>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
     dispatch(&c, ControlCommand::Kick { id })
 }
 
@@ -703,32 +846,82 @@ async fn list_sequences(State(s): State<AppState>) -> Response {
     .into_response()
 }
 
+/// Streams the upload to `<name>.part` (never the whole file in memory), then renames
+/// it, so a failed or oversized upload never leaves a truncated sequence. Admin only.
 async fn upload_sequence(
     State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
     Path(name): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
     let path = match s.media.library.upload_path(&name) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    if body.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "empty file");
-    }
-    match tokio::fs::write(&path, &body).await {
-        Ok(()) => {
-            tracing::info!(%name, bytes = body.len(), "sequence uploaded");
-            StatusCode::CREATED.into_response()
+    let part = path.with_extension("part");
+    match write_upload(body, &part).await {
+        Ok(0) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            error(StatusCode::BAD_REQUEST, "empty file")
         }
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(bytes) => match tokio::fs::rename(&part, &path).await {
+            Ok(()) => {
+                tracing::info!(by = %u.0.username, %name, bytes, "sequence uploaded");
+                StatusCode::CREATED.into_response()
+            }
+            Err(e) => {
+                tracing::warn!(%name, "cannot store upload: {e}");
+                error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the file")
+            }
+        },
+        Err(resp) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            resp
+        }
     }
 }
 
-async fn delete_sequence(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+/// Copies the request body to `path`, enforcing [`MAX_UPLOAD`]. Returns the size.
+async fn write_upload(mut body: Body, path: &std::path::Path) -> Result<usize, Response> {
+    use tokio::io::AsyncWriteExt;
+    let internal = |e: std::io::Error| {
+        tracing::warn!(path = %path.display(), "upload failed: {e}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the file")
+    };
+    let mut file = tokio::fs::File::create(path).await.map_err(internal)?;
+    let mut total = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| error(StatusCode::BAD_REQUEST, "upload interrupted"))?;
+        if let Ok(data) = frame.into_data() {
+            total += data.len();
+            if total > MAX_UPLOAD {
+                return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "file too large"));
+            }
+            file.write_all(&data).await.map_err(internal)?;
+        }
+    }
+    file.flush().await.map_err(internal)?;
+    Ok(total)
+}
+
+async fn delete_sequence(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
     match s.media.library.path(&name) {
         Some(p) => match tokio::fs::remove_file(p).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => {
+                tracing::warn!(%name, "cannot delete sequence: {e}");
+                error(StatusCode::INTERNAL_SERVER_ERROR, "cannot delete the file")
+            }
         },
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -753,8 +946,18 @@ async fn load_sequence(State(s): State<AppState>, Path(name): Path<String>) -> R
                 ControlCommand::LoadSequence(Some(Arc::new(seq))),
             )
         }
-        Ok(Err(e)) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => {
+            // Details (ffmpeg output, paths) go to the log, not to the browser.
+            tracing::warn!("cannot load sequence: {e:#}");
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cannot decode this file (details in the server log)",
+            )
+        }
+        Err(e) => {
+            tracing::warn!("sequence decoding task failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "decoding failed")
+        }
     }
 }
 
@@ -806,7 +1009,13 @@ async fn record_start(State(s): State<AppState>, Extension(u): Extension<Current
                 },
             )
         }
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => {
+            tracing::warn!("cannot start recording: {e:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot start recording (details in the server log)",
+            )
+        }
     }
 }
 
@@ -854,7 +1063,52 @@ async fn download_recording(State(s): State<AppState>, Path(file): Path<String>)
     send_file(path, &file, recorder::content_type(&file)).await
 }
 
-async fn delete_recording(State(s): State<AppState>, Path(file): Path<String>) -> Response {
+/// Loads a recording in place of the sequence: everyone hears it through the SEQ
+/// strip (level, mute, transport, R). Decoded off the audio thread, like sequences.
+async fn load_recording(State(s): State<AppState>, Path(file): Path<String>) -> Response {
+    let ffmpeg = match ffmpeg(&s) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let path = s.media.recordings_dir.join(&file);
+    if !recorder::is_recording_name(&file) || !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if s.control.snapshot().record.file.as_deref() == Some(file.as_str()) {
+        return error(StatusCode::CONFLICT, "recording in progress");
+    }
+    let decoded =
+        tokio::task::spawn_blocking(move || sequence::decode_music(&ffmpeg, &path, &file)).await;
+    match decoded {
+        Ok(Ok(seq)) => {
+            tracing::info!(name = %seq.name, seconds = seq.duration_s(), "recording loaded for playback");
+            dispatch(
+                &s.control,
+                ControlCommand::LoadSequence(Some(Arc::new(seq))),
+            )
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("cannot load recording: {e:#}");
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cannot decode this recording (details in the server log)",
+            )
+        }
+        Err(e) => {
+            tracing::warn!("recording decoding task failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "decoding failed")
+        }
+    }
+}
+
+async fn delete_recording(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Path(file): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
     if !recorder::is_recording_name(&file) {
         return StatusCode::NOT_FOUND.into_response();
     }

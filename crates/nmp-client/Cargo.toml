@@ -17,8 +17,16 @@ rtrb = "0.4"
 ctrlc = "3"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 getrandom = "0.4"
+thread-priority = "3.1.1"
+socket2 = "0.6.5"
 
 # ASIO (low-latency audio interface drivers) on Windows. Build-time requirement:
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18", features = ["asio"] }
+
+# Linux: PipeWire (low-latency quantum per stream, ASIO-like on modern distros) with
+# real-time scheduling of the audio threads; ALSA stays available as a fallback.
+# Build-time requirement: libpipewire-0.3-dev, libasound2-dev, libdbus-1-dev, clang.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pipewire", "realtime"] }

@@ -65,7 +65,7 @@ pub fn run(conn: &Connection, opts: &ProbeOptions, shutdown: Arc<AtomicBool>) ->
     let rx = spawn_receiver(conn, detector, stats.clone(), shutdown.clone())?;
     let ping = spawn_pinger(conn, stats.clone(), shutdown.clone())?;
 
-    let mut sender = AudioSender::new(conn, stats.clone())?;
+    let mut sender = AudioSender::new(conn, stats.clone(), false)?;
     let silence = vec![0.0f32; FRAME_SIZE];
     let pulse = vec![PULSE_LEVEL; FRAME_SIZE];
     let frames_per_pulse = (opts.pulse_interval.as_secs_f64() / frames_to_duration(1).as_secs_f64())
