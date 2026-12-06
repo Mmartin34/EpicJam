@@ -83,6 +83,13 @@ pub fn server_secret(dir: &Path) -> Result<Key> {
     }
 }
 
+const INITIAL_PASSWORD_FILE: &str = "initial-admin-password.txt";
+
+/// Stores the generated first admin password for installers and background services.
+pub fn write_initial_password(dir: &Path, password: &str) -> Result<()> {
+    write_private(&dir.join(INITIAL_PASSWORD_FILE), password.as_bytes())
+}
+
 /// Fresh random bytes from the OS.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
@@ -234,6 +241,12 @@ impl UserStore {
             .with_context(|| format!("no user '{username}'"))?;
         if let Some(p) = password {
             (u.salt, u.key) = new_credentials(p);
+            if u.admin {
+                // The generated password is no longer the admin's: do not leave it around.
+                if let Some(dir) = self.path.parent() {
+                    let _ = std::fs::remove_file(dir.join(INITIAL_PASSWORD_FILE));
+                }
+            }
         }
         if let Some(a) = admin {
             u.admin = a;

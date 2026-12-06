@@ -1,0 +1,152 @@
+name: Release
+
+# Push a tag `vX.Y.Z` to build and publish a GitHub release with:
+# - EpicJam-Server-Setup-X.Y.Z-windows-x86_64.exe  (Windows server installer)
+# - epicjam-server-X.Y.Z-linux-x86_64.tar.gz      (Linux server, systemd)
+# - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 (standalone clients)
+# Both server packages contain the Windows and Linux clients ("Join the jam").
+# Run it manually (Actions > Release > Run workflow) to build the packages as
+# artifacts without publishing anything.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#v}"
+          else v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dev"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare ASIO SDK and libclang
+        shell: bash
+        run: |
+          curl -fsSL -A "Mozilla/5.0" -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
+          unzip -q "$RUNNER_TEMP/asiosdk.zip" -d "$RUNNER_TEMP"
+          echo "CPAL_ASIO_DIR=$(cygpath -w "$RUNNER_TEMP/ASIOSDK")" >> "$GITHUB_ENV"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+      - run: bash scripts/package-client.sh
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-windows
+          path: dist/clients/nmp-client-windows-*
+
+  # Linux client (Ubuntu 26.04 in Docker) and ffmpeg.exe (MinGW cross-build): both
+  # need Linux containers, which Windows runners do not have.
+  linux-builds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/package-client-linux.sh
+      - run: docker build --target ffmpeg-windows-export --output dist/windows .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-linux
+          path: dist/clients/nmp-client-linux-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows
+          path: dist/windows/ffmpeg.exe
+
+  linux-server:
+    needs: [version, windows-client, linux-builds]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: client-*
+          path: dist/clients
+          merge-multiple: true
+      - run: bash scripts/package-server.sh
+        env:
+          EPICJAM_VERSION: ${{ needs.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux
+          path: dist/epicjam-server-*.tar.gz
+
+  windows-server:
+    needs: [version, windows-client, linux-builds]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: client-*
+          path: dist/clients
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-windows
+          path: dist/windows
+      - name: Inno Setup
+        shell: bash
+        run: command -v iscc || [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+      - run: bash scripts/package-server-windows.sh
+        shell: bash
+        env:
+          EPICJAM_VERSION: ${{ needs.version.outputs.version }}
+          FFMPEG_EXE: dist/windows/ffmpeg.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-windows
+          path: dist/EpicJam-Server-Setup-*.exe
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, linux-server, windows-server]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd release
+          rm -f ffmpeg.exe
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | File | What |
+          |---|---|
+          | \`EpicJam-Server-Setup-${VERSION}-windows-x86_64.exe\` | **Server for Windows**: installer (background service at boot, firewall rules, first admin password shown at the end) |
+          | \`epicjam-server-${VERSION}-linux-x86_64.tar.gz\` | **Server for Linux**: \`tar xzf\` then \`sudo ./epicjam/install.sh\` (systemd) |
+          | \`nmp-client-windows-x86_64.exe\` | Musician client for Windows (ASIO / WASAPI) |
+          | \`nmp-client-linux-x86_64\` | Musician client for Linux (PipeWire / ALSA), Ubuntu 26.04+ |
+
+          Both servers also offer the clients for download in their control room ("Join the jam").
+          For Docker, see the README (\`docker compose up -d --build\`).
+          EOF
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "EpicJam $VERSION" --notes-file notes.md --generate-notes --verify-tag

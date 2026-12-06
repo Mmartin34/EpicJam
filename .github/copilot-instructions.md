@@ -47,6 +47,10 @@ adds buffering, copying or a hop on the audio path.
   `libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libdbus-1-dev clang pkg-config`.
   The distributed Linux client is built in Docker on Ubuntu 26.04 (`Dockerfile`
   `linux-client` stage, `scripts/package-client-linux.sh`).
+- Releases: pushing a `v*` tag runs `.github/workflows/release.yml` (Windows setup via
+  `scripts/package-server-windows.sh` + `packaging/windows/epicjam-server.iss`, Linux
+  tarball via `scripts/package-server.sh`, both with all clients). The Windows ffmpeg is
+  cross-built in the Dockerfile (`ffmpeg-windows` stage) with the same feature list.
 - The server offers prebuilt clients from a folder (`downloads.rs`), named
   `nmp-client-<os>-<arch>[.exe]` (produced by `scripts/package-client*.sh`). Only listed
   files may be served (no path built from user input).

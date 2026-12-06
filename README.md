@@ -103,6 +103,13 @@ and the trade-offs.
 
 ### 1. Run the server
 
+**Ready-made packages**: the [Releases](https://github.com/Mmartin34/EpicJam/releases)
+page has a **Windows server installer** (`EpicJam-Server-Setup-*.exe`: background
+service at boot, firewall rules, first admin password shown at the end) and a **Linux
+server package** (`epicjam-server-*-linux-x86_64.tar.gz`: `tar xzf`, then
+`sudo ./epicjam/install.sh`), both including the Windows and Linux clients, plus the
+clients alone.
+
 **Docker** (any Linux host, or Docker Desktop):
 
 ```sh
@@ -142,7 +149,7 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 ./epicjam.sh build --no-docker  # same without Docker (no Linux client, no image)
 ./epicjam.sh up                 # build, then run the server natively (default, Ctrl+C to stop)
 ./epicjam.sh up --docker        # build the clients, then docker compose up -d --build
-./epicjam.sh package            # native Linux server package (dist/epicjam-server-linux-x86_64.tar.gz)
+./epicjam.sh package            # native server packages: Linux tar.gz (+ Windows setup when run on Windows)
 ./epicjam.sh down               # stop the Docker stack
 ./epicjam.sh up -- --http-bind 127.0.0.1:8080   # extra arguments for the native server
 ```
@@ -153,12 +160,31 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 |---|---|---|
 | **Docker Compose** | `docker compose up -d --build` | Recommended. Hardened: non-root, read-only, no capabilities, `rtprio` limit for the audio thread. Data in the `epicjam-data` volume. |
 | **Docker + HTTPS proxy** | `EPICJAM_DOMAIN=jam.example.com docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d` | Adds Caddy with an automatic Let's Encrypt certificate. Best for internet exposure. |
-| **Native (systemd)** | `./epicjam.sh package`, then `sudo ./epicjam/install.sh` on the server | Static binaries in `/opt/epicjam`, settings in `/etc/epicjam/epicjam.env`, data in `/var/lib/epicjam`, sandboxed unit with `LimitRTPRIO`. Any x86_64 distribution. |
+| **Native (systemd)** | release `.tar.gz` (or `./epicjam.sh package`), then `sudo ./epicjam/install.sh` on the server | Static binaries in `/opt/epicjam`, settings in `/etc/epicjam/epicjam.env`, data in `/var/lib/epicjam`, sandboxed unit with `LimitRTPRIO`. Any x86_64 distribution. |
 | **From source** | `cargo run --release -p nmp-server -- --help` | Needs ffmpeg on the `PATH` for sequences and recording. |
 
 The Docker image is a multi-stage build: a static musl server, a **minimal static
 ffmpeg compiled from source** with only the codecs EpicJam uses, and the Linux client
 built on Ubuntu; the runtime image is `scratch` (~47 MB, it was 232 MB on Alpine).
+
+### Windows server
+
+The release installer (or `bash scripts/package-server-windows.sh`, which needs Inno
+Setup 6 and Docker) installs the server in `Program Files\EpicJam Server` with a
+minimal ffmpeg and the clients, keeps the data in `C:\ProgramData\EpicJam` (readable
+by administrators only, kept on uninstall) and runs it as a background scheduled task
+at boot (as SYSTEM, high priority). Logs: `C:\ProgramData\EpicJam\logs\server.log`
+(Start menu > EpicJam server log). The first admin password is shown at the end of the
+setup and kept in `initial-admin-password.txt` until an admin changes it.
+
+### Publishing a release
+
+Push a version tag: GitHub Actions (`.github/workflows/release.yml`) builds both
+clients, both server packages and publishes them with checksums.
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
 
 ### Exposing the server on the internet
 
@@ -189,7 +215,8 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_TLS_CERT` / `NMP_TLS_KEY` / `NMP_TLS_HOSTNAMES` | self-signed | your certificate, or extra names in the self-signed one |
 | `NMP_NO_TLS` / `NMP_COOKIE_SECURE` | off | plain HTTP behind a TLS reverse proxy (keep cookies Secure) |
 | `NMP_SEQ_CHANNELS` | `1,2:4,5` | sequence channels: music left,right : click left,right |
-| `NMP_CLIENTS_DIR` / `NMP_FFMPEG` | auto | client downloads folder, ffmpeg executable |
+| `NMP_CLIENTS_DIR` / `NMP_FFMPEG` | auto | client downloads folder, ffmpeg executable (default: next to the server, else `PATH`) |
+| `NMP_LOG_FILE` | none | also write the logs to this file (background services) |
 | `RUST_LOG` | `info` | log level |
 
 ### Using the control room
@@ -320,7 +347,7 @@ crates/
   nmp-server/   real-time engine, mixer, sequences, recorder, users/TLS, web control room (web/)
   nmp-client/   audio I/O (ASIO, WASAPI, PipeWire, ALSA, CoreAudio), networking, desktop GUI, probe
 docs/           architecture and images
-packaging/      Linux systemd unit, settings and installer
+packaging/      Linux systemd unit, settings and installer; Windows setup (Inno Setup)
 scripts/        client and server packaging (bash)
 ```
 

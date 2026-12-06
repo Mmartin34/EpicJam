@@ -22,7 +22,8 @@ find dist/clients -maxdepth 1 -type f -name 'nmp-client-*' -exec cp {} "$pkg/cli
 cp packaging/linux/epicjam.service packaging/linux/epicjam.env packaging/linux/install.sh "$pkg/"
 chmod 755 "$pkg/install.sh"
 
-tarball="dist/epicjam-server-linux-$arch.tar.gz"
+version="${EPICJAM_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}"
+tarball="dist/epicjam-server-$version-linux-$arch.tar.gz"
 tar --owner=0 --group=0 -czf "$tarball" -C dist/.pkg epicjam
 rm -rf "$out" dist/.pkg
 echo "Packaged $tarball"

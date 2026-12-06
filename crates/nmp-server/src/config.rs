@@ -96,9 +96,21 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_TLS_HOSTNAMES", value_delimiter = ',')]
     pub tls_hostnames: Vec<String>,
 
-    /// ffmpeg executable (sequence decoding, MP3 recording).
-    #[arg(long, env = "NMP_FFMPEG", default_value = "ffmpeg")]
-    pub ffmpeg: PathBuf,
+    /// ffmpeg executable (sequence decoding, recording). Default: `ffmpeg` next to the
+    /// server executable (native packages ship one), else `ffmpeg` from the `PATH`.
+    #[arg(long, env = "NMP_FFMPEG")]
+    pub ffmpeg: Option<PathBuf>,
+
+    /// Also write the logs to this file (truncated at start), e.g. when the server
+    /// runs in the background without a console.
+    #[arg(long, env = "NMP_LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+
+    /// Create the data directory (admin account, secret, TLS certificate), then exit.
+    /// Used by installers; a generated admin password is written to
+    /// `<data>/initial-admin-password.txt`.
+    #[arg(long)]
+    pub init: bool,
 
     /// Sequence channel mapping, 1-based: `music_left,music_right:click_left,click_right`.
     #[arg(long, env = "NMP_SEQ_CHANNELS", default_value = "1,2:4,5")]
@@ -106,6 +118,23 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
+    /// ffmpeg to use (see `ffmpeg`).
+    pub fn resolved_ffmpeg(&self) -> PathBuf {
+        if let Some(f) = &self.ffmpeg {
+            return f.clone();
+        }
+        let name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join(name)))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    }
+
     /// Folder scanned for downloadable clients (see `clients_dir`).
     pub fn resolved_clients_dir(&self) -> PathBuf {
         if let Some(dir) = &self.clients_dir {

@@ -5,7 +5,8 @@
 #                                      Docker) + native server + Docker image
 #   ./epicjam.sh up [--native]         build, then run the server natively (default, foreground)
 #   ./epicjam.sh up --docker           build the client, then `docker compose up -d --build`
-#   ./epicjam.sh package               native Linux server package (dist/*.tar.gz, systemd)
+#   ./epicjam.sh package               native server packages: Linux (dist/*.tar.gz, systemd),
+#                                      + Windows setup (dist/*.exe) when run on Windows
 #   ./epicjam.sh down                  stop the Docker stack
 #
 # Arguments after `--` are passed to the native server, e.g.
@@ -14,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,13s/^# \{0,1\}//p' "$0"
+  sed -n '2,14s/^# \{0,1\}//p' "$0"
 }
 
 log() { printf '\033[1;35m==>\033[0m %s\n' "$*"; }
@@ -92,6 +93,12 @@ case $command in
     build_linux_client
     log "Building the native Linux server package"
     bash scripts/package-server.sh
+    case "$(uname -s)" in
+      MINGW* | MSYS* | CYGWIN*)
+        log "Building the Windows server setup"
+        bash scripts/package-server-windows.sh
+        ;;
+    esac
     ;;
   down)
     docker compose down

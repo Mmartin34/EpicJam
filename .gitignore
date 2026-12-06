@@ -13,3 +13,6 @@
 # Native server packages and their scratch folders (scripts/package-*.sh)
 /dist/*.tar.gz
 /dist/.*/
+/dist/*.exe
+/dist/windows/
+/dist/windows-server/

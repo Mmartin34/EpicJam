@@ -11,13 +11,20 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let args = ServerArgs::parse();
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    match &args.log_file {
+        Some(path) => {
+            let file = std::fs::File::create(path)
+                .with_context(|| format!("cannot create log file {}", path.display()))?;
+            tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+        }
+        None => tracing_subscriber::fmt().with_env_filter(filter()).init(),
+    }
     if args.healthcheck {
         let port = args.http_bind.port();
         let ok = std::net::TcpStream::connect_timeout(
@@ -34,11 +41,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             "first start: created user 'admin' with password '{pw}' (change it on the Users page)"
         );
+        // For servers started in the background (Windows installer, services), where
+        // nobody reads the first log lines. Deleted when an admin password changes.
+        nmp_server::users::write_initial_password(&data, &pw)?;
     }
     let channel_map = ChannelMap::parse(&args.seq_channels).context("invalid NMP_SEQ_CHANNELS")?;
-    let ffmpeg = sequence::ffmpeg_available(&args.ffmpeg).then(|| args.ffmpeg.clone());
+    let ffmpeg_path = args.resolved_ffmpeg();
+    let ffmpeg = sequence::ffmpeg_available(&ffmpeg_path).then(|| ffmpeg_path.clone());
     if ffmpeg.is_none() {
-        tracing::warn!(ffmpeg = %args.ffmpeg.display(), "ffmpeg not found: sequences and recording disabled");
+        tracing::warn!(ffmpeg = %ffmpeg_path.display(), "ffmpeg not found: sequences and recording disabled");
     }
     let tls = if args.no_tls {
         None
@@ -56,6 +67,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let secret =
         nmp_server::users::server_secret(&data).context("cannot open the server secret")?;
+    if args.init {
+        tracing::info!(data = %data.display(), "data directory initialized");
+        return Ok(());
+    }
     let engine = engine::spawn(args.engine_config(users.audio_keys(), secret))
         .context("failed to start audio engine")?;
 
