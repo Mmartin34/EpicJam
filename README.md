@@ -13,6 +13,12 @@
 </p>
 
 <p align="center">
+  <img src="docs/images/archi.png" alt="EpicJam architecture: musicians' native clients send their audio over UDP to a central server that mixes it and returns a personal mix to each one, while a web control panel drives the session" width="100%">
+</p>
+
+<p align="center"><i>How it works: each musician's client streams audio to the EpicJam server, which mixes it and sends everyone their own mix back in real time.</i></p>
+
+<p align="center">
   <img src="docs/images/server-panel.png" alt="EpicJam web control room: a mixing console with four musicians, a stereo backing sequence and its click, the metronome and master, plus recording and transport" width="100%">
 </p>
 
