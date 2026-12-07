@@ -51,7 +51,7 @@ goal: **add as little as possible on top of the network itself**.
 * **Works through home routers**: only the server needs an open port; musicians
   connect from behind any NAT, even carrier-grade.
 * **Easy to deploy**: one Docker command, or a native Linux package with systemd.
-  The server offers the client downloads itself (Windows, Linux).
+  The server offers the client downloads itself (Windows, Linux, macOS).
 
 ## Built in Rust, for a reason
 
@@ -113,7 +113,7 @@ and the trade-offs.
 page has a **Windows server installer** (`EpicJam-Server-Setup-*.exe`: background
 service at boot, firewall rules, first admin password shown at the end) and a **Linux
 server package** (`epicjam-server-*-linux-x86_64.tar.gz`: `tar xzf`, then
-`sudo ./epicjam/install.sh`), both including the Windows and Linux clients, plus the
+`sudo ./epicjam/install.sh`), both including the Windows, Linux and macOS clients, plus the
 clients alone.
 
 **Docker** (any Linux host, or Docker Desktop):
@@ -280,7 +280,7 @@ the desktop window; the server offers it for download (**Join the jam**).
 |---|---|---|
 | **Windows** | **ASIO** when a driver is installed, else WASAPI | none (single `.exe`) |
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
-| **macOS** | CoreAudio | build from source; unsigned (right-click > Open the first time) |
+| **macOS** | CoreAudio | Apple Silicon binary from the release page or the server; unsigned: `chmod +x nmp-client-macos-aarch64 && xattr -d com.apple.quarantine nmp-client-macos-aarch64`. Allow microphone access for your terminal on first run |
 
 In the window, enter the server, your user name and password (never saved), then
 **Connect**. Main controls: input gain, local monitor (prefer your interface's
@@ -327,7 +327,7 @@ bash scripts/package-client-linux.sh  # Linux client, built in Docker on Ubuntu 
 
 `./epicjam.sh build` runs both, so the server (native or Docker) offers up-to-date
 downloads. The Docker image always builds and includes the Linux client itself; the
-Windows client must be built on Windows (it needs its toolchain) before the image.
+Windows and macOS clients must be built on their own OS (the release workflow does it) before the image.
 
 | Platform | Needed to **build** (not to run) |
 |---|---|

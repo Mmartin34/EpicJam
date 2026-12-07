@@ -3,8 +3,8 @@ name: Release
 # Push a tag `vX.Y.Z` to build and publish a GitHub release with:
 # - EpicJam-Server-Setup-X.Y.Z-windows-x86_64.exe  (Windows server installer)
 # - epicjam-server-X.Y.Z-linux-x86_64.tar.gz      (Linux server, systemd)
-# - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 (standalone clients)
-# Both server packages contain the Windows and Linux clients ("Join the jam").
+# - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 / nmp-client-macos-aarch64 (standalone clients)
+# Both server packages contain the Windows, Linux and macOS clients ("Join the jam").
 # Run it manually (Actions > Release > Run workflow) to build the packages as
 # artifacts without publishing anything.
 
@@ -51,6 +51,17 @@ jobs:
           name: client-windows
           path: dist/clients/nmp-client-windows-*
 
+  macos-client:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/package-client.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-macos
+          path: dist/clients/nmp-client-macos-*
+
   # Linux client (Ubuntu 26.04 in Docker) and ffmpeg.exe (MinGW cross-build): both
   # need Linux containers, which Windows runners do not have.
   linux-builds:
@@ -69,7 +80,7 @@ jobs:
           path: dist/windows/ffmpeg.exe
 
   linux-server:
-    needs: [version, windows-client, linux-builds]
+    needs: [version, windows-client, macos-client, linux-builds]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,7 +98,7 @@ jobs:
           path: dist/epicjam-server-*.tar.gz
 
   windows-server:
-    needs: [version, windows-client, linux-builds]
+    needs: [version, windows-client, macos-client, linux-builds]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +155,7 @@ jobs:
           | \`epicjam-server-${VERSION}-linux-x86_64.tar.gz\` | **Server for Linux**: \`tar xzf\` then \`sudo ./epicjam/install.sh\` (systemd) |
           | \`nmp-client-windows-x86_64.exe\` | Musician client for Windows (ASIO / WASAPI) |
           | \`nmp-client-linux-x86_64\` | Musician client for Linux (PipeWire / ALSA), Ubuntu 26.04+ |
+          | \`nmp-client-macos-aarch64\` | Musician client for macOS on Apple Silicon (CoreAudio), unsigned: \`chmod +x\` then \`xattr -d com.apple.quarantine\` |
 
           Both servers also offer the clients for download in their control room ("Join the jam").
           For Docker, see the README (\`docker compose up -d --build\`).
