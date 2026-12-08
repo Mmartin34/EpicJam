@@ -3,7 +3,7 @@ name: Release
 # Push a tag `vX.Y.Z` to build and publish a GitHub release with:
 # - EpicJam-Server-Setup-X.Y.Z-windows-x86_64.exe  (Windows server installer)
 # - epicjam-server-X.Y.Z-linux-x86_64.tar.gz      (Linux server, systemd)
-# - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 / nmp-client-macos-aarch64 (standalone clients)
+# - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 / nmp-client-macos-aarch64 / nmp-client-macos-x86_64 (standalone clients)
 # Both server packages contain the Windows, Linux and macOS clients ("Join the jam").
 # Run it manually (Actions > Release > Run workflow) to build the packages as
 # artifacts without publishing anything.
@@ -51,15 +51,23 @@ jobs:
           name: client-windows
           path: dist/clients/nmp-client-windows-*
 
+  # Apple Silicon natively, Intel Macs cross-compiled on the same arm64 runner.
   macos-client:
     runs-on: macos-latest
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - run: bash scripts/package-client.sh
+        env:
+          TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: client-macos
+          name: client-${{ matrix.target }}
           path: dist/clients/nmp-client-macos-*
 
   # Linux client (Ubuntu 26.04 in Docker) and ffmpeg.exe (MinGW cross-build): both
@@ -156,6 +164,7 @@ jobs:
           | \`nmp-client-windows-x86_64.exe\` | Musician client for Windows (ASIO / WASAPI) |
           | \`nmp-client-linux-x86_64\` | Musician client for Linux (PipeWire / ALSA), Ubuntu 26.04+ |
           | \`nmp-client-macos-aarch64\` | Musician client for macOS on Apple Silicon (CoreAudio), unsigned: \`chmod +x\` then \`xattr -d com.apple.quarantine\` |
+          | \`nmp-client-macos-x86_64\` | Musician client for macOS on Intel Macs (CoreAudio), unsigned: same as above |
 
           Both servers also offer the clients for download in their control room ("Join the jam").
           For Docker, see the README (\`docker compose up -d --build\`).

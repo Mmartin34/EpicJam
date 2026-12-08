@@ -35,11 +35,21 @@ case "$(uname -s)" in
   *) os=other ;;
 esac
 
-cargo build --release --locked -p nmp-client
+# Optional cross target (Rust triple), e.g. TARGET=x86_64-apple-darwin builds the Intel
+# Mac client on Apple Silicon (rustup target add x86_64-apple-darwin first).
+if [ -n "${TARGET:-}" ]; then
+  cargo build --release --locked -p nmp-client --target "$TARGET"
+  triple="$TARGET"
+  bin="target/$TARGET/release/nmp-client$ext"
+else
+  cargo build --release --locked -p nmp-client
+  triple=$(rustc -vV | sed -n 's/^host: //p')
+  bin="target/release/nmp-client$ext"
+fi
 
-# Architecture from the Rust host triple, e.g. "x86_64-pc-windows-msvc" -> "x86_64".
-arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')
+# Architecture from the Rust triple, e.g. "x86_64-pc-windows-msvc" -> "x86_64".
+arch=${triple%%-*}
 dest="dist/clients/nmp-client-$os-$arch$ext"
 mkdir -p dist/clients
-cp "target/release/nmp-client$ext" "$dest"
+cp "$bin" "$dest"
 echo "Packaged $dest"

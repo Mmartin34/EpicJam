@@ -280,7 +280,7 @@ the desktop window; the server offers it for download (**Join the jam**).
 |---|---|---|
 | **Windows** | **ASIO** when a driver is installed, else WASAPI | none (single `.exe`) |
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
-| **macOS** | CoreAudio | Apple Silicon binary from the release page or the server; unsigned: `chmod +x nmp-client-macos-aarch64 && xattr -d com.apple.quarantine nmp-client-macos-aarch64`. Allow microphone access for your terminal on first run |
+| **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
 In the window, enter the server, your user name and password (never saved), then
 **Connect**. Main controls: input gain, local monitor (prefer your interface's
@@ -322,6 +322,7 @@ Without a port, the server's default audio port 7400 is used.
 
 ```sh
 bash scripts/package-client.sh        # this OS -> dist/clients/nmp-client-<os>-<arch>[.exe]
+TARGET=x86_64-apple-darwin bash scripts/package-client.sh  # cross target (here: Intel Mac from Apple Silicon)
 bash scripts/package-client-linux.sh  # Linux client, built in Docker on Ubuntu 26.04 (from any OS)
 ```
 
