@@ -523,6 +523,8 @@ function render(state) {
   $('console-empty').style.display = n ? 'none' : '';
   renderLinks(state.clients);
   renderDiag(state.clients);
+  // The video wall (chat.js) uses the state too: audio-only musicians, auto-pause.
+  document.dispatchEvent(new CustomEvent('epicjam:state', { detail: state }));
 }
 
 // Server push instead of polling: one long-lived connection, no request per update.

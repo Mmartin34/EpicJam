@@ -126,6 +126,8 @@ pub struct ClientApp {
     settings: Settings,
     /// Never persisted: typed at each launch.
     password: String,
+    /// The password field shows its text (eye button).
+    show_password: bool,
     hosts: Vec<String>,
     preferred_host: String,
     devices: DeviceList,
@@ -211,6 +213,7 @@ impl ClientApp {
         let mut app = Self {
             settings,
             password: String::new(),
+            show_password: false,
             hosts: audio::host_names(),
             preferred_host: audio::preferred_host(),
             devices: DeviceList::default(),
@@ -444,11 +447,20 @@ impl ClientApp {
                     );
                     ui.end_row();
                     ui.label(RichText::new("Password").color(MUTED));
-                    let pw = ui.add(
-                        egui::TextEdit::singleline(&mut self.password)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let pw = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let pw = ui.add(
+                                egui::TextEdit::singleline(&mut self.password)
+                                    .password(!self.show_password)
+                                    .desired_width((ui.available_width() - 34.0).max(60.0)),
+                            );
+                            if eye_button(ui, self.show_password).clicked() {
+                                self.show_password = !self.show_password;
+                            }
+                            pw
+                        })
+                        .inner;
                     // Enter in the password field connects.
                     if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit = true;
@@ -1107,6 +1119,42 @@ fn toggle(ui: &mut Ui, on: &mut bool, text: &str) -> egui::Response {
         response
     })
     .inner
+}
+
+/// Show / hide password toggle, drawn with the painter (egui's bundled fonts have no
+/// eye glyph). Slashed eye = the password is hidden.
+fn eye_button(ui: &mut Ui, shown: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 24.0), egui::Sense::click());
+    let color = if shown || response.hovered() {
+        FG
+    } else {
+        MUTED
+    };
+    let stroke = Stroke::new(1.5, color);
+    let c = rect.center();
+    let (w, h) = (9.0, 5.5);
+    // Almond outline: upper and lower curves of a sine lens.
+    let points: Vec<egui::Pos2> = (0..=32)
+        .map(|i| {
+            let t = i as f32 / 16.0; // 0..2
+            let (x, side) = if t <= 1.0 { (t, -1.0) } else { (2.0 - t, 1.0) };
+            egui::pos2(
+                c.x - w + 2.0 * w * x,
+                c.y + side * h * (std::f32::consts::PI * x).sin(),
+            )
+        })
+        .collect();
+    let p = ui.painter();
+    p.add(egui::Shape::closed_line(points, stroke));
+    p.circle_stroke(c, 2.6, stroke);
+    if !shown {
+        p.line_segment([c + vec2(-8.0, 7.0), c + vec2(8.0, -7.0)], stroke);
+    }
+    response.on_hover_text(if shown {
+        "Hide password"
+    } else {
+        "Show password"
+    })
 }
 
 fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &[DeviceInfo]) {

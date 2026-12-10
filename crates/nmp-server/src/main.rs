@@ -2,11 +2,14 @@
 
 use anyhow::Context;
 use clap::Parser;
+use nmp_server::chat::IceConfig;
 use nmp_server::config::ServerArgs;
 use nmp_server::downloads::ClientDir;
 use nmp_server::sequence::{self, ChannelMap, Library};
 use nmp_server::users::UserStore;
-use nmp_server::{engine, tls, web};
+use nmp_server::{engine, stun, tls, web};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -74,6 +77,25 @@ async fn main() -> anyhow::Result<()> {
     let engine = engine::spawn(args.engine_config(users.audio_keys(), secret))
         .context("failed to start audio engine")?;
 
+    // Video chat STUN: own socket and thread, never the engine's. A busy port only
+    // disables it (browsers on the same network still see each other).
+    let stun_shutdown = Arc::new(AtomicBool::new(false));
+    let stun_port = if args.no_stun {
+        None
+    } else {
+        match stun::spawn(args.stun_bind, stun_shutdown.clone()) {
+            Ok(addr) => Some(addr.port()),
+            Err(e) => {
+                tracing::warn!(bind = %args.stun_bind, "STUN server not started: {e}");
+                None
+            }
+        }
+    };
+    let ice = IceConfig {
+        stun_port,
+        stun_host: args.public_audio_addr.as_deref().map(host_of),
+    };
+
     let join = web::JoinInfo {
         clients: ClientDir::new(args.resolved_clients_dir()),
         audio_port: engine.local_addr.port(),
@@ -91,13 +113,27 @@ async fn main() -> anyhow::Result<()> {
             channel_map,
         },
         secure_cookies: tls.is_some() || args.cookie_secure,
+        ice,
     };
     web::serve(args.http_bind, ctx, tls, shutdown_signal())
         .await
         .context("web server failed")?;
 
+    stun_shutdown.store(true, Ordering::Relaxed);
     engine.stop();
     Ok(())
+}
+
+/// Host part of a `host:port` / `[v6]:port` address.
+fn host_of(addr: &str) -> String {
+    let addr = addr.trim();
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_owned();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, _)) if !host.contains(':') => host.to_owned(),
+        _ => addr.to_owned(),
+    }
 }
 
 /// Resolves on Ctrl+C, or SIGTERM on Unix (what `docker stop` sends).

@@ -32,4 +32,4 @@ systemctl restart epicjam
 echo "EpicJam is running: https://$(hostname -f 2>/dev/null || hostname):8080 (audio UDP 7400)"
 echo "First admin password (if not set in /etc/epicjam/epicjam.env):"
 echo "  journalctl -u epicjam | grep admin"
-echo "Open/forward 7400/udp (and 8080/tcp, or put a reverse proxy in front)."
+echo "Open/forward 7400/udp and 3478/udp (video wall STUN), and 8080/tcp, or put a reverse proxy in front."

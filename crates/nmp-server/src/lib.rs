@@ -11,6 +11,7 @@
 //!   a command queue (web -> engine) and a periodically published snapshot
 //!   (engine -> web). Video or any future feature must live on this side.
 
+pub mod chat;
 pub mod config;
 pub mod control;
 pub mod downloads;
@@ -21,6 +22,7 @@ pub mod recorder;
 pub mod rt;
 pub mod sequence;
 pub mod session;
+pub mod stun;
 pub mod tls;
 pub mod users;
 pub mod web;

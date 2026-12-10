@@ -21,6 +21,9 @@ adds buffering, copying or a hop on the audio path.
   `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
   `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
   `lanprobe` (server first-hop probe thread, atomics only toward the engine),
+  `chat` (text chat + WebRTC signaling relay for the browsers' video wall; media is
+  peer-to-peer and never reaches the server), `stun` (own STUN thread and port, never
+  the engine's),
   `users` (accounts, web sessions, server secret), `tls` (self-signed cert), `rt`
   (real-time thread priority, DSCP), `web` (axum routes + auth middleware; pages in
   `web/*.html`, scripts in `web/*.js`, shared `web/style.css`, embedded with

@@ -22,6 +22,23 @@
   </div>
 </header>
 
+<div class="layout">
+<aside class="card side left" id="video-side">
+  <div class="side-head">
+    <span class="label">Video</span>
+    <button class="collapse" id="video-toggle" title="Hide the video wall" aria-expanded="true">‹</button>
+  </div>
+  <button class="rail" id="video-rail" title="Show the video wall"><span>Video</span></button>
+  <div class="side-body">
+    <div class="row-gap media-btns">
+      <button id="cam-btn" title="Small video (240x180, 15 fps), sent browser to browser, never through the audio">Camera</button>
+      <button id="mic-btn" title="Chat microphone, off by default. Use headphones: it can pick up your instrument">Mic</button>
+    </div>
+    <div class="hint" id="wall-hint"></div>
+    <div class="wall" id="wall"></div>
+  </div>
+</aside>
+
 <main class="bento">
   <section class="card s12">
     <div class="label">Mixer <span class="hint">drag faders · double-click = 0 dB · wheel = fine · M mute · S hear self · R include in recording</span></div>
@@ -112,6 +129,22 @@
   </section>
 </main>
 
+<aside class="card side right" id="chat-side">
+  <div class="side-head">
+    <button class="collapse" id="chat-toggle" title="Hide the chat" aria-expanded="true">›</button>
+    <span class="label">Chat</span>
+  </div>
+  <button class="rail" id="chat-rail" title="Show the chat"><span>Chat</span><b class="unread" id="chat-unread" hidden></b></button>
+  <div class="side-body">
+    <div class="chat-log" id="chat-log"></div>
+    <div class="chat-input">
+      <input type="text" id="chat-input" maxlength="500" placeholder="Message to the band…" autocomplete="off">
+      <button id="chat-send">Send</button>
+    </div>
+  </div>
+</aside>
+</div>
+
 <div class="modal" id="join-modal">
   <section class="card">
     <button class="close" id="join-close">✕</button>
@@ -124,5 +157,6 @@
 </div>
 
 <script src="/assets/index.js"></script>
+<script src="/assets/chat.js"></script>
 </body>
 </html>

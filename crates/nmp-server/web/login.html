@@ -11,7 +11,14 @@
   <h1 style="margin:0 0 4px;font-size:24px">Epic<span style="color:var(--accent)">Jam</span></h1>
   <div class="sub" style="margin:0 0 20px">Sign in to the control room</div>
   <div class="field"><label for="u">User name</label><input type="text" id="u" autocomplete="username" required autofocus></div>
-  <div class="field"><label for="p">Password</label><input type="password" id="p" autocomplete="current-password" required></div>
+  <div class="field"><label for="p">Password</label>
+    <div class="pw">
+      <input type="password" id="p" autocomplete="current-password" required>
+      <button type="button" class="eye" id="eye" aria-label="Show password" title="Show password" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><line class="slash" x1="3" y1="21" x2="21" y2="3"/></svg>
+      </button>
+    </div>
+  </div>
   <div class="error" id="err"></div>
   <button class="primary" style="width:100%;padding:10px" id="go">Sign in</button>
 </form>

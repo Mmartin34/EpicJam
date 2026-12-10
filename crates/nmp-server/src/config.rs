@@ -48,6 +48,16 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_CODEC_FIXED")]
     pub codec_fixed: bool,
 
+    /// UDP address of the STUN server used by the browsers' video chat (separate from
+    /// the audio port, which stays dedicated to the engine).
+    #[arg(long, env = "NMP_STUN_BIND", default_value = "0.0.0.0:3478")]
+    pub stun_bind: SocketAddr,
+
+    /// Do not start the STUN server: browsers then only see each other's video on
+    /// the same network (or through a TURN/STUN service of your own).
+    #[arg(long, env = "NMP_NO_STUN")]
+    pub no_stun: bool,
+
     /// Maximum number of simultaneous musicians.
     #[arg(long, env = "NMP_MAX_CLIENTS", default_value_t = 16)]
     pub max_clients: usize,

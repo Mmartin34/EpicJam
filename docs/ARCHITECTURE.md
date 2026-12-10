@@ -320,18 +320,38 @@ client generates the click itself (same `Metronome` code from `nmp-core`), shift
 earlier by its measured RTT, so that every musician's audio arrives at the server
 on the beat.
 
-## 10. Video (future): strictly outside the audio path
+## 10. Video wall and chat: strictly outside the audio path
 
 Camera feedback helps playing together, but video is heavy, bursty and has much
-higher latency anyway (encoding alone > 30 ms). Rules:
+higher latency anyway (encoding alone > 30 ms). The control room has a **video wall
+and text chat** (`web/chat.js`, `chat.rs`, `stun.rs`) built so that it cannot touch
+the audio:
 
-1. **Never** route video through the audio engine or the audio UDP port.
-2. Use **WebRTC in the browser** (camera capture, hardware encoding, congestion
-   control built-in), with an SFU container next to the server in the compose stack
-   (e.g. LiveKit or mediasoup). The web panel only does the signalling/UI.
-3. Cap video bitrate per musician (e.g. 300–500 kbit/s, 360p) so it never saturates
-   the home uplink and starves the audio (audio packets are already marked DSCP EF).
-4. Accept that video lags audio: it is for visual cues, not for sync.
+1. **Browser only**: the native client is unchanged. Musicians open the control room
+   next to it; musicians playing without a browser appear as "audio only" tiles.
+2. **Peer-to-peer WebRTC mesh**: video and the optional chat microphone go browser
+   to browser. The server only relays small signaling messages (SDP, ICE) and the
+   chat over a WebSocket (`/api/chat`) on the tokio side: **no media in the server
+   process, nothing on the engine thread or the audio port**.
+3. **Own STUN server** (`NMP_STUN_BIND`, default `3478/udp`) on its own socket and
+   thread, so browsers behind NAT find their public address without revealing the
+   musicians' IPs to a third party. Binding-only, rate-limited per IP and globally
+   (a 32-byte answer to a 20-byte request is a small amplification). Strict
+   (symmetric) NATs would need a TURN server: not provided.
+4. **Bounded upload**: video is opt-in, 240x180 at 15 fps, ≤ 150 kbit/s per viewer
+   and ≤ 600 kbit/s in total (the per-viewer cap shrinks as viewers join; a mesh
+   sends one copy per viewer, so beyond ~5 cameras it gets heavy). Audio packets are
+   DSCP EF, video is not.
+5. **Auto-pause**: a musician's video stops while their audio link is degraded
+   (ADPCM mode in either direction, §6) and resumes when it is clean.
+6. The chat microphone is **off by default** (echo cancellation on): it picks up the
+   instrument and headphones bleed otherwise.
+7. Chat history: last 200 messages, in memory only. Messages are length-limited,
+   stripped of control characters and inserted with `textContent`.
+
+What it still shares with the audio is the musician's own uplink and Wi-Fi. That is
+why it is small, capped and paused on a degraded link. Video lags audio by design:
+it is for visual cues, not for sync.
 
 ## 11. Security
 

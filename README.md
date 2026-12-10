@@ -19,14 +19,14 @@
 <p align="center"><i>How it works: each musician's client streams audio to the EpicJam server, which mixes it and sends everyone their own mix back in real time.</i></p>
 
 <p align="center">
-  <img src="docs/images/server-panel.png" alt="EpicJam web control room: a mixing console with four musicians, a stereo backing sequence and its click, the metronome and master, plus recording and transport" width="100%">
+  <img src="docs/images/server-panel.png" alt="EpicJam web control room: the video wall sidebar on the left with two cameras and three audio-only musicians, the mixing console with four musicians, a stereo backing sequence and its click, the metronome and master while recording, and the band chat sidebar on the right" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/images/client.png" alt="EpicJam desktop client connected over ASIO: input and headphone meters, 0.3 ms round trip, adaptive jitter buffer, stereo mix" width="62%">
+  <img src="docs/images/client.png" alt="EpicJam desktop client connected: levels and monitoring, round trip with the link mode of each direction, jitter buffer, device block, dropouts, and a latency diagnosis splitting the delay stage by stage" width="100%">
 </p>
 
-<p align="center"><i>Top: the web control room (mixer, sequence, metronome, recordings). Bottom: the musician's client.</i></p>
+<p align="center"><i>Top: the web control room: video wall (left), mixer, chat (right). Bottom: the musician's client with its latency diagnosis.</i></p>
 
 ---
 
@@ -94,6 +94,9 @@ a server exposed to the internet and handling live audio needs.
   self-monitor, jitter buffer), sequence, click and master strips.
 * Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
   link mode of each direction) and the musicians' latency diagnoses.
+* **Video wall and text chat**: small camera tiles (240x180, peer-to-peer between
+  browsers, never through the server or the audio), optional chat microphone (off
+  by default), video paused automatically while your audio link is degraded.
 * Accounts with admin role, HTTPS, client downloads with build fingerprints.
 
 **Client**
@@ -224,6 +227,7 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of adaptive |
 | `NMP_MONO_MIX` | off | send mono return mixes by default (half the downlink) |
 | `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
+| `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | STUN server for the browsers' video wall (open/forward this UDP port), or disable it |
 | `NMP_MAX_CLIENTS` / `NMP_CLIENT_TIMEOUT_SECS` | `16` / `5` | capacity, silence before a musician is dropped |
 | `NMP_PUBLIC_AUDIO_ADDR` | page host + port | address shown to musicians (NAT, proxy, port remap) |
 | `NMP_TLS_CERT` / `NMP_TLS_KEY` / `NMP_TLS_HOSTNAMES` | self-signed | your certificate, or extra names in the self-signed one |
@@ -240,6 +244,11 @@ can kick musicians, upload or delete sequences and delete recordings. Every logg
 user can drive the mixer, transport, metronome and recording, and change their own
 password (which logs out their other browsers). Musicians use the same name and
 password in the client.
+
+<p align="center">
+  <img src="docs/images/login.png" alt="EpicJam login page: user name and password, with an eye button to show the password" width="32%">
+  <img src="docs/images/users.png" alt="EpicJam Users page: four musicians and the admin, with Make admin, Set password and Delete buttons, and a New user form" width="66%">
+</p>
 
 **Mixer.** One strip per musician: dB fader (double-click = 0 dB, wheel = fine), peak
 meter with hold, **M** mute, **S** hear yourself from the server, **ST** stereo or mono
@@ -269,6 +278,21 @@ and the frames **recovered** from redundant copies. When a musician runs a laten
 diagnosis from the client, its stage-by-stage breakdown and advice appear in the
 **Latency diagnosis** card.
 
+<p align="center">
+  <img src="docs/images/diagnosis.png" alt="Latency diagnosis card on the web panel: about 58 ms mouth-to-ear, split into stages up and down (sound card input 10 ms and output 31.6 ms flagged, server jitter buffer flagged), with advice to use a low-latency driver and a smaller buffer" width="45%">
+</p>
+
+**Video wall and chat.** The video wall is a sidebar on the left and the chat a
+sidebar on the right; each collapses to a thin rail (the chat rail counts unread
+messages) and the browser remembers it. Every logged-in browser appears as a tile;
+musicians playing only with the client show as compact "audio only" rows. **Camera** sends a small video (240x180,
+15 fps, at most 150 kbit/s per viewer) directly to the other browsers; **Mic** adds
+your voice to the chat (off by default; wear headphones, or the browser picks up your
+instrument). Video pauses by itself while your audio link is degraded. Camera and
+microphone need HTTPS (or `localhost`), and the STUN port (3478/udp) must be open
+for browsers on different networks to see each other; a mesh works well up to ~5
+cameras. Chat history is kept in memory (last 200 messages).
+
 ### Behind a corporate proxy / TLS inspection (e.g. Zscaler)
 
 The image build downloads crates and packages, so it honours two optional variables,
@@ -296,8 +320,8 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
-In the window, enter the server, your user name and password (never saved), then
-**Connect**. Main controls: input gain, local monitor (prefer your interface's
+In the window, enter the server, your user name and password (never saved; the eye
+button shows it while typing), then **Connect**. Main controls: input gain, local monitor (prefer your interface's
 direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode,
 test tone, and the audio interface (driver, input, channel, **Stereo** to send two
 channels, buffer). Tiles show round trip (with the link mode of each direction),

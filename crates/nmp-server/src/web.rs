@@ -15,6 +15,8 @@
 //! | POST   | `/api/logout`                     |                                  |
 //! | PUT    | `/api/me/password`                | `{ current, new }`               |
 //! | GET    | `/api/state`                      | -> `ServerSnapshot`              |
+//! | GET    | `/api/ws`                         | WebSocket: state push            |
+//! | GET    | `/api/chat`                       | WebSocket: chat + WebRTC signaling (see `chat`) |
 //! | PUT    | `/api/metronome`                  | `MetronomeSettings`              |
 //! | PUT    | `/api/master`                     | `{ gain }`                       |
 //! | PUT    | `/api/clients/{id}`               | `ClientUpdate` (partial)         |
@@ -40,6 +42,7 @@
 //! | PUT    | `/api/users/{name}`               | admin: `{ password?, admin? }`   |
 //! | DELETE | `/api/users/{name}`               | admin                            |
 
+use crate::chat::{ChatHub, IceConfig};
 use crate::control::{
     ClientUpdate, ControlCommand, ControlHandle, RecordSourcesUpdate, SequenceMixUpdate,
     SequenceTransport, ServerSnapshot,
@@ -76,6 +79,9 @@ const STYLE_CSS: &str = include_str!("../web/style.css");
 const INDEX_JS: &str = include_str!("../web/index.js");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const LOGIN_JS: &str = include_str!("../web/login.js");
+const CHAT_JS: &str = include_str!("../web/chat.js");
+/// Largest chat/signaling message from a browser (an SDP offer is a few KB).
+const CHAT_MAX_MESSAGE: usize = 64 * 1024;
 /// Scripts are external files (no inline JS), so the policy can forbid inline
 /// scripts: an injected `<script>` or `onerror=` would not run.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
@@ -124,6 +130,8 @@ pub struct WebContext {
     pub media: Media,
     /// Mark cookies `Secure` (true when serving HTTPS).
     pub secure_cookies: bool,
+    /// STUN server announced to the browsers' video chat.
+    pub ice: IceConfig,
 }
 
 #[derive(Clone)]
@@ -138,6 +146,7 @@ struct AppState {
     state_push: Arc<StatePush>,
     login_failures: Arc<Mutex<LoginFailures>>,
     secure_cookies: bool,
+    chat: Arc<ChatHub>,
 }
 
 /// Failed web logins per key (`ip:...` and `user:...`) in the current window.
@@ -217,6 +226,7 @@ pub fn router(ctx: WebContext) -> Router {
         }),
         login_failures: Arc::default(),
         secure_cookies: ctx.secure_cookies,
+        chat: Arc::new(ChatHub::new(ctx.ice)),
     };
     let protected = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -226,6 +236,7 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/me/password", put(change_own_password))
         .route("/api/state", get(get_state))
         .route("/api/ws", any(state_socket))
+        .route("/api/chat", any(chat_socket))
         .route("/api/metronome", put(put_metronome))
         .route("/api/master", put(put_master))
         .route("/api/clients/{id}", put(put_client).delete(delete_client))
@@ -270,6 +281,7 @@ pub fn router(ctx: WebContext) -> Router {
             "/assets/login.js",
             get(|| asset("text/javascript", LOGIN_JS)),
         )
+        .route("/assets/chat.js", get(|| asset("text/javascript", CHAT_JS)))
         .merge(protected)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -734,6 +746,66 @@ async fn stream_state(
 
 async fn get_state(State(c): State<ControlHandle>) -> Json<ServerSnapshot> {
     Json(c.snapshot())
+}
+
+// ---------- Video wall chat (WebSocket) ----------
+
+/// `GET /api/chat`: text chat and WebRTC signaling relay for the video wall. Media
+/// flows browser to browser; this socket only carries small JSON messages.
+async fn chat_socket(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !same_origin(&headers, &uri) {
+        return error(StatusCode::FORBIDDEN, "cross-origin WebSocket refused");
+    }
+    let token = session_token(&headers).unwrap_or_default();
+    ws.max_message_size(CHAT_MAX_MESSAGE)
+        .on_upgrade(move |socket| run_chat(socket, s, u.0.username, token))
+}
+
+async fn run_chat(mut socket: WebSocket, s: AppState, user: String, token: String) {
+    let Some((id, mut rx)) = s.chat.join(&user) else {
+        let frame = CloseFrame {
+            code: 1013, // try again later
+            reason: "chat full".into(),
+        };
+        let _ = socket.send(Message::Close(Some(frame))).await;
+        return;
+    };
+    let mut check = tokio::time::interval(WS_SESSION_CHECK);
+    check.tick().await;
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Some(text) => {
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(text))) => s.chat.handle(id, &text),
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            },
+            _ = check.tick() => {
+                if lock(&s.sessions).user(&token).is_none() {
+                    let frame = CloseFrame {
+                        code: WS_CLOSE_UNAUTHORIZED,
+                        reason: "login required".into(),
+                    };
+                    let _ = socket.send(Message::Close(Some(frame))).await;
+                    break;
+                }
+            }
+        }
+    }
+    s.chat.leave(id);
 }
 
 async fn put_metronome(

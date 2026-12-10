@@ -44,7 +44,7 @@ CloseApplications=no
 
 [Tasks]
 Name: "service"; Description: "Run the server in the background, also after a reboot (recommended)"
-Name: "firewall"; Description: "Allow EpicJam through Windows Firewall (UDP 7400 audio, TCP 8080 control room)"
+Name: "firewall"; Description: "Allow EpicJam through Windows Firewall (UDP 7400 audio, UDP 3478 video wall STUN, TCP 8080 control room)"
 
 [Dirs]
 Name: "{#DataDir}"; Flags: uninsneveruninstall
@@ -71,6 +71,7 @@ Filename: "{sys}\icacls.exe"; Parameters: """{#DataDir}\logs"" /grant *S-1-5-32-
 ; Admin account, server secret and TLS certificate (first install only; no-op later).
 Filename: "{app}\nmp-server.exe"; Parameters: "--data-dir ""{#DataDir}"" --init"; StatusMsg: "Initializing the server data..."; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam audio (UDP)"" dir=in action=allow protocol=UDP localport=7400 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam video STUN (UDP)"" dir=in action=allow protocol=UDP localport=3478 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam control room (TCP)"" dir=in action=allow protocol=TCP localport=8080 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
 ; Background task: no time limit, runs on battery, restarts on failure, priority 1
 ; (high: the audio engine must not wait behind ordinary applications).
@@ -83,6 +84,7 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""; RunOnceI
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; RunOnceId: "DeleteTask"; Flags: runhidden waituntilterminated
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM nmp-server.exe"; RunOnceId: "KillServer"; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EpicJam audio (UDP)"""; RunOnceId: "FwAudio"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EpicJam video STUN (UDP)"""; RunOnceId: "FwStun"; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EpicJam control room (TCP)"""; RunOnceId: "FwPanel"; Flags: runhidden waituntilterminated
 
 [UninstallDelete]
@@ -106,6 +108,7 @@ begin
   RunHidden(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "{#TaskName}"');
   RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/F /IM nmp-server.exe');
   RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="EpicJam audio (UDP)"');
+  RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="EpicJam video STUN (UDP)"');
   RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="EpicJam control room (TCP)"');
   Result := '';
 end;

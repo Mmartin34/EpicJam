@@ -24,7 +24,10 @@ services:
       # Extra names in the self-signed HTTPS certificate (comma-separated).
       # NMP_TLS_HOSTNAMES: "jam.example.com"
       # Address shown to musicians on the web panel, if the page host name is not it.
+      # Its host is also the video chat's STUN host.
       # NMP_PUBLIC_AUDIO_ADDR: "jam.example.com:7400"
+      # STUN for the browsers' video wall (own port, never the audio one).
+      NMP_STUN_BIND: "0.0.0.0:3478"
     volumes:
       # Users, secrets, TLS certificate, sequences and recordings survive rebuilds.
       - epicjam-data:/data
@@ -32,6 +35,9 @@ services:
       # - ./dist/clients:/clients:ro
     ports:
       - "7400:7400/udp"
+      # STUN for the video wall: browsers learn their public address to connect
+      # peer to peer (video never goes through the server).
+      - "3478:3478/udp"
       # HTTPS panel. Bound to localhost by default. To reach it from the Internet,
       # prefer docker-compose.proxy.yml (real Let's Encrypt certificate); otherwise
       # publish it with "8080:8080/tcp" (self-signed certificate).

@@ -3,7 +3,7 @@
 # server (which would expose their passwords and the client downloads).
 #
 # Requirements: a DNS name pointing to your public IP (a dynamic DNS name works) and
-# ports 80/tcp + 443/tcp forwarded to this machine (7400/udp as before).
+# ports 80/tcp + 443/tcp forwarded to this machine (7400/udp and 3478/udp as before).
 #
 #   EPICJAM_DOMAIN=jam.example.com docker compose \
 #     -f docker-compose.yml -f docker-compose.proxy.yml up -d --build
@@ -20,6 +20,7 @@ services:
       NMP_PUBLIC_AUDIO_ADDR: "${EPICJAM_DOMAIN:?set EPICJAM_DOMAIN}:7400"
     ports: !override
       - "7400:7400/udp"
+      - "3478:3478/udp"
 
   caddy:
     image: caddy:2-alpine

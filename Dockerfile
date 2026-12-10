@@ -175,7 +175,7 @@ COPY --from=linux-client /out/ /clients/
 # /data (users, TLS certificate, sequences, recordings) is meant to be a volume.
 ENV NMP_CLIENTS_DIR=/clients NMP_DATA_DIR=/data NMP_FFMPEG=/usr/local/bin/ffmpeg
 USER 10001:10001
-# 7400/udp = audio, 8080/tcp = web control panel (HTTPS)
-EXPOSE 7400/udp 8080/tcp
+# 7400/udp = audio, 3478/udp = STUN for the video wall, 8080/tcp = web control panel (HTTPS)
+EXPOSE 7400/udp 3478/udp 8080/tcp
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/local/bin/nmp-server", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/nmp-server"]
