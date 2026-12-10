@@ -381,7 +381,10 @@ Windows and macOS clients must be built on their own OS (the release workflow do
 | macOS | Xcode command-line tools |
 
 If `libclang` is not found on Windows: `$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"`.
-The ASIO SDK is not stored in this repository (Steinberg licence).
+The ASIO SDK is not stored in this repository (Steinberg licence). ASIO SDK 2.3.5+
+needs its root folder on the include path, which `scripts/package-client.sh` adds; for
+a plain `cargo build`, set `CXXFLAGS` and `BINDGEN_EXTRA_CLANG_ARGS` to `-I<ASIO SDK folder>`
+(a path without spaces).
 
 ## Development
 

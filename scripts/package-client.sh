@@ -31,6 +31,15 @@ case "$(uname -s)" in
       CPAL_ASIO_DIR="$(cygpath -w "$sdk")"
       export CPAL_ASIO_DIR
     fi
+    # ASIO SDK 2.3.5+ includes "host/pc/asiolist.h" (relative to the SDK root), but
+    # asio-sys 0.4 only adds host/, common/ and host/pc/ to the include path: add the
+    # root for both the C++ helper (cc-rs reads CXXFLAGS) and bindgen.
+    asio_root="$(cygpath -m "$CPAL_ASIO_DIR")"
+    case "$asio_root" in
+      *' '*) echo "warning: the ASIO SDK path contains spaces ($asio_root); set CPAL_ASIO_DIR to a path without spaces if the build cannot find asiolist.h" >&2 ;;
+    esac
+    export CXXFLAGS="${CXXFLAGS:-} -I$asio_root"
+    export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:-} -I$asio_root"
     ;;
   *) os=other ;;
 esac
