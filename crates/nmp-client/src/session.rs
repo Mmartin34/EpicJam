@@ -4,6 +4,7 @@
 //! Dropping the session stops audio, says goodbye to the server and joins threads.
 
 use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
+use crate::diag::DiagHandle;
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
@@ -34,6 +35,9 @@ pub struct SessionStatus {
     pub rx_packets: u64,
     /// Time since the last mix packet; `None` if nothing was received yet.
     pub since_last_rx: Option<Duration>,
+    /// Link modes in use (see `nmp_core::link`): what we send / what we receive.
+    pub up_codec: &'static str,
+    pub down_codec: &'static str,
     /// Fatal audio driver error: the caller must drop the session (see
     /// `AudioControls::stream_error`).
     pub audio_error: Option<String>,
@@ -68,7 +72,7 @@ impl Session {
         auto_jitter: bool,
     ) -> Result<Self> {
         // Frames are stored as interleaved stereo (see `net::FrameSink`).
-        let mut jb = JitterBuffer::new(2 * FRAME_SIZE, JITTER_CAPACITY, jitter_frames);
+        let mut jb = JitterBuffer::new(2 * FRAME_SIZE, 2, JITTER_CAPACITY, jitter_frames);
         jb.set_adaptive(auto_jitter.then(|| auto_range(jitter_frames)));
         let jitter = Arc::new(Mutex::new(jb));
         let mut session = Self {
@@ -91,6 +95,10 @@ impl Session {
             &session.conn,
             session.stats.clone(),
             session.shutdown.clone(),
+            {
+                let jitter = session.jitter.clone();
+                move || jitter.lock().map_or(0, |jb| jb.stats().loss_events())
+            },
         )?);
         let sender = AudioSender::new(
             &session.conn,
@@ -114,6 +122,18 @@ impl Session {
     /// Host, devices and sample rates actually opened.
     pub fn stream_info(&self) -> Option<&StreamInfo> {
         self.streams.as_ref().map(|s| &s.info)
+    }
+
+    /// Everything a latency diagnosis needs, movable to a helper thread.
+    pub fn diag_handle(&self) -> Result<DiagHandle> {
+        Ok(DiagHandle {
+            sender: self.conn.packet_sender()?,
+            stats: self.stats.clone(),
+            jitter: self.jitter.clone(),
+            controls: self.controls.clone(),
+            info: self.stream_info().cloned(),
+            server_ip: self.conn.server_ip(),
+        })
     }
 
     /// Changes the local jitter buffer target (frames) while playing; in automatic
@@ -151,6 +171,8 @@ impl Session {
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
             rx_packets,
             since_last_rx,
+            up_codec: self.stats.up_mode().label(),
+            down_codec: self.stats.down_mode().label(),
             audio_error: self.controls.stream_error(),
         }
     }

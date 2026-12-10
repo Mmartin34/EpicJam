@@ -63,7 +63,8 @@ pub fn run(conn: &Connection, opts: &ProbeOptions, shutdown: Arc<AtomicBool>) ->
         results: results.clone(),
     };
     let rx = spawn_receiver(conn, detector, stats.clone(), shutdown.clone())?;
-    let ping = spawn_pinger(conn, stats.clone(), shutdown.clone())?;
+    // No playback buffer: nothing to report for the downlink mode decision.
+    let ping = spawn_pinger(conn, stats.clone(), shutdown.clone(), || 0)?;
 
     let mut sender = AudioSender::new(conn, stats.clone(), false)?;
     let silence = vec![0.0f32; FRAME_SIZE];

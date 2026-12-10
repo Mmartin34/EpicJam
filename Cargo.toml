@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nmp-core", "crates/nmp-server", "crates/nmp-client"]
+members = ["crates/nmp-core", "crates/nmp-netprobe", "crates/nmp-server", "crates/nmp-client"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 nmp-core = { path = "crates/nmp-core" }
+nmp-netprobe = { path = "crates/nmp-netprobe" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }

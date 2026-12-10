@@ -15,12 +15,13 @@ use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
 };
 use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
+use nmp_core::diag::{Analysis, LatencyReport, Path};
 use nmp_core::dsp::to_dbfs;
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_SELF_MONITOR};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Redraw rate while audio is running (meters, counters).
@@ -111,6 +112,16 @@ enum State {
     Connected(Box<Session>),
 }
 
+/// Latency diagnosis running on a helper thread, or its outcome.
+enum Diagnosis {
+    Running {
+        rx: Receiver<Result<LatencyReport>>,
+        started: Instant,
+    },
+    Done(Box<Analysis>),
+    Failed(String),
+}
+
 pub struct ClientApp {
     settings: Settings,
     /// Never persisted: typed at each launch.
@@ -124,6 +135,7 @@ pub struct ClientApp {
     error: Option<String>,
     input_meter: f32,
     output_meter: f32,
+    diagnosis: Option<Diagnosis>,
 }
 
 /// Opens the window and blocks until it is closed.
@@ -208,9 +220,46 @@ impl ClientApp {
             error: None,
             input_meter: 0.0,
             output_meter: 0.0,
+            diagnosis: None,
         };
         app.refresh_devices();
         app
+    }
+
+    /// Starts a latency diagnosis on a helper thread (the session keeps playing).
+    fn start_diagnosis(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let handle = match session.diag_handle() {
+            Ok(h) => h,
+            Err(e) => {
+                self.diagnosis = Some(Diagnosis::Failed(format!("{e:#}")));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::diag::run(handle));
+            ctx.request_repaint();
+        });
+        self.diagnosis = Some(Diagnosis::Running {
+            rx,
+            started: Instant::now(),
+        });
+    }
+
+    fn poll_diagnosis(&mut self) {
+        let Some(Diagnosis::Running { rx, .. }) = &self.diagnosis else {
+            return;
+        };
+        self.diagnosis = match rx.try_recv() {
+            Ok(Ok(report)) => Some(Diagnosis::Done(Box::new(report.analyze()))),
+            Ok(Err(e)) => Some(Diagnosis::Failed(format!("{e:#}"))),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Some(Diagnosis::Failed("diagnosis aborted".into())),
+        };
     }
 
     /// Host actually used: the user's choice, or ASIO/platform default when automatic.
@@ -431,11 +480,28 @@ impl ClientApp {
             }
             State::Connected(session) => {
                 let s = session.status();
-                if ui
-                    .add_sized([140.0, 32.0], egui::Button::new("Disconnect"))
-                    .clicked()
-                {
-                    self.state = State::Idle;
+                let running = matches!(self.diagnosis, Some(Diagnosis::Running { .. }));
+                let mut diagnose = false;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([140.0, 32.0], egui::Button::new("Disconnect"))
+                        .clicked()
+                    {
+                        self.state = State::Idle;
+                    }
+                    diagnose = ui
+                        .add_enabled(
+                            !running,
+                            egui::Button::new("Diagnose latency").min_size(vec2(140.0, 32.0)),
+                        )
+                        .on_hover_text(
+                            "Measures for a few seconds where the latency comes from: sound \
+                             card, your Ethernet/Wi-Fi link, internet, server.",
+                        )
+                        .clicked();
+                });
+                if diagnose {
+                    self.start_diagnosis(&ctx);
                 }
                 ui.label(
                     RichText::new(format!(
@@ -714,7 +780,8 @@ impl ClientApp {
                 &rtt,
                 "ms",
                 rtt_color,
-                "to the server and back",
+                // Plain words: egui's bundled fonts have no arrow glyphs.
+                &format!("to the server · up {} · down {}", s.up_codec, s.down_codec),
             ),
             1 => stat(
                 ui,
@@ -754,21 +821,115 @@ impl ClientApp {
                         "no audio from server".to_owned()
                     } else {
                         format!(
-                            "lost {} · late {} · underruns {}",
-                            s.jitter.lost, s.jitter.late, s.jitter.underruns
+                            "lost {} · late {} · underruns {} · recovered {}",
+                            s.jitter.lost, s.jitter.late, s.jitter.underruns, s.jitter.recovered
                         )
                     },
                 )
             }
         }
     }
+
+    fn diagnosis_card(&self, ui: &mut Ui) {
+        label(ui, "Latency diagnosis");
+        match &self.diagnosis {
+            None => {}
+            Some(Diagnosis::Running { started, .. }) => {
+                let left = crate::diag::DURATION.saturating_sub(started.elapsed());
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Measuring... {} s (keep playing, the session goes on)",
+                            left.as_secs() + 1
+                        ))
+                        .color(MUTED),
+                    );
+                });
+            }
+            Some(Diagnosis::Failed(e)) => {
+                ui.label(RichText::new(e).color(BAD));
+            }
+            Some(Diagnosis::Done(a)) => diagnosis_view(ui, a),
+        }
+    }
+}
+
+/// Stage bars and findings of a finished diagnosis.
+fn diagnosis_view(ui: &mut Ui, a: &Analysis) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new(format!("{:.1}", a.total_us as f64 / 1000.0))
+                .size(30.0)
+                .strong()
+                .color(FG),
+        );
+        ui.label(RichText::new("ms mouth-to-ear (estimate)").color(MUTED));
+    });
+    ui.label(
+        RichText::new(format!(
+            "uplink {} · {:.1} % loss   ·   downlink {} · {:.1} % loss",
+            a.up_codec, a.up_loss_pct, a.down_codec, a.down_loss_pct
+        ))
+        .size(12.0)
+        .color(MUTED),
+    );
+    ui.add_space(6.0);
+    let max = a
+        .stages
+        .iter()
+        .filter_map(|s| s.us)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let bar_width = (ui.available_width() - 330.0).clamp(60.0, 320.0);
+    egui::Grid::new("diag-stages")
+        .num_columns(4)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            for s in &a.stages {
+                let color = if s.warn { WARN } else { FG };
+                let arrow = if s.path == Path::Up { "up" } else { "down" };
+                ui.label(RichText::new(arrow).color(MUTED))
+                    .on_hover_text(if s.path == Path::Up {
+                        "you -> server"
+                    } else {
+                        "server -> you"
+                    });
+                ui.label(RichText::new(s.name).color(color));
+                let (rect, _) = ui.allocate_exact_size(vec2(bar_width, 8.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::same(3), INSET);
+                let frac = s.us.unwrap_or(0) as f32 / max as f32;
+                let mut fill = rect;
+                fill.set_width((rect.width() * frac).max(2.0));
+                p.rect_filled(
+                    fill,
+                    CornerRadius::same(3),
+                    if s.warn { WARN } else { ACCENT },
+                );
+                let value = s.us.map_or("—".to_owned(), |us| {
+                    format!("{:.1} ms", us as f64 / 1000.0)
+                });
+                ui.label(RichText::new(value).color(color).monospace());
+                ui.end_row();
+            }
+        });
+    ui.add_space(6.0);
+    for f in &a.findings {
+        ui.label(RichText::new(format!("•  {f}")).color(MUTED));
+    }
 }
 
 impl eframe::App for ClientApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_connection();
+        self.poll_diagnosis();
         self.update_meters();
-        if !matches!(self.state, State::Idle) {
+        if !matches!(self.state, State::Idle)
+            || matches!(self.diagnosis, Some(Diagnosis::Running { .. }))
+        {
             ui.ctx().request_repaint_after(LIVE_REFRESH);
         }
 
@@ -792,6 +953,9 @@ impl eframe::App for ClientApp {
                                 .color(DIM),
                             );
                         }),
+                    }
+                    if self.diagnosis.is_some() {
+                        bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
                     }
                     bento_row(ui, &[1.0], 0.0, |_, ui| self.audio_card(ui));
                     ui.label(

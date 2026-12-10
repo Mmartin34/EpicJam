@@ -65,9 +65,10 @@ flowchart LR
 
 | Crate        | Responsibility                                                         | I/O |
 |--------------|-------------------------------------------------------------------------|-----|
-| `nmp-core`   | Wire protocol, codecs, jitter buffer, metronome, DSP, stats estimators  | none (pure, unit-tested) |
+| `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, DSP, stats estimators | none (pure, unit-tested) |
+| `nmp-netprobe` | First-hop (local link) RTT probe used by the latency diagnosis on both sides | ICMP |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
-| `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe | audio, UDP |
+| `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe and diagnosis | audio, UDP |
 
 `nmp-core` has no I/O so the hard parts (jitter buffer, protocol parsing, click
 generation) are deterministic and tested without sockets or sound cards.
@@ -115,7 +116,7 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
-Protocol version 4.
+Protocol version 5.
 
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
@@ -125,11 +126,15 @@ Protocol version 4.
 | Welcome   | S -> C  | session token, client id, audio format check         |
 | Reject    | S -> C  | server full / bad credentials                        |
 | Audio   | both      | token, sequence number, codec id, payload (+ tag C -> S) |
-| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + tag |
-| Pong    | S -> C    | ping echo                                            |
+| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + tag |
+| Pong    | S -> C    | ping echo + server clock + uplink mode wanted        |
 | Bye     | C -> S    | graceful leave + tag                                 |
+| DiagRequest | C -> S | start a latency diagnosis / fetch the server figures, padded + tag |
+| DiagReport  | S -> C | server figures of the diagnosis (`ServerDiag`)      |
+| DiagResult  | C -> S | complete report, shown in the web panel + tag       |
 
-Every client -> server `Audio`, `Ping` and `Bye` ends with an 8-byte **tag**:
+Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest` and `DiagResult` ends
+with an 8-byte **tag**:
 `HMAC(session_key, packet)` truncated, where `session_key = HMAC(key, "session" ||
 nonce)` is known only to the client (from the password) and the server. The token
 only routes packets; the tag proves the sender (cost: 0.4 µs per packet, 8 bytes).
@@ -161,13 +166,65 @@ buffering, for no gain with a native client and a public server.
   depth stays above target for 1 s, the oldest frame is dropped: one 2.7 ms skip and
   the latency is back to target, instead of up to +5 ms per side until the next
   overrun.
-* **Loss**: missing frames are concealed by repeating the last frame with a fast fade,
-  then playout continues. Late packets are discarded.
+* **Loss**: missing frames are concealed by replaying the last frame alternately
+  time-reversed and forward (so the waveform never jumps) with a smooth -6 dB/frame
+  fade, then playout continues. Late packets are discarded.
+* **Declicking**: any other discontinuity (resuming after concealment, dropped or
+  trimmed frames, resync, client lock miss) is smoothed by a 64-sample (~1.3 ms)
+  raised-cosine ramp (`dsp::Declicker`), which removes the "poc" heard on loss. It
+  adds no latency.
+* **Adaptive link** (`nmp_core::link`): on a congested or lossy link (Wi-Fi,
+  saturated uplink) a direction switches from PCM16 to **IMA ADPCM + 2 redundant
+  copies**: every packet carries its frame plus ADPCM copies of the 2 previous ones,
+  at the same packet rate and ~0.8x the PCM16 bytes. ADPCM has zero algorithmic
+  delay and each frame is self-contained. The receiver rebuilds a lost frame from
+  the next packet (`JitterBuffer::recover`, counted as `recovered`) if it arrives
+  before its playout time: no added buffering, so a 2-frame buffer recovers isolated
+  losses but not long stalls (Wi-Fi scans: only the jitter buffer helps there). The
+  **receiver** of each direction decides (it sees the losses): the client asks for
+  its downlink mode in `Ping`, the server for the uplink mode in `Pong`. Trigger:
+  RTT above its slowly tracked minimum by > 10 ms for 1 s (queues filling; a high
+  RTT due to distance never triggers, since ADPCM cannot help it), or ≥ 3 frames
+  lost or recovered in 2 s. Underruns do not count: they come from jitter (a WASAPI
+  sound card's 10 ms bursts cause them even on localhost), which copies cannot fix.
+  Back to PCM after 30 s clean; a relapse within 60 s doubles that hold (up
+  to 8 min) to avoid flapping. `NMP_CODEC_FIXED` keeps PCM16 everywhere.
+* **Measured quality**: RTT, RFC 3550 inter-arrival jitter, buffer depth, lost / late /
+  underrun / recovered counters and the link mode of each direction are shown per
+  musician in the web panel.
+
+### Latency diagnosis
+
+On demand from the client (GUI "Diagnose latency" button, or `nmp-client diagnose`),
+a ~5 s measurement while the session keeps playing splits the mouth-to-ear latency
+into stages, both directions, with plain-language findings (`nmp_core::diag`):
+
+| Stage | Measured by |
+|-------|-------------|
+| Sound card input / output | cpal callback timestamps (driver-reported), else the buffer size |
+| Client send | encode + sign + `send` time of each frame |
+| Musician's link (Ethernet/Wi-Fi) | ICMP RTT / 2 to the client's first router (`nmp-netprobe`) |
+| Internet up / down | min RTT / 2 + the queuing of that direction − both local links |
+| Server's link | ICMP RTT / 2 to the server's first router (helper thread, never the engine) |
+| Server jitter buffer + tick | average frame residency + wait for the next tick |
+| Server mix | average tick time |
+| Client jitter buffer | sampled depth |
+
+One-way delays cannot be measured without synchronised clocks, but their
+**variation** can: each `Pong` carries the server clock, and the excess of each
+direction's one-way delay over its minimum is that direction's queuing (the clock
+offset cancels out). The client pings at 20 Hz during the measurement; the server
+rate-limits its uplink adaptation to the normal 2 Hz. The first-hop probe needs no
+privileges (Windows IP Helper ICMP API; unprivileged ICMP sockets on Linux/macOS);
+behind a VPN whose tunnel is the default route it probes the physical router the
+tunnel runs over. In a Docker bridge network the server's first hop is the bridge.
+The client sends the complete report to the server (`DiagResult`), and the web panel
+shows the last one per musician; the analysis is built while serializing the
+snapshot, on the web side, never on the engine thread.
+
 * **Clock drift**: each sound card runs at its own rate (±100 ppm ≈ one frame every
   ~30 s). The server clock is the master; jitter buffers re-prime on underrun and
   discard frames on overrun. This is crude but bounded; see roadmap (resampling).
-* **Measured quality**: RTT, RFC 3550 inter-arrival jitter, buffer depth, lost / late /
-  underrun counters are shown per musician in the web panel.
 
 Practical advice for musicians: **Ethernet, not Wi-Fi** (Wi-Fi adds several ms of
 jitter), close uploads/streaming (bufferbloat), use an audio interface.
@@ -194,18 +251,23 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   0.45 ms but audibly dulled and aliased the sequence.) The same converter is the
   building block for future drift compensation.
 
-## 7. Codec: PCM now, Opus later
+## 7. Codec: PCM, ADPCM on bad links, Opus later
 
 | Codec           | Algorithmic delay | Bitrate             | CPU        |
 |-----------------|-------------------|---------------------|------------|
 | PCM16 (uplink, mono) | 0            | ~0.9 Mbit/s w/ headers | negligible |
 | PCM16 stereo (return mix) | 0       | ~1.6 Mbit/s w/ headers | negligible |
+| IMA ADPCM + 2 copies (bad links, codecs 3/4) | 0 | ~0.75 Mbit/s mono, ~1.3 Mbit/s stereo w/ headers | negligible |
 | Opus CELT 2.5 ms| +2.5 ms look-ahead| 64–128 kbit/s       | low        |
 
 PCM16 is the right start: zero delay, bit-exact (tests and latency probe rely on it),
-fine on fibre/cable. For ADSL or 4G uplinks, Opus becomes the better trade-off.
-Codecs sit behind the `AudioEncoder` / `AudioDecoder` traits and every packet carries
-a codec id, so Opus can be added without touching the engine or jitter buffer.
+fine on fibre/cable. ADPCM (4 bits/sample) is the degraded mode of the adaptive link
+(§6): it trades some hiss for bytes, which pay for loss recovery. For ADSL or 4G
+uplinks, Opus becomes the better trade-off (it needs 120-sample frames or Opus
+Custom for our 128-sample frames). Codecs sit behind the `AudioEncoder` /
+`AudioDecoder` traits (with optional redundant frames per payload) and every packet
+carries a codec id; all decoders are zero-sized, so switching codec never allocates
+on the audio thread.
 
 ## 8. Mixing and monitoring
 
@@ -302,7 +364,10 @@ higher latency anyway (encoding alone > 30 ms). Rules:
   the server secret (`<data>/secret.key`), so user names cannot be probed. Failed
   audio logins are limited to 10 per minute per IP. After joining, every client
   packet is **tagged** (§5): knowing the cleartext token is not enough to inject
-  audio, redirect the return mix or end someone's session. Audio is not encrypted
+  audio, redirect the return mix or end someone's session. `DiagRequest` is padded
+  to the size of the `DiagReport` it may trigger and `Pong` is smaller than `Ping`:
+  no reply is larger than its request. Diagnosis values are untrusted display data
+  (fixed-size integers; malformed reports are dropped). Audio is not encrypted
   (latency and CPU), and an authenticated musician could still point their own
   return mix at another address.
 * **Deployment**: the image is `scratch` (static server + static minimal ffmpeg, no

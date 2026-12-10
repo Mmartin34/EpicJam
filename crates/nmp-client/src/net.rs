@@ -5,28 +5,51 @@
 //! the continuous audio + ping traffic.
 
 use anyhow::{bail, Context, Result};
-use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
+use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth;
-use nmp_core::codec::{decoder_for, AudioDecoder, AudioEncoder, Pcm16, Pcm16Stereo};
+use nmp_core::diag::ServerDiag;
 use nmp_core::jitter::JitterBuffer;
+use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::protocol::{seal, with_default_port, Packet, RejectReason, MAX_PACKET_SIZE};
+use nmp_core::stats::JitterEstimator;
 use std::io::ErrorKind;
-use std::net::{ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-const PING_INTERVAL: Duration = Duration::from_millis(500);
+const PING_INTERVAL: Duration = Duration::from_millis(REPORT_INTERVAL_MS);
 const HELLO_RETRY: Duration = Duration::from_millis(250);
 /// Receive timeout so background threads can notice the shutdown flag.
 const POLL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Pong samples kept during a diagnosis (fixed capacity: the receive thread never
+/// allocates).
+pub const DIAG_MAX_PONGS: usize = 256;
+/// Smoothing of the send-time average per frame.
+const SEND_SMOOTHING: f32 = 0.01;
 
 /// Microseconds since process start (monotonic). Used for RTT and latency measurement.
 pub fn now_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// One ping exchange timestamped on both clocks (for per-direction queuing).
+#[derive(Debug, Clone, Copy)]
+pub struct PongSample {
+    pub client_tx_us: u64,
+    pub server_us: u64,
+    pub client_rx_us: u64,
+}
+
+/// What the receive thread collects for a running diagnosis.
+#[derive(Debug, Default)]
+pub struct DiagCollector {
+    pub active: AtomicBool,
+    pub pongs: Mutex<Vec<PongSample>>,
+    pub server: Mutex<Option<ServerDiag>>,
 }
 
 /// Live counters shared between threads.
@@ -40,6 +63,25 @@ pub struct NetStats {
     pub last_rx_us: AtomicU64,
     /// The server currently sends a stereo mix (else mono, duplicated on both sides).
     pub stereo: AtomicBool,
+    /// Uplink mode requested by the server (`LinkMode` wire value), used by the sender.
+    pub up_mode: AtomicU8,
+    /// Downlink mode this client asks for.
+    pub down_mode: AtomicU8,
+    /// RFC 3550 inter-arrival jitter of the downlink (µs).
+    pub rx_jitter_us: AtomicU32,
+    /// Average time to encode, sign and send one frame (µs).
+    pub send_us: AtomicU32,
+    pub diag: DiagCollector,
+}
+
+impl NetStats {
+    pub fn up_mode(&self) -> LinkMode {
+        LinkMode::from_wire(self.up_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn down_mode(&self) -> LinkMode {
+        LinkMode::from_wire(self.down_mode.load(Ordering::Relaxed))
+    }
 }
 
 /// An accepted session with the server.
@@ -176,6 +218,21 @@ impl Connection {
         Ok(self.socket.try_clone()?)
     }
 
+    /// IP address of the server (connected peer).
+    pub fn server_ip(&self) -> Option<IpAddr> {
+        self.socket.peer_addr().ok().map(|a| a.ip())
+    }
+
+    /// Sends signed session packets from another thread (diagnosis).
+    pub fn packet_sender(&self) -> Result<PacketSender> {
+        Ok(PacketSender {
+            socket: self.socket()?,
+            token: self.token,
+            session_key: self.session_key,
+            buf: Vec::with_capacity(MAX_PACKET_SIZE),
+        })
+    }
+
     /// Best-effort graceful leave.
     pub fn bye(&self) {
         let mut buf = Vec::new();
@@ -187,21 +244,41 @@ impl Connection {
     }
 }
 
+/// Signs and sends client session packets (`Ping`, `DiagRequest`, ...).
+pub struct PacketSender {
+    socket: UdpSocket,
+    pub token: u32,
+    session_key: auth::Key,
+    buf: Vec<u8>,
+}
+
+impl PacketSender {
+    pub fn send(&mut self, packet: &Packet<'_>) {
+        if packet.encode(&mut self.buf).is_ok() && seal(&mut self.buf, &self.session_key).is_ok() {
+            let _ = self.socket.send(&self.buf);
+        }
+    }
+}
+
 /// Encodes and sends audio frames. Owned by whoever produces frames (audio callback or probe).
 pub struct AudioSender {
     socket: UdpSocket,
     token: u32,
     session_key: auth::Key,
     seq: u32,
-    encoder: Box<dyn AudioEncoder>,
+    /// Frames are interleaved stereo.
+    stereo: bool,
+    /// PCM16, or ADPCM with redundant copies when the server asks for it.
+    encoder: LinkEncoder,
     payload: Vec<u8>,
     packet: Vec<u8>,
     stats: Arc<NetStats>,
+    send_us: f32,
 }
 
 impl AudioSender {
     /// `stereo`: frames are interleaved L/R (`2 * FRAME_SIZE` samples), sent as
-    /// `Pcm16Stereo` (2x uplink bandwidth).
+    /// stereo (2x uplink bandwidth).
     pub fn new(conn: &Connection, stats: Arc<NetStats>, stereo: bool) -> Result<Self> {
         let socket = conn.socket()?;
         // Never block the audio callback: if the OS send buffer is full, drop the frame.
@@ -211,26 +288,28 @@ impl AudioSender {
             token: conn.token,
             session_key: conn.session_key,
             seq: 0,
-            encoder: if stereo {
-                Box::new(Pcm16Stereo)
-            } else {
-                Box::new(Pcm16)
-            },
+            stereo,
+            encoder: LinkEncoder::new(FRAME_SIZE),
             payload: Vec::with_capacity(FRAME_SIZE * 4),
             packet: Vec::with_capacity(MAX_PACKET_SIZE),
             stats,
+            send_us: 0.0,
         })
     }
 
     /// Sends one frame (`FRAME_SIZE` samples, or `2 * FRAME_SIZE` interleaved in
-    /// stereo). Allocation-free.
+    /// stereo) in the uplink mode requested by the server. Allocation-free.
     pub fn send_frame(&mut self, frame: &[f32]) {
+        let start = Instant::now();
         self.payload.clear();
-        self.encoder.encode(frame, &mut self.payload);
+        let channels = if self.stereo { 2 } else { 1 };
+        let codec = self
+            .encoder
+            .encode(frame, channels, self.stats.up_mode(), &mut self.payload);
         let packet = Packet::Audio {
             token: self.token,
             seq: self.seq,
-            codec: self.encoder.id() as u8,
+            codec: codec as u8,
             payload: &self.payload,
         };
         if packet.encode(&mut self.packet).is_ok()
@@ -240,6 +319,11 @@ impl AudioSender {
             self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
         }
         self.seq = self.seq.wrapping_add(1);
+        let elapsed = start.elapsed().as_secs_f32() * 1e6;
+        self.send_us += (elapsed - self.send_us) * SEND_SMOOTHING;
+        self.stats
+            .send_us
+            .store(self.send_us as u32, Ordering::Relaxed);
     }
 }
 
@@ -248,6 +332,17 @@ pub trait FrameSink: Send + 'static {
     /// `samples` is one interleaved stereo frame (`2 * FRAME_SIZE`): mono mixes are
     /// duplicated on both sides, so sinks never care what the server sent.
     fn on_frame(&mut self, seq: u32, samples: &[f32]);
+    /// True if frame `seq` is missing and a redundant copy of it would be used.
+    fn needs(&mut self, seq: u32) -> bool {
+        let _ = seq;
+        false
+    }
+    /// A missing frame rebuilt from a redundant copy (only called if [`needs`]).
+    ///
+    /// [`needs`]: Self::needs
+    fn on_recovered(&mut self, seq: u32, samples: &[f32]) {
+        let _ = (seq, samples);
+    }
 }
 
 /// Normal playback: frames go to the jitter buffer read by the audio output callback.
@@ -257,9 +352,20 @@ impl FrameSink for Arc<Mutex<JitterBuffer>> {
             jb.push(seq, samples);
         }
     }
+
+    fn needs(&mut self, seq: u32) -> bool {
+        self.lock().is_ok_and(|jb| jb.needs(seq))
+    }
+
+    fn on_recovered(&mut self, seq: u32, samples: &[f32]) {
+        if let Ok(mut jb) = self.lock() {
+            jb.recover(seq, samples);
+        }
+    }
 }
 
-/// Spawns the receive thread: decodes mix packets into `sink`, handles Pong for RTT.
+/// Spawns the receive thread: decodes mix packets into `sink`, handles Pong for RTT
+/// and the link mode, and diagnosis replies.
 pub fn spawn_receiver<S: FrameSink>(
     conn: &Connection,
     mut sink: S,
@@ -275,9 +381,8 @@ pub fn spawn_receiver<S: FrameSink>(
             // Frames must reach the jitter buffer as soon as they arrive.
             crate::rt::promote_current_thread();
             let mut buf = [0u8; 2048];
-            let mut frame = vec![0.0f32; 2 * FRAME_SIZE];
-            let mut mono = vec![0.0f32; FRAME_SIZE];
-            let mut decoder: Box<dyn AudioDecoder> = Box::new(Pcm16);
+            let mut decoder = LinkDecoder::new(FRAME_SIZE);
+            let mut jitter = JitterEstimator::default();
             while !shutdown.load(Ordering::Relaxed) {
                 let len = match socket.recv(&mut buf) {
                     Ok(len) => len,
@@ -296,6 +401,7 @@ pub fn spawn_receiver<S: FrameSink>(
                         continue;
                     }
                 };
+                let now = now_us();
                 match Packet::decode(&buf[..len]) {
                     Ok(Packet::Audio {
                         token: t,
@@ -304,36 +410,63 @@ pub fn spawn_receiver<S: FrameSink>(
                         payload,
                     }) if t == token => {
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
-                        stats.last_rx_us.store(now_us(), Ordering::Relaxed);
-                        if decoder.id() as u8 != codec {
-                            match decoder_for(codec) {
-                                Ok(d) => decoder = d,
-                                Err(e) => {
-                                    debug!("{e}");
-                                    continue;
+                        stats.last_rx_us.store(now, Ordering::Relaxed);
+                        jitter.update(seq, now, FRAME_DURATION_US);
+                        stats
+                            .rx_jitter_us
+                            .store(jitter.jitter_us() as u32, Ordering::Relaxed);
+                        let frames = match decoder.frames(codec, payload) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                debug!("{e}");
+                                continue;
+                            }
+                        };
+                        match decoder.decode(payload, 0) {
+                            Ok(frame) => sink.on_frame(seq, frame),
+                            Err(e) => {
+                                debug!("{e}");
+                                continue;
+                            }
+                        }
+                        stats.stereo.store(decoder.stereo(), Ordering::Relaxed);
+                        for age in 1..frames {
+                            let s = seq.wrapping_sub(age as u32);
+                            if sink.needs(s) {
+                                if let Ok(frame) = decoder.decode(payload, age) {
+                                    sink.on_recovered(s, frame);
                                 }
                             }
                         }
-                        let stereo = decoder.channels() == 2;
-                        let ok = if stereo {
-                            decoder.decode(payload, &mut frame).is_ok()
-                        } else {
-                            let ok = decoder.decode(payload, &mut mono).is_ok();
-                            for (lr, &s) in frame.as_chunks_mut::<2>().0.iter_mut().zip(&mono) {
-                                *lr = [s, s];
-                            }
-                            ok
-                        };
-                        if ok {
-                            stats.stereo.store(stereo, Ordering::Relaxed);
-                            sink.on_frame(seq, &frame);
-                        }
                     }
-                    Ok(Packet::Pong { client_time_us }) => {
-                        let rtt = now_us().saturating_sub(client_time_us);
+                    Ok(Packet::Pong {
+                        client_time_us,
+                        server_time_us,
+                        up_mode,
+                    }) => {
+                        let rtt = now.saturating_sub(client_time_us);
                         stats
                             .rtt_us
                             .store(rtt.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+                        stats.up_mode.store(up_mode, Ordering::Relaxed);
+                        if stats.diag.active.load(Ordering::Relaxed) {
+                            if let Ok(mut pongs) = stats.diag.pongs.lock() {
+                                if pongs.len() < DIAG_MAX_PONGS {
+                                    pongs.push(PongSample {
+                                        client_tx_us: client_time_us,
+                                        server_us: server_time_us,
+                                        client_rx_us: now,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(Packet::DiagReport { report }) => {
+                        if let (Some(d), Ok(mut slot)) =
+                            (ServerDiag::decode(report), stats.diag.server.lock())
+                        {
+                            *slot = Some(d);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => debug!("invalid datagram: {e}"),
@@ -343,28 +476,31 @@ pub fn spawn_receiver<S: FrameSink>(
     Ok(handle)
 }
 
-/// Spawns the ping thread: measures RTT and reports it to the server for the web UI.
+/// Spawns the ping thread: measures RTT, reports it to the server for the web UI,
+/// and asks for the downlink mode decided from `loss_events` (cumulative loss events
+/// of the receiving side, see `JitterStats::loss_events`).
 pub fn spawn_pinger(
     conn: &Connection,
     stats: Arc<NetStats>,
     shutdown: Arc<AtomicBool>,
+    loss_events: impl Fn() -> u64 + Send + 'static,
 ) -> Result<JoinHandle<()>> {
-    let socket = conn.socket()?;
-    let token = conn.token;
-    let session_key = conn.session_key;
+    let mut sender = conn.packet_sender()?;
     let handle = std::thread::Builder::new()
         .name("nmp-net-ping".into())
         .spawn(move || {
-            let mut buf = Vec::new();
+            let mut adapter = LinkAdapter::default();
             while !shutdown.load(Ordering::Relaxed) {
+                let rtt = stats.rtt_us.load(Ordering::Relaxed);
+                let down = adapter.update((rtt > 0).then_some(rtt), loss_events());
+                stats.down_mode.store(down.to_wire(), Ordering::Relaxed);
                 let ping = Packet::Ping {
-                    token,
+                    token: sender.token,
                     client_time_us: now_us(),
-                    last_rtt_us: stats.rtt_us.load(Ordering::Relaxed),
+                    last_rtt_us: rtt,
+                    down_mode: down.to_wire(),
                 };
-                if ping.encode(&mut buf).is_ok() && seal(&mut buf, &session_key).is_ok() {
-                    let _ = socket.send(&buf);
-                }
+                sender.send(&ping);
                 std::thread::sleep(PING_INTERVAL);
             }
         })?;

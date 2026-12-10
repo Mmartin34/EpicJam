@@ -73,11 +73,14 @@ a server exposed to the internet and handling live audio needs.
 
 **Audio**
 * 48 kHz, 128-sample frames (2.67 ms), 16-bit PCM: no compression delay.
+* Adaptive link: a congested or lossy direction (Wi-Fi, saturated upload) switches
+  to ADPCM with redundant copies of the previous frames, still with no codec delay,
+  so isolated lost packets are rebuilt instead of concealed; back to PCM when clean.
 * Stereo return mix (or mono fold-down per musician to halve the bandwidth); stereo
   uplink option for keyboards and stereo effects.
 * Adaptive jitter buffers on both sides, with automatic latency trimming after bursts.
 * High-quality sample-rate conversion for devices stuck at 44.1 kHz (~0.5 ms).
-* Loss concealment, NAT rebinding, real-time thread priority, DSCP EF marking.
+* Click-free loss concealment, NAT rebinding, real-time thread priority, DSCP EF marking.
 
 **Rehearsal tools**
 * Metronome rendered into the mix (BPM, beats per bar, accent, level).
@@ -89,12 +92,16 @@ a server exposed to the internet and handling live audio needs.
 **Control room (web)**
 * Console-style mixer: one strip per musician (fader, peak meter, mute, pan, stereo,
   self-monitor, jitter buffer), sequence, click and master strips.
-* Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss).
+* Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
+  link mode of each direction) and the musicians' latency diagnoses.
 * Accounts with admin role, HTTPS, client downloads with build fingerprints.
 
 **Client**
 * Desktop window (egui) or command line; ASIO (Windows), PipeWire (Linux), CoreAudio.
 * Input/output meters, local monitoring, output level, test tone, latency probe.
+* **Latency diagnosis** on demand: where the milliseconds go, stage by stage, in both
+  directions (sound card, client, your Ethernet/Wi-Fi link, internet, server link,
+  server buffers), with plain-language advice.
 
 **Security**
 * Argon2id password hashing; challenge/response audio login (the password never
@@ -216,6 +223,7 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 2.67 ms) |
 | `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of adaptive |
 | `NMP_MONO_MIX` | off | send mono return mixes by default (half the downlink) |
+| `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
 | `NMP_MAX_CLIENTS` / `NMP_CLIENT_TIMEOUT_SECS` | `16` / `5` | capacity, silence before a musician is dropped |
 | `NMP_PUBLIC_AUDIO_ADDR` | page host + port | address shown to musicians (NAT, proxy, port remap) |
 | `NMP_TLS_CERT` / `NMP_TLS_KEY` / `NMP_TLS_HOSTNAMES` | self-signed | your certificate, or extra names in the self-signed one |
@@ -255,6 +263,12 @@ downloads, each with an **id** (first 8 hex digits of its SHA-256): the client s
 the same id at the top right of its window and with `nmp-client version` when it is
 exactly that build.
 
+**Link quality and diagnosis.** The Link quality table shows, per musician, the link
+mode of each direction (**PCM**, or **ADPCM+2** when the link is congested or lossy)
+and the frames **recovered** from redundant copies. When a musician runs a latency
+diagnosis from the client, its stage-by-stage breakdown and advice appear in the
+**Latency diagnosis** card.
+
 ### Behind a corporate proxy / TLS inspection (e.g. Zscaler)
 
 The image build downloads crates and packages, so it honours two optional variables,
@@ -286,7 +300,11 @@ In the window, enter the server, your user name and password (never saved), then
 **Connect**. Main controls: input gain, local monitor (prefer your interface's
 direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode,
 test tone, and the audio interface (driver, input, channel, **Stereo** to send two
-channels, buffer). Tiles show round trip, jitter buffer, device block and dropouts.
+channels, buffer). Tiles show round trip (with the link mode of each direction),
+jitter buffer, device block and dropouts. **Diagnose latency** measures for ~5 s,
+while you keep playing, and shows how many milliseconds each stage adds (sound card,
+your Ethernet/Wi-Fi link, internet, server link and buffers, both directions) and
+what to fix; the result also appears on the server's web panel.
 
 Command line:
 
@@ -296,6 +314,7 @@ export NMP_PASSWORD='...'                       # or --password (visible in shel
 nmp-client probe --server jam.example.com --user alice      # latency without a sound card
 nmp-client run --server jam.example.com --user alice \
   --input-device "Scarlett" --input-channel 0 --buffer 128  # play
+nmp-client diagnose --server jam.example.com --user alice   # same options as run: latency per stage
 nmp-client version                              # version, build time, id
 ```
 
@@ -350,9 +369,10 @@ cargo test --workspace          # unit tests + end-to-end engine tests over UDP 
 
 ```
 crates/
-  nmp-core/     pure building blocks: protocol, auth, codecs, jitter buffer, metronome, DSP, resampler
+  nmp-core/     pure building blocks: protocol, auth, codecs, adaptive link, jitter buffer, diagnosis model, metronome, DSP, resampler
+  nmp-netprobe/ first-hop (local link) RTT probe, shared by client and server
   nmp-server/   real-time engine, mixer, sequences, recorder, users/TLS, web control room (web/)
-  nmp-client/   audio I/O (ASIO, WASAPI, PipeWire, ALSA, CoreAudio), networking, desktop GUI, probe
+  nmp-client/   audio I/O (ASIO, WASAPI, PipeWire, ALSA, CoreAudio), networking, desktop GUI, probe, diagnosis
 docs/           architecture and images
 packaging/      Linux systemd unit, settings and installer; Windows setup (Inno Setup)
 scripts/        client and server packaging (bash)

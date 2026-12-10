@@ -26,6 +26,7 @@ use crate::control::{
     self, ControlCommand, ControlHandle, EngineControl, RecordSnapshot, SequenceSnapshot,
     ServerSnapshot,
 };
+use crate::lanprobe::LanProbe;
 use crate::mixer::Mixer;
 use crate::recorder::RecordTap;
 use crate::sequence::SequencePlayer;
@@ -33,10 +34,10 @@ use crate::session::ClientSession;
 use crate::users::AudioKeys;
 use nmp_core::audio::{frames_to_duration, FRAME_DURATION_MS, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth::{self, NONCE_LEN};
-use nmp_core::codec::{AudioEncoder, Pcm16, Pcm16Stereo};
+use nmp_core::diag::{LatencyReport, ServerDiag};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
-use nmp_core::protocol::{self, split_tag};
+use nmp_core::protocol::{self, session_token, split_tag};
 use nmp_core::protocol::{Packet, RejectReason, FLAG_SELF_MONITOR, MAX_PACKET_SIZE};
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
@@ -108,8 +109,9 @@ pub fn spawn(cfg: EngineConfig) -> io::Result<RunningEngine> {
     std::thread::Builder::new()
         .name("nmp-garbage".into())
         .spawn(move || for _ in trash {})?;
+    let lan_probe = LanProbe::spawn(shutdown.clone())?;
 
-    let engine = Engine::new(cfg, socket, engine_control, garbage);
+    let engine = Engine::new(cfg, socket, engine_control, garbage, lan_probe);
     let flag = shutdown.clone();
     let thread = std::thread::Builder::new()
         .name("nmp-audio-engine".into())
@@ -175,9 +177,15 @@ struct Engine {
     recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
     payload_buf: Vec<u8>,
+    /// Encoded `ServerDiag` (preallocated).
+    diag_buf: Vec<u8>,
     mix_time_us: f32,
     late_ticks: u64,
     last_snapshot: Instant,
+    /// When the next tick consumes the jitter buffers (µs since `started`).
+    next_tick_us: u64,
+    /// Server first-hop RTT, measured off-thread for diagnoses.
+    lan_probe: Arc<LanProbe>,
 }
 
 impl Engine {
@@ -186,6 +194,7 @@ impl Engine {
         socket: UdpSocket,
         control: EngineControl,
         garbage: Sender<Garbage>,
+        lan_probe: Arc<LanProbe>,
     ) -> Self {
         Self {
             users: cfg.users.clone(),
@@ -219,9 +228,12 @@ impl Engine {
             recv_buf: vec![0; 2048],
             send_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             payload_buf: Vec::with_capacity(FRAME_SIZE * 4),
+            diag_buf: Vec::with_capacity(ServerDiag::WIRE_LEN),
             mix_time_us: 0.0,
             late_ticks: 0,
             last_snapshot: Instant::now(),
+            next_tick_us: 0,
+            lan_probe,
         }
     }
 
@@ -239,6 +251,7 @@ impl Engine {
         let mut tick: u64 = 0;
         while !shutdown.load(Ordering::Relaxed) {
             let deadline = anchor + frames_to_duration(tick + 1);
+            self.next_tick_us = deadline.saturating_duration_since(self.started).as_micros() as u64;
             self.receive_until(deadline);
 
             let now = Instant::now();
@@ -317,15 +330,13 @@ impl Engine {
         self.recv_buf = buf;
     }
 
-    /// `Audio`, `Ping` or `Bye` of an established session. The tag is checked before
-    /// anything else, so the cleartext token alone can neither inject audio, follow a
-    /// "NAT rebinding" to another address, nor end the session.
+    /// `Audio`, `Ping`, `Bye`, `DiagRequest` or `DiagResult` of an established session.
+    /// The tag is checked before anything else, so the cleartext token alone can
+    /// neither inject audio, follow a "NAT rebinding" to another address, nor end the
+    /// session.
     fn on_session_packet(&mut self, packet: Packet<'_>, body: &[u8], tag: &[u8], from: SocketAddr) {
-        let token = match packet {
-            Packet::Audio { token, .. } | Packet::Ping { token, .. } | Packet::Bye { token } => {
-                token
-            }
-            _ => return,
+        let Some(token) = session_token(&packet) else {
+            return;
         };
         let Some(pos) = self.sessions.iter().position(|s| s.token == token) else {
             return;
@@ -334,13 +345,14 @@ impl Engine {
             debug!(%from, "dropping packet with a bad session tag");
             return;
         }
-        let arrival_us = self.started.elapsed().as_micros() as u64;
+        let now = Instant::now();
+        let arrival_us = now.saturating_duration_since(self.started).as_micros() as u64;
         let s = &mut self.sessions[pos];
         if s.addr != from {
             info!(client = s.id, old = %s.addr, new = %from, "client address changed (NAT rebinding)");
             s.addr = from;
         }
-        s.last_seen = Instant::now();
+        s.last_seen = now;
         match packet {
             Packet::Audio {
                 seq,
@@ -348,20 +360,44 @@ impl Engine {
                 payload,
                 ..
             } => {
-                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us) {
+                let tick_wait = self.next_tick_us.saturating_sub(arrival_us);
+                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us, tick_wait) {
                     debug!(client = s.id, "bad audio payload: {e}");
                 }
             }
             Packet::Ping {
                 client_time_us,
                 last_rtt_us,
+                down_mode,
                 ..
             } => {
                 if last_rtt_us > 0 {
                     s.rtt_us = Some(last_rtt_us);
                 }
-                self.send_to(&Packet::Pong { client_time_us }, from);
+                let up_mode = s.on_ping(down_mode, now).to_wire();
+                let pong = Packet::Pong {
+                    client_time_us,
+                    server_time_us: arrival_us,
+                    up_mode,
+                };
+                self.send_to(&pong, from);
             }
+            Packet::DiagRequest { start: true, .. } => {
+                s.diag_start();
+                self.lan_probe.request(from.ip());
+            }
+            Packet::DiagRequest { start: false, .. } => {
+                let diag = s.server_diag(self.lan_probe.result(), self.mix_time_us);
+                let mut report = std::mem::take(&mut self.diag_buf);
+                report.clear();
+                diag.encode(&mut report);
+                self.send_to(&Packet::DiagReport { report: &report }, from);
+                self.diag_buf = report;
+            }
+            Packet::DiagResult { report, .. } => match LatencyReport::decode(report) {
+                Some(r) => s.set_report(r),
+                None => debug!(client = s.id, "ignoring malformed diagnosis report"),
+            },
             Packet::Bye { .. } => {
                 let s = self.sessions.remove(pos);
                 info!(client = s.id, name = %s.name, "client left");
@@ -617,14 +653,8 @@ impl Engine {
                 s.stereo,
             );
             self.payload_buf.clear();
-            // Stateless codecs: picking one per listener costs nothing.
-            let codec = if s.stereo {
-                Pcm16Stereo.encode(mix, &mut self.payload_buf);
-                Pcm16Stereo.id()
-            } else {
-                Pcm16.encode(mix, &mut self.payload_buf);
-                Pcm16.id()
-            };
+            let channels = if s.stereo { 2 } else { 1 };
+            let codec = s.encode_mix(mix, channels, &mut self.payload_buf);
             let packet = Packet::Audio {
                 token: s.token,
                 seq: s.tx_seq,

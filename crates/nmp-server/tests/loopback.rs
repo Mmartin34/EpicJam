@@ -6,7 +6,9 @@
 
 use nmp_core::audio::{frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
-use nmp_core::codec::{decoder_for, AudioEncoder, Pcm16};
+use nmp_core::codec::{decoder_for, AudioEncoder, CodecId, Pcm16};
+use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
+use nmp_core::link::{LinkEncoder, LinkMode};
 use nmp_core::metronome::MetronomeSettings;
 use nmp_core::protocol::{seal, Packet, RejectReason};
 use nmp_server::config::EngineConfig;
@@ -111,6 +113,28 @@ impl FakeClient {
         .unwrap();
         seal(&mut buf, key).unwrap();
         self.socket.send(&buf).unwrap();
+    }
+
+    /// Sends any client packet, sealed with the session key.
+    fn send_packet(&self, packet: &Packet<'_>) {
+        let mut buf = Vec::new();
+        packet.encode(&mut buf).unwrap();
+        seal(&mut buf, &self.session_key).unwrap();
+        self.socket.send(&buf).unwrap();
+    }
+
+    /// Receives until `pick` accepts a datagram (the mix keeps flowing meanwhile).
+    fn recv_until<T>(&self, mut pick: impl FnMut(Packet<'_>) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rx = [0u8; 2048];
+        while Instant::now() < deadline {
+            if let Ok(n) = self.socket.recv(&mut rx) {
+                if let Some(v) = Packet::decode(&rx[..n]).ok().and_then(&mut pick) {
+                    return v;
+                }
+            }
+        }
+        panic!("expected datagram never came");
     }
 }
 
@@ -381,5 +405,113 @@ fn token_without_session_key_cannot_hijack_or_inject() {
         "attacker audio injected: {} dBFS",
         a.level_dbfs
     );
+    engine.stop();
+}
+
+#[test]
+fn adpcm_link_recovers_losses_and_diagnosis_reaches_the_panel() {
+    let engine = engine::spawn(EngineConfig {
+        snapshot_interval: Duration::from_millis(10),
+        ..config()
+    })
+    .unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+
+    // Uplink in the degraded mode, paced like a sound card; packet 20 is lost on the
+    // way and must be rebuilt from the copy carried by packet 21.
+    let mut enc = LinkEncoder::new(FRAME_SIZE);
+    let mut payload = Vec::new();
+    let start = Instant::now();
+    for seq in 0..40u32 {
+        payload.clear();
+        let codec = enc.encode(&[0.25; FRAME_SIZE], 1, LinkMode::DEGRADED, &mut payload);
+        if seq != 20 {
+            alice.send_packet(&Packet::Audio {
+                token: alice.token,
+                seq,
+                codec: codec as u8,
+                payload: &payload,
+            });
+        }
+        if let Some(wait) =
+            (start + frames_to_duration(seq as u64 + 1)).checked_duration_since(Instant::now())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+
+    // Asking for the degraded downlink: the next mixes come as ADPCM with copies.
+    alice.send_packet(&Packet::Ping {
+        token: alice.token,
+        client_time_us: 42,
+        last_rtt_us: 1_000,
+        down_mode: LinkMode::DEGRADED.to_wire(),
+    });
+    let server_time = alice.recv_until(|p| match p {
+        Packet::Pong {
+            client_time_us: 42,
+            server_time_us,
+            ..
+        } => Some(server_time_us),
+        _ => None,
+    });
+    assert!(server_time > 0, "pong carries the server clock");
+    let copies = alice.recv_until(|p| match p {
+        Packet::Audio { codec, payload, .. } if codec == CodecId::AdpcmStereo as u8 => {
+            let frames = decoder_for(codec).unwrap().frame_count(payload).unwrap();
+            (frames == 3).then_some(frames)
+        }
+        _ => None,
+    });
+    assert_eq!(copies, 3);
+
+    // Diagnosis: start, fetch the server figures, then publish the full report.
+    alice.send_packet(&Packet::DiagRequest {
+        token: alice.token,
+        start: true,
+    });
+    alice.send_packet(&Packet::DiagRequest {
+        token: alice.token,
+        start: false,
+    });
+    let server = alice.recv_until(|p| match p {
+        Packet::DiagReport { report } => ServerDiag::decode(report),
+        _ => None,
+    });
+    assert_eq!(server.down_mode, LinkMode::DEGRADED.to_wire() as u32);
+    assert!(server.jb_us != NA && server.tick_wait_us != NA);
+    let report = LatencyReport {
+        server,
+        client: ClientDiag {
+            rtt_min_us: 1_000,
+            ..ClientDiag::default()
+        },
+    };
+    let mut bytes = Vec::new();
+    report.encode(&mut bytes);
+    alice.send_packet(&Packet::DiagResult {
+        token: alice.token,
+        report: &bytes,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = engine.control.snapshot();
+        let c = &snap.clients[0];
+        if let Some(diag) = &c.diag {
+            assert_eq!(diag.report, report);
+            assert!(c.recovered >= 1, "lost uplink frame rebuilt from its copy");
+            assert_eq!(c.lost, 0);
+            assert_eq!(c.down_codec, "ADPCM+2");
+            let json = serde_json::to_value(&snap).unwrap();
+            assert!(json["clients"][0]["diag"]["analysis"]["stages"].is_array());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "diagnosis never reached the snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     engine.stop();
 }

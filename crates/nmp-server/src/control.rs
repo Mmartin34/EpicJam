@@ -9,6 +9,7 @@
 use crate::recorder::RecordTap;
 use crate::sequence::Sequence;
 use crate::users::AudioKeys;
+use nmp_core::diag::LatencyReport;
 use nmp_core::metronome::MetronomeSettings;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -158,8 +159,36 @@ pub struct ClientSnapshot {
     pub late: u64,
     pub underruns: u64,
     pub dropped: u64,
+    /// Missing uplink frames rebuilt from redundant copies (ADPCM link mode).
+    pub recovered: u64,
+    /// Link modes (see `nmp_core::link`): what the client sends, why, and what it gets.
+    pub up_codec: &'static str,
+    pub up_reason: &'static str,
+    pub down_codec: &'static str,
     /// Peak input level (dBFS) with decay, for meters.
     pub level_dbfs: f32,
+    /// Last latency diagnosis run by this musician's client.
+    pub diag: Option<DiagSnapshot>,
+}
+
+/// A client's latency diagnosis. Only the raw report is copied on the engine thread:
+/// the analysis (strings, vectors) is built while the web layer serializes it.
+#[derive(Debug, Clone, Copy)]
+pub struct DiagSnapshot {
+    pub report: LatencyReport,
+    /// Seconds since the client sent it.
+    pub age_s: f64,
+}
+
+impl Serialize for DiagSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("DiagSnapshot", 3)?;
+        s.serialize_field("age_s", &self.age_s)?;
+        s.serialize_field("analysis", &self.report.analyze())?;
+        s.serialize_field("report", &self.report)?;
+        s.end()
+    }
 }
 
 /// Error returned when the engine thread is gone.

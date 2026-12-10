@@ -6,6 +6,7 @@
 //! - `gui`:     desktop window (default).
 //! - `devices`: list audio devices.
 //! - `run`:     play with the band (capture instrument, play back the server mix).
+//! - `diagnose`: same as `run` for a few seconds, then print where the latency goes.
 //! - `probe`:   headless network/server latency measurement (no audio hardware needed).
 //! - `version`: version, build time and executable fingerprint.
 
@@ -16,6 +17,7 @@
 mod audio;
 mod build_info;
 mod console;
+mod diag;
 mod gui;
 mod net;
 mod probe;
@@ -33,6 +35,8 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Playing time before a `diagnose` measurement, so buffers reach their steady state.
+const DIAGNOSE_SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(name = "nmp-client", version, about = "EpicJam musician client")]
@@ -50,6 +54,9 @@ enum Command {
     Devices,
     /// Join a session and play.
     Run(RunArgs),
+    /// Join with the same options as `run`, measure for a few seconds and print the
+    /// latency of each stage (sound card, local link, internet, server...).
+    Diagnose(RunArgs),
     /// Measure network + server latency without audio hardware.
     Probe(ProbeArgs),
     /// Print version, build time and fingerprint (compare with the server's download page).
@@ -169,6 +176,18 @@ fn main() -> Result<()> {
         Command::Gui | Command::Version => unreachable!("handled above"),
         Command::Devices => audio::list_devices(),
         Command::Run(args) => run(args, shutdown),
+        Command::Diagnose(args) => {
+            let session = start_session(args)?;
+            std::thread::sleep(DIAGNOSE_SETTLE);
+            println!(
+                "Measuring for {} s (the session keeps playing)...",
+                diag::DURATION.as_secs()
+            );
+            let report = diag::run(session.diag_handle()?)?;
+            diag::print(&report);
+            drop(session);
+            Ok(())
+        }
         Command::Probe(args) => {
             let conn = Connection::connect(
                 &args.server,
@@ -188,7 +207,8 @@ fn main() -> Result<()> {
     }
 }
 
-fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
+/// Connects and starts audio + network threads (shared by `run` and `diagnose`).
+fn start_session(args: RunArgs) -> Result<Session> {
     let flags = if args.self_monitor {
         FLAG_SELF_MONITOR
     } else {
@@ -237,11 +257,13 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             }
         );
     }
-    println!(
-        "Connected as #{}. Press Ctrl+C to leave.",
-        session.client_id()
-    );
+    println!("Connected as #{}.", session.client_id());
+    Ok(session)
+}
 
+fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
+    let session = start_session(args)?;
+    println!("Press Ctrl+C to leave.");
     // Status line once per second; the real work happens in the audio/network threads.
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
@@ -252,9 +274,11 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             bail!("{e}. Session closed; reconnect to restart the audio.");
         }
         println!(
-            "RTT {:6.2} ms | {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} dropped {}",
+            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} recovered {} dropped {}",
             s.rtt_ms.unwrap_or(0.0),
             if s.stereo { "stereo" } else { "mono" },
+            s.up_codec,
+            s.down_codec,
             s.jb_depth,
             s.jb_target,
             s.jb_target_ms(),
@@ -262,6 +286,7 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             s.jitter.lost,
             s.jitter.late,
             s.jitter.underruns,
+            s.jitter.recovered,
             s.jitter.dropped
         );
     }

@@ -9,12 +9,18 @@ adds buffering, copying or a hop on the audio path.
 ## Workspace layout
 
 - `crates/nmp-core` — pure, I/O-free logic: `protocol` (wire format), `codec`
-  (`AudioEncoder`/`AudioDecoder` traits, PCM16), `jitter` (jitter buffer), `metronome`,
-  `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`. Global
+  (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames),
+  `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`), `diag`
+  (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
+  `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`. Global
   audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink and return mix each mono or stereo).
+- `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,
+  shared by client and server; blocking, so never call it from the engine or a callback
+  (the server runs it on `lanprobe`'s helper thread).
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
   `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
   `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
+  `lanprobe` (server first-hop probe thread, atomics only toward the engine),
   `users` (accounts, web sessions, server secret), `tls` (self-signed cert), `rt`
   (real-time thread priority, DSCP), `web` (axum routes + auth middleware; pages in
   `web/*.html`, scripts in `web/*.js`, shared `web/style.css`, embedded with
@@ -26,13 +32,15 @@ adds buffering, copying or a hop on the audio path.
 - Web security: no inline JavaScript or `on*=` attributes (the CSP forbids them: put
   code in `web/*.js` served under `/assets/`); insert user data with `textContent`;
   error responses must not leak paths or tool output (log details instead).
-- UDP security: client -> server `Audio`/`Ping`/`Bye` are sealed with
-  `protocol::seal` (session tag) and checked before use; the handshake stays
-  stateless (cookie nonce) and no reply may be larger than its request.
+- UDP security: client -> server `Audio`/`Ping`/`Bye`/`DiagRequest`/`DiagResult` are
+  sealed with `protocol::seal` (session tag) and checked before use; the handshake stays
+  stateless (cookie nonce) and no reply may be larger than its request (`Hello` and
+  `DiagRequest` are padded for that).
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
   trait), `audio` (cpal streams, `AudioControls` atomics shared with the UI), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
-  launched without arguments), `probe` (headless latency measurement), `main` (CLI).
+  launched without arguments), `probe` (headless latency measurement), `diag`
+  (on-demand latency diagnosis on a helper thread), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card
   `#14171c`, accent `#8b7cff`, ok/warn/bad `#3ecf8e`/`#f5a623`/`#ff5c5c`), defined in
@@ -79,8 +87,10 @@ Applies to the server engine tick, cpal callbacks, and anything they call:
   `ServerSnapshot`/`ClientSnapshot` if displayed), handle it in
   `Engine::apply_commands`, expose a route in `web.rs`, update `web/index.js`.
   The panel receives state only via the `/api/ws` WebSocket push: never add polling.
-- **New codec** (e.g. Opus): add a `CodecId`, implement `AudioEncoder`/`AudioDecoder`,
-  register it in `codec::decoder_for`. Engine and jitter buffer must not change.
+- **New codec** (e.g. Opus): add a `CodecId`, implement `AudioEncoder`/`AudioDecoder`
+  (decoders must stay zero-sized: `decoder_for` boxes them on the audio thread),
+  register it in `codec::decoder_for`, and offer it through `link::LinkMode`.
+  Engine and jitter buffer must not change.
 - **Protocol change**: add a `Kind` + `Packet` variant with encode/decode and a
   roundtrip test; bump `protocol::VERSION` for any incompatible change.
 - **New consumer of received audio** on the client: implement `net::FrameSink`.

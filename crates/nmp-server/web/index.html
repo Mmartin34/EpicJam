@@ -101,9 +101,14 @@
   <section class="card s12">
     <div class="label">Link quality</div>
     <table>
-      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th>Lost</th><th>Late</th><th>Underruns</th></tr></thead>
-      <tbody id="links"><tr><td colspan="8" class="empty">No musician connected.</td></tr></tbody>
+      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
+      <tbody id="links"><tr><td colspan="10" class="empty">No musician connected.</td></tr></tbody>
     </table>
+  </section>
+
+  <section class="card s12">
+    <div class="label">Latency diagnosis <span class="hint">run from the client: "Diagnose" button, or nmp-client diagnose</span></div>
+    <div class="diags" id="diag"><div class="empty">No diagnosis yet.</div></div>
   </section>
 </main>
 

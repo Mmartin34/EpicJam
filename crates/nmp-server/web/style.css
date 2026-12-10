@@ -66,6 +66,19 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
 tr:last-child td { border-bottom: 0; }
 .empty { color: var(--dim); padding: 18px 8px; }
 
+/* Latency diagnosis card */
+.diags { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); gap: 14px; }
+.diag { background: var(--card-2); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; min-width: 0; }
+.diag-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.diag-head .total { font-size: 22px; font-weight: 600; }
+.diag td { padding: 4px 6px; }
+.diag td.meter { width: 35%; }
+.diag .hbar { height: 6px; border-radius: 3px; background: var(--accent); min-width: 2px; }
+.diag tr.warn td { color: var(--warn); }
+.diag tr.warn .hbar { background: var(--warn); }
+.diag ul { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+.diag li { margin-top: 4px; }
+
 /* Mixer console, REAPER-like: vertical strips, dB-scaled faders and meters. */
 .console { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; align-items: stretch; }
 .strip { width: 108px; flex: 0 0 auto; background: var(--card-2); border: 1px solid var(--line); border-radius: 14px;

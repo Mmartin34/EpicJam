@@ -15,6 +15,7 @@ pub mod config;
 pub mod control;
 pub mod downloads;
 pub mod engine;
+pub mod lanprobe;
 pub mod mixer;
 pub mod recorder;
 pub mod rt;

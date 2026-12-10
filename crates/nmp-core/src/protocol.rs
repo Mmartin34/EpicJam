@@ -23,21 +23,32 @@
 //!   The password never travels. The nonce is a stateless server cookie, so the
 //!   server keeps no per-handshake state (nothing to flood), and `Hello` is padded to
 //!   [`HELLO_MIN_LEN`] so a spoofed one is never answered with more bytes than it has.
-//! - Every client -> server `Audio`, `Ping` and `Bye` ends with an [`auth::TAG_LEN`]
-//!   byte tag ([`auth::packet_tag`] under the session key): the token only routes,
-//!   the tag proves the sender. Server -> client packets carry no tag.
+//! - Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest` and `DiagResult`
+//!   ends with an [`auth::TAG_LEN`] byte tag ([`auth::packet_tag`] under the session
+//!   key): the token only routes, the tag proves the sender. Server -> client packets
+//!   carry no tag.
+//! - Link adaptation (see [`crate::link`]): the receiver of each direction picks the
+//!   mode it wants. The client asks for its downlink mode in `Ping`; the server
+//!   answers with the uplink mode in `Pong`, which also carries the server clock so
+//!   the client can measure the queuing of each direction separately.
+//! - Diagnosis (see [`crate::diag`]): `DiagRequest` starts a measurement or fetches
+//!   the server's figures (`DiagReport`); `DiagResult` hands the complete report
+//!   to the server for its web panel. `DiagRequest` is padded so the report is never
+//!   larger than the request.
 //!
 //! [`auth::TAG_LEN`]: crate::auth::TAG_LEN
 //! [`auth::packet_tag`]: crate::auth::packet_tag
 
 use crate::auth::{self, Key, MAC_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
+use crate::diag::ServerDiag;
 use std::fmt;
 
 /// Magic bytes identifying our datagrams.
 pub const MAGIC: [u8; 2] = *b"NM";
 /// Protocol version; bump on any incompatible change (v3: stereo return mix,
-/// v4: stereo uplink, stateless authenticated handshake, tagged client packets).
-pub const VERSION: u8 = 4;
+/// v4: stereo uplink, stateless authenticated handshake, tagged client packets,
+/// v5: adaptive ADPCM link modes, server clock in Pong, latency diagnosis).
+pub const VERSION: u8 = 5;
 /// Upper bound for a datagram, kept below a typical 1500-byte MTU to avoid IP fragmentation.
 pub const MAX_PACKET_SIZE: usize = 1400;
 /// Maximum length of a client display name, in bytes.
@@ -72,6 +83,9 @@ pub const FLAG_SELF_MONITOR: u8 = 0b0000_0001;
 pub const HELLO_MIN_LEN: usize = 64;
 
 const HEADER_LEN: usize = 4;
+/// Minimum `DiagRequest` size before its tag: never smaller than the `DiagReport`
+/// it may trigger (no amplification).
+pub const DIAG_REQUEST_LEN: usize = HEADER_LEN + ServerDiag::WIRE_LEN;
 
 /// Packet type discriminant (4th header byte).
 #[repr(u8)]
@@ -86,6 +100,9 @@ enum Kind {
     Bye = 7,
     Challenge = 8,
     Auth = 9,
+    DiagRequest = 10,
+    DiagReport = 11,
+    DiagResult = 12,
 }
 
 impl Kind {
@@ -100,6 +117,9 @@ impl Kind {
             7 => Self::Bye,
             8 => Self::Challenge,
             9 => Self::Auth,
+            10 => Self::DiagRequest,
+            11 => Self::DiagReport,
+            12 => Self::DiagResult,
             _ => return None,
         })
     }
@@ -149,16 +169,30 @@ pub enum Packet<'a> {
         codec: u8,
         payload: &'a [u8],
     },
-    /// Client -> server: RTT probe. Also reports the last measured RTT for monitoring.
+    /// Client -> server: RTT probe. Also reports the last measured RTT for monitoring
+    /// and the downlink mode the client wants (`LinkMode` wire value).
     Ping {
         token: u32,
         client_time_us: u64,
         last_rtt_us: u32,
+        down_mode: u8,
     },
-    /// Server -> client: echo of a ping.
-    Pong { client_time_us: u64 },
+    /// Server -> client: echo of a ping, with the server clock (µs since its start)
+    /// and the uplink mode the server wants.
+    Pong {
+        client_time_us: u64,
+        server_time_us: u64,
+        up_mode: u8,
+    },
     /// Client -> server: graceful leave.
     Bye { token: u32 },
+    /// Client -> server: `start` = begin a diagnosis (reset the server's counters),
+    /// otherwise = send me your figures (`DiagReport`). Padded to [`DIAG_REQUEST_LEN`].
+    DiagRequest { token: u32, start: bool },
+    /// Server -> client: encoded [`ServerDiag`].
+    DiagReport { report: &'a [u8] },
+    /// Client -> server: encoded [`crate::diag::LatencyReport`], shown in the web panel.
+    DiagResult { token: u32, report: &'a [u8] },
 }
 
 /// Errors returned by [`Packet::decode`].
@@ -235,19 +269,42 @@ impl<'a> Packet<'a> {
                 token,
                 client_time_us,
                 last_rtt_us,
+                down_mode,
             } => {
                 out.push(Kind::Ping as u8);
                 out.extend_from_slice(&token.to_le_bytes());
                 out.extend_from_slice(&client_time_us.to_le_bytes());
                 out.extend_from_slice(&last_rtt_us.to_le_bytes());
+                out.push(*down_mode);
             }
-            Packet::Pong { client_time_us } => {
+            Packet::Pong {
+                client_time_us,
+                server_time_us,
+                up_mode,
+            } => {
                 out.push(Kind::Pong as u8);
                 out.extend_from_slice(&client_time_us.to_le_bytes());
+                out.extend_from_slice(&server_time_us.to_le_bytes());
+                out.push(*up_mode);
             }
             Packet::Bye { token } => {
                 out.push(Kind::Bye as u8);
                 out.extend_from_slice(&token.to_le_bytes());
+            }
+            Packet::DiagRequest { token, start } => {
+                out.push(Kind::DiagRequest as u8);
+                out.extend_from_slice(&token.to_le_bytes());
+                out.push(u8::from(*start));
+                out.resize(out.len().max(DIAG_REQUEST_LEN), 0);
+            }
+            Packet::DiagReport { report } => {
+                out.push(Kind::DiagReport as u8);
+                out.extend_from_slice(report);
+            }
+            Packet::DiagResult { token, report } => {
+                out.push(Kind::DiagResult as u8);
+                out.extend_from_slice(&token.to_le_bytes());
+                out.extend_from_slice(report);
             }
             Packet::Challenge { salt, nonce } => {
                 out.push(Kind::Challenge as u8);
@@ -320,11 +377,28 @@ impl<'a> Packet<'a> {
                 token: r.u32()?,
                 client_time_us: r.u64()?,
                 last_rtt_us: r.u32()?,
+                down_mode: r.u8()?,
             },
             Kind::Pong => Packet::Pong {
                 client_time_us: r.u64()?,
+                server_time_us: r.u64()?,
+                up_mode: r.u8()?,
             },
             Kind::Bye => Packet::Bye { token: r.u32()? },
+            Kind::DiagRequest => {
+                if buf.len() < DIAG_REQUEST_LEN {
+                    return Err(ProtocolError::TooShort);
+                }
+                Packet::DiagRequest {
+                    token: r.u32()?,
+                    start: r.u8()? != 0,
+                }
+            }
+            Kind::DiagReport => Packet::DiagReport { report: r.rest() },
+            Kind::DiagResult => Packet::DiagResult {
+                token: r.u32()?,
+                report: r.rest(),
+            },
             Kind::Challenge => Packet::Challenge {
                 salt: r.array()?,
                 nonce: r.array()?,
@@ -340,11 +414,32 @@ impl<'a> Packet<'a> {
     }
 }
 
-/// True for the client packet kinds that carry a session tag (`Audio`, `Ping`, `Bye`).
+/// True for the client packet kinds that carry a session tag (`Audio`, `Ping`, `Bye`,
+/// `DiagRequest`, `DiagResult`).
 pub fn is_session_packet(datagram: &[u8]) -> bool {
-    datagram
-        .get(3)
-        .is_some_and(|&k| k == Kind::Audio as u8 || k == Kind::Ping as u8 || k == Kind::Bye as u8)
+    datagram.get(3).is_some_and(|&k| {
+        [
+            Kind::Audio,
+            Kind::Ping,
+            Kind::Bye,
+            Kind::DiagRequest,
+            Kind::DiagResult,
+        ]
+        .iter()
+        .any(|kind| *kind as u8 == k)
+    })
+}
+
+/// Session token of a client -> server session packet.
+pub fn session_token(packet: &Packet<'_>) -> Option<u32> {
+    match *packet {
+        Packet::Audio { token, .. }
+        | Packet::Ping { token, .. }
+        | Packet::Bye { token }
+        | Packet::DiagRequest { token, .. }
+        | Packet::DiagResult { token, .. } => Some(token),
+        _ => None,
+    }
 }
 
 /// Appends the session tag to an encoded client packet (see module docs).
@@ -461,9 +556,23 @@ mod tests {
             token: 7,
             client_time_us: 123_456_789,
             last_rtt_us: 15_000,
+            down_mode: 3,
         });
-        roundtrip(Packet::Pong { client_time_us: 99 });
+        roundtrip(Packet::Pong {
+            client_time_us: 99,
+            server_time_us: 1_000_001,
+            up_mode: 0,
+        });
         roundtrip(Packet::Bye { token: 7 });
+        roundtrip(Packet::DiagRequest {
+            token: 7,
+            start: true,
+        });
+        roundtrip(Packet::DiagReport { report: &[1; 52] });
+        roundtrip(Packet::DiagResult {
+            token: 7,
+            report: &[2; 136],
+        });
         roundtrip(Packet::Challenge {
             salt: [1; 16],
             nonce: [2; 16],
@@ -514,6 +623,45 @@ mod tests {
         assert_eq!(Packet::decode(packet), Ok(Packet::Bye { token: 5 }));
         assert!(auth::verify_tag(&key, packet, tag));
         assert!(split_tag(&buf[..6]).is_none());
+    }
+
+    #[test]
+    fn diag_and_pong_replies_are_never_larger_than_their_requests() {
+        let mut req = Vec::new();
+        Packet::DiagRequest {
+            token: 1,
+            start: false,
+        }
+        .encode(&mut req)
+        .unwrap();
+        let mut report = Vec::new();
+        ServerDiag::default().encode(&mut report);
+        let mut reply = Vec::new();
+        Packet::DiagReport { report: &report }
+            .encode(&mut reply)
+            .unwrap();
+        assert!(reply.len() <= req.len());
+        assert_eq!(Packet::decode(&req[..20]), Err(ProtocolError::TooShort));
+
+        let mut ping = Vec::new();
+        Packet::Ping {
+            token: 1,
+            client_time_us: 0,
+            last_rtt_us: 0,
+            down_mode: 0,
+        }
+        .encode(&mut ping)
+        .unwrap();
+        let mut pong = Vec::new();
+        Packet::Pong {
+            client_time_us: 0,
+            server_time_us: 0,
+            up_mode: 0,
+        }
+        .encode(&mut pong)
+        .unwrap();
+        assert!(pong.len() <= ping.len());
+        assert!(is_session_packet(&req) && !is_session_packet(&reply));
     }
 
     #[test]

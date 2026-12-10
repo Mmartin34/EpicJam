@@ -396,17 +396,20 @@ const fmtUptime = (s) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60
 function renderLinks(clients) {
   const tbody = $('links');
   if (!clients.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty">No musician connected.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="empty">No musician connected.</td></tr>';
     return;
   }
   tbody.replaceChildren(...clients.map((c) => {
     const tr = document.createElement('tr');
+    const degraded = c.up_codec !== 'PCM' || c.down_codec !== 'PCM';
     const cells = [
       [c.name, ''], [c.addr, ''],
       [c.rtt_ms == null ? '—' : `${c.rtt_ms.toFixed(1)} ms`, cls(c.rtt_ms ?? 0, 40, 80)],
       [`${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3)],
       [`${c.jb_depth}/${c.jb_target}`, ''],
+      [`${c.up_codec} / ${c.down_codec}`, degraded ? 'warn' : ''],
       [c.lost, cls(c.lost, 1, 50)], [c.late, cls(c.late, 1, 50)], [c.underruns, cls(c.underruns, 1, 50)],
+      [c.recovered, c.recovered ? 'warn' : ''],
     ];
     for (const [text, k] of cells) {
       const td = document.createElement('td');
@@ -414,8 +417,73 @@ function renderLinks(clients) {
       tr.appendChild(td);
     }
     tr.cells[0].style.color = hue(c.id);
+    if (c.up_reason) tr.cells[5].title = `uplink degraded: ${c.up_reason}`;
     return tr;
   }));
+}
+
+// ---------- Latency diagnosis (sent by the clients) ----------
+const fmtMs = (us) => (us == null ? '—' : `${(us / 1000).toFixed(1)} ms`);
+const fmtAge = (s) => (s < 60 ? `${Math.floor(s)} s ago` : `${Math.floor(s / 60)} min ago`);
+// Rebuilt only when a report changes (ages are patched in place), so text stays selectable.
+let diagKey = '';
+
+function diagBlock(c) {
+  const a = c.diag.analysis;
+  const box = document.createElement('div');
+  box.className = 'diag';
+  const head = document.createElement('div');
+  head.className = 'diag-head';
+  const name = document.createElement('b');
+  name.textContent = c.name; name.style.color = hue(c.id);
+  const total = document.createElement('span');
+  total.className = 'total num'; total.textContent = fmtMs(a.total_us);
+  total.title = 'Estimated mouth-to-ear latency through the server';
+  const info = document.createElement('span');
+  info.className = 'hint';
+  info.textContent = `${a.up_codec} ↑ / ${a.down_codec} ↓ · loss ${a.up_loss_pct.toFixed(1)} % ↑ ${a.down_loss_pct.toFixed(1)} % ↓`;
+  const age = document.createElement('span');
+  age.className = 'hint'; age.dataset.age = c.id; age.textContent = fmtAge(c.diag.age_s);
+  head.append(name, total, info, age);
+
+  const max = Math.max(1, ...a.stages.map((s) => s.us ?? 0));
+  const table = document.createElement('table');
+  for (const s of a.stages) {
+    const tr = table.insertRow();
+    tr.className = s.warn ? 'warn' : '';
+    const dir = tr.insertCell(); dir.textContent = s.path === 'up' ? '↑' : '↓';
+    dir.title = s.path === 'up' ? 'musician → server' : 'server → musician';
+    tr.insertCell().textContent = s.name;
+    const bar = document.createElement('div');
+    bar.className = 'hbar'; bar.style.width = `${((s.us ?? 0) / max) * 100}%`;
+    const meter = tr.insertCell(); meter.className = 'meter'; meter.appendChild(bar);
+    const v = tr.insertCell(); v.className = 'num'; v.textContent = fmtMs(s.us);
+  }
+  const list = document.createElement('ul');
+  for (const f of a.findings) {
+    const li = document.createElement('li'); li.textContent = f; list.appendChild(li);
+  }
+  box.append(head, table, list);
+  return box;
+}
+
+function renderDiag(clients) {
+  const done = clients.filter((c) => c.diag);
+  const key = JSON.stringify(done.map((c) => [c.id, c.name, c.diag.report]));
+  const box = $('diag');
+  if (key === diagKey) {
+    for (const c of done) {
+      const el = box.querySelector(`[data-age="${c.id}"]`);
+      if (el) el.textContent = fmtAge(c.diag.age_s);
+    }
+    return;
+  }
+  diagKey = key;
+  if (!done.length) {
+    box.innerHTML = '<div class="empty">No diagnosis yet.</div>';
+    return;
+  }
+  box.replaceChildren(...done.map(diagBlock));
 }
 
 function render(state) {
@@ -454,6 +522,7 @@ function render(state) {
   }
   $('console-empty').style.display = n ? 'none' : '';
   renderLinks(state.clients);
+  renderDiag(state.clients);
 }
 
 // Server push instead of polling: one long-lived connection, no request per update.

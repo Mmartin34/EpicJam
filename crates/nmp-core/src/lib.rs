@@ -5,7 +5,9 @@
 //! - [`auth`]: password key derivation and the UDP challenge/response.
 //! - [`protocol`]: binary UDP wire format (zero-copy decoding).
 //! - [`fingerprint`]: short SHA-256 identifier of a binary (client version check).
-//! - [`codec`]: audio payload encoders/decoders behind traits (PCM16 today, Opus later).
+//! - [`codec`]: audio payload encoders/decoders behind traits (PCM16, IMA ADPCM).
+//! - [`link`]: adaptive link quality (PCM16 or ADPCM + redundancy, decided by the receiver).
+//! - [`diag`]: latency diagnosis report (stages from sound card to sound card, findings).
 //! - [`jitter`]: sequence-indexed jitter buffer with loss concealment and drift control.
 //! - [`metronome`]: sample-accurate click generator.
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
@@ -17,9 +19,11 @@
 
 pub mod auth;
 pub mod codec;
+pub mod diag;
 pub mod dsp;
 pub mod fingerprint;
 pub mod jitter;
+pub mod link;
 pub mod metronome;
 pub mod protocol;
 pub mod resample;

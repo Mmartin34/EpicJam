@@ -43,6 +43,11 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_MONO_MIX")]
     pub mono_mix: bool,
 
+    /// Always use PCM16 in both directions. By default a link that shows queuing (RTT
+    /// rise) or loss switches to ADPCM with redundant copies until it is clean again.
+    #[arg(long, env = "NMP_CODEC_FIXED")]
+    pub codec_fixed: bool,
+
     /// Maximum number of simultaneous musicians.
     #[arg(long, env = "NMP_MAX_CLIENTS", default_value_t = 16)]
     pub max_clients: usize,
@@ -159,6 +164,7 @@ impl ServerArgs {
             jitter_target: self.jitter_frames,
             jitter_auto: !self.jitter_fixed,
             stereo_mix: !self.mono_mix,
+            adaptive_codec: !self.codec_fixed,
             max_clients: self.max_clients,
             client_timeout: Duration::from_secs(self.client_timeout_secs),
             ..EngineConfig::default()
@@ -182,6 +188,8 @@ pub struct EngineConfig {
     pub jitter_auto: bool,
     /// Default return mix of new clients: stereo (true) or mono fold-down.
     pub stereo_mix: bool,
+    /// Adaptive link modes (see `nmp_core::link`); `false` = PCM16 only.
+    pub adaptive_codec: bool,
     pub max_clients: usize,
     pub client_timeout: Duration,
     /// How often the engine publishes a snapshot for the web UI.
@@ -200,6 +208,7 @@ impl Default for EngineConfig {
             jitter_capacity: 64,
             jitter_auto: true,
             stereo_mix: true,
+            adaptive_codec: true,
             max_clients: 16,
             client_timeout: Duration::from_secs(5),
             snapshot_interval: Duration::from_millis(100),

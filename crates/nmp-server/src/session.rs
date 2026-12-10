@@ -1,19 +1,26 @@
 //! State of one connected musician on the server.
 
 use crate::config::EngineConfig;
-use crate::control::{ClientSnapshot, ClientUpdate};
+use crate::control::{ClientSnapshot, ClientUpdate, DiagSnapshot};
 use crate::mixer::pan_gains;
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE};
 use nmp_core::auth::Key;
-use nmp_core::codec::{decoder_for, AudioDecoder, CodecError};
+use nmp_core::codec::{CodecError, CodecId};
+use nmp_core::diag::{LatencyReport, ServerDiag, NA};
 use nmp_core::dsp::{peak, to_dbfs};
-use nmp_core::jitter::JitterBuffer;
+use nmp_core::jitter::{JitterBuffer, JitterStats};
+use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::stats::JitterEstimator;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Peak meter decay per frame (~ -20 dB/s at 375 frames/s).
 const PEAK_DECAY: f32 = 0.994;
+/// Smoothing of the diagnosis averages per frame (time constant ~0.5 s).
+const DIAG_SMOOTHING: f32 = 0.005;
+/// Minimum spacing of uplink adapter reports: the client pings faster during a
+/// diagnosis, which must not speed up the adaptation.
+const ADAPT_EVERY: Duration = Duration::from_millis(REPORT_INTERVAL_MS - 50);
 
 pub struct ClientSession {
     pub id: u16,
@@ -38,14 +45,27 @@ pub struct ClientSession {
     /// Frame pulled from the jitter buffer for the current tick, interleaved L/R
     /// (a mono uplink is duplicated on both sides, so the mixer has one code path).
     frame: Vec<f32>,
-    decoder: Box<dyn AudioDecoder>,
-    /// Decoded packet, interleaved stereo.
-    decode_buf: Vec<f32>,
-    /// Scratch for mono packets before duplication.
-    mono_buf: Vec<f32>,
+    /// Decodes any uplink codec (and its redundant copies) into interleaved stereo.
+    decoder: LinkDecoder,
+    /// Encodes the return mix in `down_mode`.
+    encoder: LinkEncoder,
     jitter: JitterBuffer,
     jitter_est: JitterEstimator,
     peak: f32,
+    /// Adaptive link modes allowed (`EngineConfig::adaptive_codec`).
+    adaptive: bool,
+    /// Decides the uplink mode from what this server receives.
+    up_adapter: LinkAdapter,
+    last_adapt: Option<Instant>,
+    /// Downlink mode requested by the client in its pings.
+    down_mode: LinkMode,
+    /// Running averages for the diagnosis (µs).
+    tick_wait_us: f32,
+    jb_us: f32,
+    /// Uplink counters when the client started its diagnosis.
+    diag_base: JitterStats,
+    /// Last diagnosis sent by the client, and when.
+    report: Option<(LatencyReport, Instant)>,
 }
 
 impl ClientSession {
@@ -73,13 +93,11 @@ impl ClientSession {
             rtt_us: None,
             tx_seq: 0,
             frame: vec![0.0; 2 * FRAME_SIZE],
-            decoder: decoder_for(nmp_core::codec::CodecId::Pcm16 as u8)
-                .expect("PCM16 always available"),
-            decode_buf: vec![0.0; 2 * FRAME_SIZE],
-            mono_buf: vec![0.0; FRAME_SIZE],
+            decoder: LinkDecoder::new(FRAME_SIZE),
+            encoder: LinkEncoder::new(FRAME_SIZE),
             jitter: {
                 let mut jb =
-                    JitterBuffer::new(2 * FRAME_SIZE, cfg.jitter_capacity, cfg.jitter_target);
+                    JitterBuffer::new(2 * FRAME_SIZE, 2, cfg.jitter_capacity, cfg.jitter_target);
                 jb.set_adaptive(
                     cfg.jitter_auto
                         .then_some((1, crate::config::AUTO_JITTER_MAX)),
@@ -88,44 +106,103 @@ impl ClientSession {
             },
             jitter_est: JitterEstimator::default(),
             peak: 0.0,
+            adaptive: cfg.adaptive_codec,
+            up_adapter: LinkAdapter::default(),
+            last_adapt: None,
+            down_mode: LinkMode::Pcm,
+            tick_wait_us: 0.0,
+            jb_us: 0.0,
+            diag_base: JitterStats::default(),
+            report: None,
         }
     }
 
-    /// Handles an incoming audio packet: decode and store in the jitter buffer.
+    /// Handles an incoming audio packet: decode it, and any redundant copy of a frame
+    /// still missing, into the jitter buffer. `tick_wait_us`: time until the next mix
+    /// tick consumes frames (diagnosis).
     pub fn on_audio(
         &mut self,
         seq: u32,
         codec: u8,
         payload: &[u8],
         arrival_us: u64,
+        tick_wait_us: u64,
     ) -> Result<(), CodecError> {
-        if self.decoder.id() as u8 != codec {
-            // The client switched codec: swap the decoder (rare, allowed to allocate).
-            self.decoder = decoder_for(codec)?;
-        }
-        if self.decoder.channels() == 2 {
-            self.decoder.decode(payload, &mut self.decode_buf)?;
-        } else {
-            self.decoder.decode(payload, &mut self.mono_buf)?;
-            for (lr, &s) in self
-                .decode_buf
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(&self.mono_buf)
-            {
-                *lr = [s, s];
+        let frames = self.decoder.frames(codec, payload)?;
+        let frame = self.decoder.decode(payload, 0)?;
+        self.jitter.push(seq, frame);
+        for age in 1..frames {
+            let s = seq.wrapping_sub(age as u32);
+            if self.jitter.needs(s) {
+                let frame = self.decoder.decode(payload, age)?;
+                self.jitter.recover(s, frame);
             }
         }
-        self.jitter.push(seq, &self.decode_buf);
         self.jitter_est.update(seq, arrival_us, FRAME_DURATION_US);
+        self.tick_wait_us += (tick_wait_us as f32 - self.tick_wait_us) * DIAG_SMOOTHING;
         Ok(())
     }
 
     /// Advances playout by one frame (called once per engine tick).
     pub fn pull_frame(&mut self) {
+        // The newest frame waits `depth - 1` ticks before being played.
+        let waiting = self.jitter.depth().saturating_sub(1) as f32 * FRAME_DURATION_US as f32;
+        self.jb_us += (waiting - self.jb_us) * DIAG_SMOOTHING;
         self.jitter.pop(&mut self.frame);
         self.peak = (self.peak * PEAK_DECAY).max(peak(&self.frame));
+    }
+
+    /// Handles a ping: records the downlink mode the client wants and, at most once
+    /// per report interval, updates the uplink decision. Returns the uplink mode to
+    /// request in the pong.
+    pub fn on_ping(&mut self, down_mode: u8, now: Instant) -> LinkMode {
+        if !self.adaptive {
+            return LinkMode::Pcm;
+        }
+        self.down_mode = LinkMode::from_wire(down_mode);
+        if self.last_adapt.is_none_or(|t| now - t >= ADAPT_EVERY) {
+            self.last_adapt = Some(now);
+            self.up_adapter
+                .update(self.rtt_us, self.jitter.stats().loss_events());
+        }
+        self.up_adapter.mode()
+    }
+
+    /// Encodes this tick's return mix (`channels` interleaved) in the downlink mode.
+    pub fn encode_mix(&mut self, mix: &[f32], channels: usize, out: &mut Vec<u8>) -> CodecId {
+        self.encoder.encode(mix, channels, self.down_mode, out)
+    }
+
+    /// Start of a client diagnosis: counters are reported relative to now.
+    pub fn diag_start(&mut self) {
+        self.diag_base = self.jitter.stats();
+    }
+
+    /// Server figures for the client's diagnosis (`lan` = first-hop RTT avg/max).
+    pub fn server_diag(&self, lan: (u32, u32), mix_us: f32) -> ServerDiag {
+        let now = self.jitter.stats();
+        let base = self.diag_base;
+        let delta = |a: u64, b: u64| a.saturating_sub(b).min(NA as u64 - 1) as u32;
+        ServerDiag {
+            lan_rtt_avg_us: lan.0,
+            lan_rtt_max_us: lan.1,
+            rx_jitter_us: self.jitter_est.jitter_us() as u32,
+            jb_us: self.jb_us as u32,
+            tick_wait_us: self.tick_wait_us as u32,
+            mix_us: mix_us as u32,
+            received: delta(now.received, base.received),
+            lost: delta(now.lost, base.lost),
+            late: delta(now.late, base.late),
+            underruns: delta(now.underruns, base.underruns),
+            recovered: delta(now.recovered, base.recovered),
+            up_mode: self.up_adapter.mode().to_wire() as u32,
+            down_mode: self.down_mode.to_wire() as u32,
+        }
+    }
+
+    /// Stores the complete diagnosis sent by the client (shown in the web panel).
+    pub fn set_report(&mut self, report: LatencyReport) {
+        self.report = Some((report, Instant::now()));
     }
 
     pub fn session_key(&self) -> &Key {
@@ -134,7 +211,7 @@ impl ClientSession {
 
     /// The client currently sends stereo.
     pub fn stereo_input(&self) -> bool {
-        self.decoder.channels() == 2
+        self.decoder.stereo()
     }
 
     /// Current frame for the mixer (interleaved L/R).
@@ -190,7 +267,15 @@ impl ClientSession {
             late: s.late,
             underruns: s.underruns,
             dropped: s.dropped,
+            recovered: s.recovered,
+            up_codec: self.up_adapter.mode().label(),
+            up_reason: self.up_adapter.reason().label(),
+            down_codec: self.down_mode.label(),
             level_dbfs: to_dbfs(self.peak),
+            diag: self.report.map(|(report, at)| DiagSnapshot {
+                report,
+                age_s: at.elapsed().as_secs_f64(),
+            }),
         }
     }
 }

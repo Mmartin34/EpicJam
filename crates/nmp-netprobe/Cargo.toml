@@ -1,0 +1,19 @@
+[package]
+name = "nmp-netprobe"
+description = "Network path probes shared by client and server: first-hop (local link) RTT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6.5"
+
+# ICMP through the IP Helper API: no raw socket, so no administrator rights needed.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+] }

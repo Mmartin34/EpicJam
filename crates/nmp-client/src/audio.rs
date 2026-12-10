@@ -23,6 +23,7 @@ use cpal::{
     BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
 };
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
+use nmp_core::dsp::Declicker;
 use nmp_core::jitter::JitterBuffer;
 use nmp_core::resample::{PullResampler, PushResampler};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -83,6 +84,10 @@ pub struct AudioControls {
     /// Samples per callback actually delivered by the driver (may differ from the request).
     input_block: AtomicU32,
     output_block: AtomicU32,
+    /// Driver-reported latency (µs, smoothed): capture -> input callback, and output
+    /// callback -> playback. 0 = the driver gives no timestamps.
+    input_latency_us: AtomicU32,
+    output_latency_us: AtomicU32,
     /// First fatal stream error reported by the driver (never touched by the audio
     /// callbacks themselves; only by cpal's error callback and the UI thread).
     stream_error: Mutex<Option<String>>,
@@ -99,6 +104,8 @@ impl AudioControls {
             output_peak: AtomicU32::new(0),
             input_block: AtomicU32::new(0),
             output_block: AtomicU32::new(0),
+            input_latency_us: AtomicU32::new(0),
+            output_latency_us: AtomicU32::new(0),
             stream_error: Mutex::new(None),
         };
         c.set_input_gain(input_gain);
@@ -168,6 +175,29 @@ impl AudioControls {
             self.output_block.load(Ordering::Relaxed),
         )
     }
+
+    /// Driver-reported (input, output) latency in µs; 0 = not reported.
+    pub fn device_latencies(&self) -> (u32, u32) {
+        (
+            self.input_latency_us.load(Ordering::Relaxed),
+            self.output_latency_us.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Smooths a driver latency measurement and publishes it (lock-free, callback-safe).
+fn publish_latency(avg: &mut f32, sample: Option<std::time::Duration>, out: &AtomicU32) {
+    const SMOOTHING: f32 = 0.05;
+    let Some(d) = sample else {
+        return;
+    };
+    let us = d.as_secs_f32() * 1e6;
+    *avg = if *avg == 0.0 {
+        us
+    } else {
+        *avg + (us - *avg) * SMOOTHING
+    };
+    out.store(*avg as u32, Ordering::Relaxed);
 }
 
 fn sanitize(g: f32, max: f32) -> f32 {
@@ -225,6 +255,13 @@ pub fn host_names() -> Vec<String> {
 /// Low-latency audio APIs, best first: ASIO (Windows), PipeWire (modern Linux, with
 /// a per-stream quantum and real-time scheduling), JACK.
 const LOW_LATENCY_HOSTS: [&str; 3] = [ASIO, "PipeWire", "JACK"];
+
+/// True for the hosts of [`LOW_LATENCY_HOSTS`] (latency diagnosis).
+pub fn is_low_latency_host(host: &str) -> bool {
+    LOW_LATENCY_HOSTS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
 
 /// The first low-latency host that is running and has devices, otherwise the platform
 /// default (WASAPI, ALSA, CoreAudio).
@@ -417,6 +454,8 @@ pub fn start(
             frame: vec![0.0; 2 * FRAME_SIZE],
             pos: FRAME_SIZE,
             monitor: monitor_rx,
+            declick: Declicker::new(2, Declicker::DEFAULT_FADE),
+            lock_missed: false,
         },
         resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
         channels: out_open,
@@ -582,9 +621,16 @@ where
     f32: FromSample<T>,
 {
     let errors = capture.controls.clone();
+    let mut latency = 0.0f32;
     let stream = device.build_input_stream(
         cfg,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            let ts = info.timestamp();
+            publish_latency(
+                &mut latency,
+                ts.callback.checked_duration_since(ts.capture),
+                &capture.controls.input_latency_us,
+            );
             let block = capture.begin_block();
             let mut peak = 0.0f32;
             let read = |frame: &[T], ch: usize| {
@@ -624,9 +670,16 @@ where
 {
     let channels = playout.channels;
     let errors = playout.controls.clone();
+    let mut latency = 0.0f32;
     let stream = device.build_output_stream(
         cfg,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let ts = info.timestamp();
+            publish_latency(
+                &mut latency,
+                ts.playback.checked_duration_since(ts.callback),
+                &playout.controls.output_latency_us,
+            );
             playout.source.trim_monitor_backlog(playout.monitor_backlog);
             let monitor_gain = load_f32(&playout.controls.monitor_gain);
             let output_gain = load_f32(&playout.controls.output_gain);
@@ -767,20 +820,31 @@ struct MixSource {
     frame: Vec<f32>,
     pos: usize,
     monitor: rtrb::Consumer<f32>,
+    /// Smooths the junction after a frame replaced because the lock was busy.
+    declick: Declicker,
+    lock_missed: bool,
 }
 
 impl MixSource {
     #[inline]
     fn next(&mut self, monitor_gain: f32) -> [f32; 2] {
         if self.pos == FRAME_SIZE {
-            // try_lock: if the network thread holds the lock right now, play a silent
-            // frame rather than block the real-time thread.
-            match self.jitter.try_lock() {
+            // try_lock: if the network thread holds the lock right now, conceal rather
+            // than block the real-time thread.
+            let popped = match self.jitter.try_lock() {
                 Ok(mut jb) => {
                     jb.pop(&mut self.frame);
+                    true
                 }
-                Err(_) => self.frame.fill(0.0),
+                Err(_) => false,
+            };
+            if popped {
+                self.declick.process(&mut self.frame, self.lock_missed);
+            } else {
+                self.conceal_reversed();
+                self.declick.process(&mut self.frame, false);
             }
+            self.lock_missed = !popped;
             self.pos = 0;
         }
         let mut s = [self.frame[2 * self.pos], self.frame[2 * self.pos + 1]];
@@ -791,6 +855,22 @@ impl MixSource {
             }
         }
         s
+    }
+
+    /// Replays the previous frame time-reversed (it starts where that frame ended,
+    /// so no jump) fading to silence, in place: a silent frame would click.
+    fn conceal_reversed(&mut self) {
+        let n = FRAME_SIZE;
+        for i in 0..n / 2 {
+            let j = n - 1 - i;
+            self.frame.swap(2 * i, 2 * j);
+            self.frame.swap(2 * i + 1, 2 * j + 1);
+        }
+        for (i, s) in self.frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let g = 1.0 - i as f32 / n as f32;
+            s[0] *= g;
+            s[1] *= g;
+        }
     }
 
     /// Input and output devices may run on different clocks: never let the
