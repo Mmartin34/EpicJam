@@ -37,13 +37,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # PowerShell only: no dependency on unzip/cygpath being present in the runner image.
+      # SDK 2.3.5+ needs its root on the include path (see ci.yml).
       - name: Prepare ASIO SDK and libclang
-        shell: bash
+        shell: pwsh
         run: |
-          curl -fsSL -A "Mozilla/5.0" -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
-          unzip -q "$RUNNER_TEMP/asiosdk.zip" -d "$RUNNER_TEMP"
-          echo "CPAL_ASIO_DIR=$(cygpath -w "$RUNNER_TEMP/ASIOSDK")" >> "$GITHUB_ENV"
-          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          for ($i = 1; $i -le 3; $i++) {
+            try { Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip -UserAgent 'Mozilla/5.0'; break }
+            catch { if ($i -eq 3) { throw }; Start-Sleep -Seconds (10 * $i) }
+          }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $sdk = Join-Path $env:RUNNER_TEMP 'ASIOSDK'
+          if (-not (Test-Path (Join-Path $sdk 'common'))) { throw "ASIO SDK not found in $sdk" }
+          $inc = '-I' + ($sdk -replace '\\', '/')
+          @("CPAL_ASIO_DIR=$sdk", 'LIBCLANG_PATH=C:\Program Files\LLVM\bin',
+            "CXXFLAGS=$inc", "BINDGEN_EXTRA_CLANG_ARGS=$inc") |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - run: bash scripts/package-client.sh
         shell: bash
       - uses: actions/upload-artifact@v4
