@@ -39,7 +39,10 @@ case "$(uname -s)" in
       *' '*) echo "warning: the ASIO SDK path contains spaces ($asio_root); set CPAL_ASIO_DIR to a path without spaces if the build cannot find asiolist.h" >&2 ;;
     esac
     export CXXFLAGS="${CXXFLAGS:-} -I$asio_root"
-    export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:-} -I$asio_root"
+    # bindgen parses the MSVC headers with the installed LLVM, which may be older than
+    # what a newer MSVC STL requires (error STL1000); bindgen only reads declarations,
+    # the C++ helper itself is still compiled by MSVC.
+    export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:-} -I$asio_root -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     ;;
   *) os=other ;;
 esac
