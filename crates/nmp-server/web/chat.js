@@ -6,7 +6,9 @@
 // Nothing here goes near the audio engine. What it can still affect is the
 // musician's own uplink and Wi-Fi, shared with the audio client, so:
 // - video is opt-in and small (240x180, 15 fps), capped per viewer and in total;
-// - it pauses by itself while this user's audio link is degraded (ADPCM mode);
+// - it pauses by itself while this user's audio link is degraded (ADPCM mode),
+//   unless "Keep camera on" is ticked; a camera stopped by the system (unplugged,
+//   taken by another app, sleep) is reopened while the user wants it on;
 // - the chat microphone is off by default.
 // User-provided text (names, messages) is inserted with textContent only.
 (() => {
@@ -26,9 +28,22 @@
   const peers = new Map(); // peer id -> { user, pc, polite, cam, mic, stream, senders, ... }
   const local = new MediaStream();
   const tracks = { video: null, audio: null }; // what this browser sends
+  // What the user switched on: a track that ends by itself (device unplugged, driver
+  // reset, camera taken by another app, laptop sleep) is reopened while wanted.
+  const wanted = { video: false, audio: false };
+  const retryTimers = { video: 0, audio: 0 };
+  const RETRY_MS = 3000;
   let paused = false; // my audio link is degraded: video stopped
   let audioOnly = []; // musicians playing without a browser on the wall
   let kbps = MAX_KBPS;
+
+  const store = {
+    get: (k) => { try { return localStorage.getItem(`epicjam.${k}`) || ''; } catch { return ''; } },
+    set: (k, v) => { try { localStorage.setItem(`epicjam.${k}`, v); } catch { /* private mode */ } },
+  };
+  // Chosen devices ('' = browser default) and the "keep camera on" choice, per browser.
+  const deviceIds = { video: store.get('camera'), audio: store.get('mic') };
+  let keepCam = store.get('keepcam') === '1';
 
   const canCapture = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   // Same colour as the musician's mixer strip (index.js colours by client id) when the
@@ -112,21 +127,50 @@
   }
 
   // ---------- Local camera / microphone ----------
+  const KIND_LABEL = { video: 'Camera', audio: 'Microphone' };
+  function constraints(kind) {
+    const id = deviceIds[kind];
+    const base = kind === 'video' ? VIDEO : AUDIO;
+    return { [kind]: id ? { ...base, deviceId: { exact: id } } : base };
+  }
+
+  // Switches a track on (or reopens it on another device) or off.
   async function setLocal(kind, on) {
+    wanted[kind] = on;
+    clearTimeout(retryTimers[kind]);
     const old = tracks[kind];
     if (!on) {
-      if (old) { old.stop(); local.removeTrack(old); }
+      if (old) { old.onended = null; old.stop(); local.removeTrack(old); }
       tracks[kind] = null;
       for (const p of peers.values()) if (p.senders[kind]) p.senders[kind].replaceTrack(null).catch(() => {});
     } else {
       let track;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia(kind === 'video' ? { video: VIDEO } : { audio: AUDIO });
+        let stream;
+        try { stream = await navigator.mediaDevices.getUserMedia(constraints(kind)); }
+        catch (e) {
+          // The saved device is gone (unplugged): fall back to the default one.
+          if (!deviceIds[kind] || e.name !== 'OverconstrainedError') throw e;
+          deviceIds[kind] = '';
+          stream = await navigator.mediaDevices.getUserMedia(constraints(kind));
+        }
         track = kind === 'video' ? stream.getVideoTracks()[0] : stream.getAudioTracks()[0];
       } catch (e) {
-        $('wall-hint').textContent = `${kind === 'video' ? 'Camera' : 'Microphone'} unavailable: ${e.message || e.name}`;
+        $('wall-hint').textContent = `${KIND_LABEL[kind]} unavailable: ${e.message || e.name}`;
+        if (old && old.readyState === 'live') { /* keep the device that still works */ }
+        else if (old) scheduleRetry(kind); // it stopped by itself: keep trying while wanted
+        else wanted[kind] = false;
+        renderButtons();
+        refreshDevices();
         return;
       }
+      if (!wanted[kind]) { track.stop(); return; } // switched off while opening
+      if (old) { old.onended = null; old.stop(); local.removeTrack(old); }
+      track.onended = () => {
+        if (tracks[kind] !== track) return;
+        $('wall-hint').textContent = `${KIND_LABEL[kind]} stopped by the system: reopening…`;
+        scheduleRetry(kind);
+      };
       tracks[kind] = track;
       local.addTrack(track);
       for (const p of peers.values()) {
@@ -134,11 +178,37 @@
         else p.senders[kind] = p.pc.addTrack(track, local);
       }
       applyLimits();
+      refreshDevices();
     }
-    $('cam-btn').classList.toggle('on', !!tracks.video);
-    $('mic-btn').classList.toggle('on', !!tracks.audio);
+    renderButtons();
     announce();
     renderWall();
+  }
+
+  function scheduleRetry(kind) {
+    clearTimeout(retryTimers[kind]);
+    retryTimers[kind] = setTimeout(() => { if (wanted[kind]) setLocal(kind, true); }, RETRY_MS);
+  }
+
+  function renderButtons() {
+    $('cam-btn').classList.toggle('on', wanted.video);
+    $('mic-btn').classList.toggle('on', wanted.audio);
+  }
+
+  // Device lists: labels are only visible once the user allowed a capture.
+  async function refreshDevices() {
+    if (!canCapture || !navigator.mediaDevices.enumerateDevices) return;
+    let devices = [];
+    try { devices = await navigator.mediaDevices.enumerateDevices(); } catch { return; }
+    for (const [kind, sel, input] of [['video', 'cam-device', 'videoinput'], ['audio', 'mic-device', 'audioinput']]) {
+      const list = devices.filter((d) => d.kind === input && d.deviceId && d.deviceId !== 'default');
+      const opts = [Object.assign(document.createElement('option'), { value: '', textContent: `Default ${KIND_LABEL[kind].toLowerCase()}` })];
+      list.forEach((d, i) => opts.push(Object.assign(document.createElement('option'), {
+        value: d.deviceId, textContent: d.label || `${KIND_LABEL[kind]} ${i + 1}`,
+      })));
+      $(sel).replaceChildren(...opts);
+      $(sel).value = list.some((d) => d.deviceId === deviceIds[kind]) ? deviceIds[kind] : '';
+    }
   }
 
   // ---------- Wall ----------
@@ -208,7 +278,8 @@
     const hint = $('wall-hint');
     if (!canCapture) { hint.textContent = 'camera and mic need HTTPS'; return; }
     const cams = (tracks.video ? 1 : 0) + [...peers.values()].filter((p) => p.cam).length;
-    if (paused && tracks.video) hint.textContent = 'video paused while your audio link is degraded';
+    if (wanted.video && (!tracks.video || tracks.video.readyState !== 'live')) hint.textContent = 'camera stopped by the system: reopening…';
+    else if (paused && tracks.video) hint.textContent = 'video paused while your audio link is degraded (see "Keep camera on")';
     else if (cams > MESH_WARN) hint.textContent = `${cams} cameras: heavy for a peer-to-peer wall`;
     else if (tracks.video) hint.textContent = `video ≤ ${kbps} kbit/s per viewer`;
     else hint.textContent = 'peer-to-peer, never through the audio';
@@ -310,7 +381,8 @@
       renderWall();
     }
     if (me) {
-      const degraded = clients.some((c) => c.name === me.user && (c.up_codec !== 'PCM' || c.down_codec !== 'PCM'));
+      // "Keep camera on": the user prefers a steady picture to protecting a weak link.
+      const degraded = !keepCam && clients.some((c) => c.name === me.user && (c.up_codec !== 'PCM' || c.down_codec !== 'PCM'));
       if (degraded !== paused) { paused = degraded; applyLimits(); announce(); renderWall(); }
     }
     const onWall = new Set([...peers.values()].map((p) => p.user));
@@ -342,8 +414,24 @@
 
   $('cam-btn').disabled = !canCapture;
   $('mic-btn').disabled = !canCapture;
-  $('cam-btn').addEventListener('click', () => setLocal('video', !tracks.video));
-  $('mic-btn').addEventListener('click', () => setLocal('audio', !tracks.audio));
+  $('cam-btn').addEventListener('click', () => setLocal('video', !wanted.video));
+  $('mic-btn').addEventListener('click', () => setLocal('audio', !wanted.audio));
+  for (const [kind, sel, key] of [['video', 'cam-device', 'camera'], ['audio', 'mic-device', 'mic']]) {
+    $(sel).disabled = !canCapture;
+    $(sel).addEventListener('change', () => {
+      deviceIds[kind] = $(sel).value;
+      store.set(key, deviceIds[kind]);
+      if (wanted[kind]) setLocal(kind, true); // switch the live track to the new device
+    });
+  }
+  $('cam-keep').checked = keepCam;
+  $('cam-keep').addEventListener('change', () => {
+    keepCam = $('cam-keep').checked;
+    store.set('keepcam', keepCam ? '1' : '');
+    if (keepCam && paused) { paused = false; applyLimits(); announce(); renderWall(); }
+  });
+  if (canCapture && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
+  refreshDevices();
   $('chat-send').addEventListener('click', say);
   $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') say(); });
   // Browsers may block autoplay with sound until the first interaction.

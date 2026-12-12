@@ -2,7 +2,7 @@
 
 use crate::config::EngineConfig;
 use crate::control::{ClientSnapshot, ClientUpdate, DiagSnapshot};
-use crate::mixer::pan_gains;
+use crate::mixer::{pan_gains, split_gains, stereo_gains, Gains};
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE};
 use nmp_core::auth::Key;
 use nmp_core::codec::{CodecError, CodecId};
@@ -10,6 +10,11 @@ use nmp_core::diag::{LatencyReport, ServerDiag, NA};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::jitter::{JitterBuffer, JitterStats};
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
+use nmp_core::loudness::{self, LoudnessMeter};
+use nmp_core::protocol::{
+    gain_from_wire, gain_to_wire, Packet, SoundcheckInfo, FLAG_MONO_MIX, FLAG_SELF_MONITOR,
+    FLAG_SPLIT_TRACKS, GAIN_UNCHANGED, PING_LOCAL_CLICK, PING_MONO_MIX, SOUNDCHECK_DONE,
+};
 use nmp_core::stats::JitterEstimator;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -36,8 +41,27 @@ pub struct ClientSession {
     session_key: Key,
     /// Position in the stereo mix (-1 left .. +1 right).
     pub pan: f32,
-    /// Receives the stereo mix (2x downlink bandwidth) rather than the mono fold-down.
+    /// Receives the stereo mix (2x downlink bandwidth) rather than the mono fold-down:
+    /// the client's choice (`FLAG_MONO_MIX` at join, then `PING_MONO_MIX`).
     pub stereo: bool,
+    /// The uplink carries two independent mono tracks (left and right inputs).
+    split: bool,
+    /// Track 2 of a split uplink (track 1 uses `gain`, `muted`, `pan`).
+    pub gain_2: f32,
+    pub muted_2: bool,
+    pub pan_2: f32,
+    /// Input gain of each track as reported by the client (dB): the console's GAIN
+    /// knobs. The client applies it before sending, so it is not applied here.
+    pub input_gain_db: [f32; 2],
+    /// GAIN change waiting for the client's acknowledgement: (seq, wire gains).
+    gain_cmd: Option<(u8, [i16; 2])>,
+    gain_seq: u8,
+    /// Soundcheck: loudness of each track while it runs, then its results.
+    meters: [LoudnessMeter; 2],
+    pub soundcheck: Option<SoundcheckInfo>,
+    /// The client plays a latency-compensated local click (`PING_LOCAL_CLICK`): the
+    /// server leaves its metronome out of this mix and sends it `ClickInfo`.
+    pub local_click: bool,
     /// Last RTT reported by the client.
     pub rtt_us: Option<u32>,
     /// Sequence number of the next mix packet sent to this client.
@@ -51,7 +75,9 @@ pub struct ClientSession {
     encoder: LinkEncoder,
     jitter: JitterBuffer,
     jitter_est: JitterEstimator,
+    /// Peak meters: whole source (or track 1 when split), and track 2.
     peak: f32,
+    peak_2: f32,
     /// Adaptive link modes allowed (`EngineConfig::adaptive_codec`).
     adaptive: bool,
     /// Decides the uplink mode from what this server receives.
@@ -69,12 +95,13 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    /// `flags`: the `Hello`/`Auth` flags (`FLAG_SELF_MONITOR`, `FLAG_SPLIT_TRACKS`).
     pub fn new(
         id: u16,
         token: u32,
         addr: SocketAddr,
         name: &str,
-        self_monitor: bool,
+        flags: u8,
         session_key: Key,
         cfg: &EngineConfig,
     ) -> Self {
@@ -86,10 +113,20 @@ impl ClientSession {
             last_seen: Instant::now(),
             gain: 1.0,
             muted: false,
-            self_monitor,
+            self_monitor: flags & FLAG_SELF_MONITOR != 0,
             session_key,
             pan: 0.0,
-            stereo: cfg.stereo_mix,
+            stereo: flags & FLAG_MONO_MIX == 0,
+            split: flags & FLAG_SPLIT_TRACKS != 0,
+            gain_2: 1.0,
+            muted_2: false,
+            pan_2: 0.0,
+            input_gain_db: [0.0; 2],
+            gain_cmd: None,
+            gain_seq: 0,
+            meters: [LoudnessMeter::default(); 2],
+            soundcheck: None,
+            local_click: false,
             rtt_us: None,
             tx_seq: 0,
             frame: vec![0.0; 2 * FRAME_SIZE],
@@ -106,6 +143,7 @@ impl ClientSession {
             },
             jitter_est: JitterEstimator::default(),
             peak: 0.0,
+            peak_2: 0.0,
             adaptive: cfg.adaptive_codec,
             up_adapter: LinkAdapter::default(),
             last_adapt: None,
@@ -149,13 +187,107 @@ impl ClientSession {
         let waiting = self.jitter.depth().saturating_sub(1) as f32 * FRAME_DURATION_US as f32;
         self.jb_us += (waiting - self.jb_us) * DIAG_SMOOTHING;
         self.jitter.pop(&mut self.frame);
-        self.peak = (self.peak * PEAK_DECAY).max(peak(&self.frame));
+        if self.split {
+            let (l, r) = self
+                .frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold((0.0f32, 0.0f32), |(l, r), s| {
+                    (l.max(s[0].abs()), r.max(s[1].abs()))
+                });
+            self.peak = (self.peak * PEAK_DECAY).max(l);
+            self.peak_2 = (self.peak_2 * PEAK_DECAY).max(r);
+        } else {
+            self.peak = (self.peak * PEAK_DECAY).max(peak(&self.frame));
+        }
     }
 
-    /// Handles a ping: records the downlink mode the client wants and, at most once
+    /// Soundcheck: feeds this tick's frame to the loudness meters (one per track; a
+    /// mono or stereo source is measured on its mid signal).
+    pub fn measure_soundcheck(&mut self) {
+        let pairs = self.frame.as_chunks::<2>().0;
+        if self.split {
+            self.meters[0].feed(pairs.iter().map(|s| s[0]));
+            self.meters[1].feed(pairs.iter().map(|s| s[1]));
+        } else {
+            self.meters[0].feed(pairs.iter().map(|s| 0.5 * (s[0] + s[1])));
+        }
+    }
+
+    pub fn start_soundcheck(&mut self) {
+        for m in &mut self.meters {
+            m.reset();
+        }
+        self.soundcheck = None;
+    }
+
+    /// End of a soundcheck: computes each track's new input gain, queues it for the
+    /// client and keeps the results for the console.
+    pub fn finish_soundcheck(&mut self) -> SoundcheckInfo {
+        let tracks = if self.split { 2 } else { 1 };
+        let mut info = SoundcheckInfo {
+            phase: SOUNDCHECK_DONE,
+            remaining_s: 0,
+            change: [GAIN_UNCHANGED; 2],
+            warnings: [0; 2],
+        };
+        let mut gains = [GAIN_UNCHANGED; 2];
+        for (t, gain) in gains.iter_mut().enumerate().take(tracks) {
+            let c = loudness::correction(self.meters[t].measurement(), self.input_gain_db[t]);
+            info.warnings[t] = c.warnings;
+            if let Some(g) = c.gain_db {
+                *gain = gain_to_wire(g);
+                info.change[t] = gain_to_wire(g - self.input_gain_db[t]);
+            }
+        }
+        if gains != [GAIN_UNCHANGED; 2] {
+            self.queue_gains(gains);
+        }
+        self.soundcheck = Some(info);
+        info
+    }
+
+    /// GAIN knob of the console: new input gain (dB) of `track` (0 or 1).
+    pub fn set_input_gain(&mut self, track: usize, db: f32) {
+        if track > 1 || !db.is_finite() {
+            return;
+        }
+        let mut gains = self.gain_cmd.map_or([GAIN_UNCHANGED; 2], |(_, g)| g);
+        gains[track] = gain_to_wire(db.clamp(loudness::MIN_GAIN_DB, loudness::MAX_GAIN_DB));
+        self.queue_gains(gains);
+    }
+
+    fn queue_gains(&mut self, gains: [i16; 2]) {
+        // 0 is "nothing applied yet" in the client's acknowledgements.
+        self.gain_seq = self.gain_seq.wrapping_add(1).max(1);
+        self.gain_cmd = Some((self.gain_seq, gains));
+    }
+
+    /// The GAIN change to (re)send until the client acknowledges it.
+    pub fn pending_gain(&self) -> Option<Packet<'static>> {
+        self.gain_cmd
+            .map(|(seq, gains)| Packet::GainSet { seq, gains })
+    }
+
+    /// Handles a ping: records the client's choices and input gains, the
+    /// acknowledgement of a GAIN change, the downlink mode it wants and, at most once
     /// per report interval, updates the uplink decision. Returns the uplink mode to
     /// request in the pong.
-    pub fn on_ping(&mut self, down_mode: u8, now: Instant) -> LinkMode {
+    pub fn on_ping(
+        &mut self,
+        down_mode: u8,
+        flags: u8,
+        input_gains: [i16; 2],
+        gain_ack: u8,
+        now: Instant,
+    ) -> LinkMode {
+        self.local_click = flags & PING_LOCAL_CLICK != 0;
+        self.stereo = flags & PING_MONO_MIX == 0;
+        self.input_gain_db = input_gains.map(gain_from_wire);
+        if self.gain_cmd.is_some_and(|(seq, _)| seq == gain_ack) {
+            self.gain_cmd = None;
+        }
         if !self.adaptive {
             return LinkMode::Pcm;
         }
@@ -176,6 +308,12 @@ impl ClientSession {
     /// Start of a client diagnosis: counters are reported relative to now.
     pub fn diag_start(&mut self) {
         self.diag_base = self.jitter.stats();
+    }
+
+    /// Average time this client's frames wait on the server before being mixed:
+    /// until the next tick, then in the jitter buffer (µs).
+    pub fn server_wait_us(&self) -> u32 {
+        (self.tick_wait_us + self.jb_us) as u32
     }
 
     /// Server figures for the client's diagnosis (`lan` = first-hop RTT avg/max).
@@ -219,27 +357,43 @@ impl ClientSession {
         &self.frame
     }
 
-    /// Left/right gains actually applied in the mix (0 when muted).
-    pub fn mix_gains(&self) -> [f32; 2] {
-        let g = if self.muted { 0.0 } else { self.gain };
-        pan_gains(g, self.pan)
+    /// Gains actually applied in the mix: faders, pans and mutes (zero when muted).
+    /// The GAIN knob is not here: the client applies it before sending.
+    /// A split uplink places each of its two tracks on its own.
+    pub fn mix_gains(&self) -> Gains {
+        let fader = |gain: f32, muted: bool| if muted { 0.0 } else { gain };
+        let track1 = pan_gains(fader(self.gain, self.muted), self.pan);
+        if self.split {
+            let track2 = pan_gains(fader(self.gain_2, self.muted_2), self.pan_2);
+            split_gains(track1, track2)
+        } else {
+            stereo_gains(track1)
+        }
     }
 
     pub fn apply(&mut self, update: ClientUpdate) {
-        if let Some(g) = update.gain.filter(|g| g.is_finite()) {
-            self.gain = g.clamp(0.0, 2.0);
+        let gain = |g: Option<f32>| g.filter(|g| g.is_finite()).map(|g| g.clamp(0.0, 2.0));
+        let pan = |p: Option<f32>| p.filter(|p| p.is_finite()).map(|p| p.clamp(-1.0, 1.0));
+        if let Some(g) = gain(update.gain) {
+            self.gain = g;
+        }
+        if let Some(g) = gain(update.gain_2) {
+            self.gain_2 = g;
         }
         if let Some(m) = update.muted {
             self.muted = m;
         }
+        if let Some(m) = update.muted_2 {
+            self.muted_2 = m;
+        }
         if let Some(s) = update.self_monitor {
             self.self_monitor = s;
         }
-        if let Some(p) = update.pan.filter(|p| p.is_finite()) {
-            self.pan = p.clamp(-1.0, 1.0);
+        if let Some(p) = pan(update.pan) {
+            self.pan = p;
         }
-        if let Some(s) = update.stereo {
-            self.stereo = s;
+        if let Some(p) = pan(update.pan_2) {
+            self.pan_2 = p;
         }
         if let Some(t) = update.jitter_target {
             self.jitter.set_target_depth(t);
@@ -258,6 +412,18 @@ impl ClientSession {
             pan: self.pan,
             stereo: self.stereo,
             stereo_input: self.stereo_input(),
+            split: self.split,
+            gain_2: self.gain_2,
+            muted_2: self.muted_2,
+            pan_2: self.pan_2,
+            level_dbfs_2: to_dbfs(self.peak_2),
+            input_gain_db: self.input_gain_db,
+            soundcheck_change_db: self.soundcheck.map_or([None; 2], |s| {
+                s.change
+                    .map(|c| (c != GAIN_UNCHANGED).then(|| gain_from_wire(c)))
+            }),
+            soundcheck_warnings: self.soundcheck.map_or([0; 2], |s| s.warnings),
+            local_click: self.local_click,
             rtt_ms: self.rtt_us.map(|us| us as f64 / 1000.0),
             jitter_ms: self.jitter_est.jitter_us() / 1000.0,
             jb_depth: self.jitter.depth(),

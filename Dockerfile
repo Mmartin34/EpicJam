@@ -55,6 +55,8 @@ RUN --mount=type=secret,id=extra_ca_cert set -eu; \
     mkdir -p /rootfs/data /rootfs/tmp && chown 10001:10001 /rootfs/data && chmod 1777 /rootfs/tmp
 
 FROM rust:1-alpine AS build
+# Release version shown by the panel (`nmp_core::VERSION`); empty = Cargo version.
+ARG EPICJAM_VERSION=
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -142,6 +144,7 @@ RUN --mount=type=bind,from=ca,source=/ca/bundle.pem,target=/tmp/ca.pem \
     && curl -fsSL --cacert /tmp/ca.pem https://sh.rustup.rs \
        | CURL_CA_BUNDLE=/tmp/ca.pem SSL_CERT_FILE=/tmp/ca.pem sh -s -- -y --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
+ARG EPICJAM_VERSION=
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

@@ -45,13 +45,22 @@ fn config() -> EngineConfig {
 impl FakeClient {
     /// Hello -> Challenge -> Auth -> Welcome (or Reject).
     fn try_join(server: SocketAddr, name: &str, password: &str) -> Result<Self, RejectReason> {
+        Self::try_join_with(server, name, password, 0)
+    }
+
+    fn try_join_with(
+        server: SocketAddr,
+        name: &str,
+        password: &str,
+        flags: u8,
+    ) -> Result<Self, RejectReason> {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(server).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let mut buf = Vec::new();
-        Packet::Hello { flags: 0, name }.encode(&mut buf).unwrap();
+        Packet::Hello { flags, name }.encode(&mut buf).unwrap();
         let mut rx = [0u8; 2048];
         for _ in 0..10 {
             socket.send(&buf).unwrap();
@@ -65,7 +74,7 @@ impl FakeClient {
             let mac = auth::challenge_response(&key, &nonce);
             let mut auth_pkt = Vec::new();
             Packet::Auth {
-                flags: 0,
+                flags,
                 name,
                 nonce,
                 mac,
@@ -96,6 +105,18 @@ impl FakeClient {
 
     fn send(&self, seq: u32, frame: &[f32]) {
         self.send_with_key(seq, frame, &self.session_key);
+    }
+
+    /// Sends an interleaved stereo frame (codec `Pcm16Stereo`).
+    fn send_stereo(&self, seq: u32, frame: &[f32]) {
+        let mut payload = Vec::new();
+        Pcm16.encode(frame, &mut payload);
+        self.send_packet(&Packet::Audio {
+            token: self.token,
+            seq,
+            codec: CodecId::Pcm16Stereo as u8,
+            payload: &payload,
+        });
     }
 
     /// Sends an audio packet tagged with `key` (the right one, or a forged one).
@@ -273,6 +294,344 @@ fn wait_for_clients(engine: &engine::RunningEngine, n: usize) -> Vec<(u16, Strin
 }
 
 #[test]
+fn local_click_gets_the_beat_grid_instead_of_the_server_click() {
+    let engine = engine::spawn(config()).unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    engine
+        .control
+        .send(ControlCommand::SetMetronome(MetronomeSettings {
+            enabled: true,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            volume: 1.0,
+        }))
+        .unwrap();
+    let ping = |flags| Packet::Ping {
+        token: alice.token,
+        client_time_us: 1,
+        last_rtt_us: 0,
+        down_mode: 0,
+        flags,
+        input_gains: [0; 2],
+        gain_ack: 0,
+    };
+    // Loudest sample of the mix over `secs` (the click peaks near 1.0).
+    let mix_peak = |secs: f32| {
+        let end = Instant::now() + Duration::from_secs_f32(secs);
+        let mut peak = 0.0f32;
+        let mut rx = [0u8; 2048];
+        let mut pcm = vec![0.0f32; 2 * FRAME_SIZE];
+        while Instant::now() < end {
+            if let Ok(n) = alice.socket.recv(&mut rx) {
+                if let Ok(Packet::Audio { payload, codec, .. }) = Packet::decode(&rx[..n]) {
+                    let mut dec = decoder_for(codec).unwrap();
+                    let pcm = &mut pcm[..dec.channels() * FRAME_SIZE];
+                    dec.decode(payload, pcm).unwrap();
+                    peak = pcm.iter().fold(peak, |m, s| m.max(s.abs()));
+                }
+            }
+        }
+        peak
+    };
+    assert!(mix_peak(0.7) > 0.3, "server click expected in the mix");
+
+    alice.send_packet(&ping(nmp_core::protocol::PING_LOCAL_CLICK));
+    let grid = |alice: &FakeClient| {
+        alice.recv_until(|p| match p {
+            Packet::ClickInfo(i) => Some(i),
+            _ => None,
+        })
+    };
+    let a = grid(&alice);
+    let b = grid(&alice);
+    assert!(a.enabled && a.beats_per_bar == 4 && a.volume == 255);
+    assert_eq!(a.period_ns, 500_000_000);
+    // Both describe the same grid: beats a whole number of periods apart.
+    let period = a.period_ns as f64 / 1000.0;
+    let beats = (b.beat_server_us as f64 - a.beat_server_us as f64) / period;
+    assert!((beats - beats.round()).abs() < 0.01, "{beats}");
+    let in_bar = (a.beat_in_bar as i64 + beats.round() as i64).rem_euclid(4) as u8;
+    assert_eq!(in_bar, b.beat_in_bar);
+    assert!(
+        mix_peak(0.7) < 0.05,
+        "server click still in a local-click mix"
+    );
+
+    alice.send_packet(&ping(0));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(mix_peak(0.7) > 0.3, "server click expected back");
+    engine.stop();
+}
+
+#[test]
+fn the_client_chooses_its_return_mix_at_join_and_while_playing() {
+    let engine = engine::spawn(config()).unwrap();
+    let alice = FakeClient::try_join_with(
+        engine.local_addr,
+        "alice",
+        PASSWORD,
+        nmp_core::protocol::FLAG_MONO_MIX,
+    )
+    .unwrap();
+    let codec_channels = |alice: &FakeClient| {
+        alice.recv_until(|p| match p {
+            Packet::Audio { codec, .. } => Some(decoder_for(codec).unwrap().channels()),
+            _ => None,
+        })
+    };
+    assert_eq!(codec_channels(&alice), 1, "mono chosen at join");
+    alice.send_packet(&Packet::Ping {
+        token: alice.token,
+        client_time_us: 1,
+        last_rtt_us: 0,
+        down_mode: 0,
+        flags: 0,
+        input_gains: [0; 2],
+        gain_ack: 0,
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while codec_channels(&alice) != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "stereo never came after the ping"
+        );
+    }
+    // The web snapshot follows within its publication period.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !engine
+        .control
+        .snapshot()
+        .clients
+        .first()
+        .is_some_and(|c| c.stereo)
+    {
+        assert!(Instant::now() < deadline, "snapshot never showed stereo");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine.stop();
+}
+
+#[test]
+fn soundcheck_mutes_the_mixes_then_sets_each_gain_toward_the_target() {
+    let engine = engine::spawn(EngineConfig {
+        soundcheck: Duration::from_secs(2),
+        ..config()
+    })
+    .unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    wait_for_clients(&engine, 2);
+
+    // Bob's mix (which contains Alice): loudest sample of each frame with its time.
+    let stop = Arc::new(AtomicBool::new(false));
+    let bob_peaks = {
+        let socket = bob.socket.try_clone().unwrap();
+        let stop = stop.clone();
+        let out = Arc::new(Mutex::new(Vec::<(Instant, f32)>::new()));
+        let peaks = out.clone();
+        std::thread::spawn(move || {
+            let mut rx = [0u8; 2048];
+            let mut pcm = vec![0.0f32; 2 * FRAME_SIZE];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(n) = socket.recv(&mut rx) {
+                    if let Ok(Packet::Audio { payload, codec, .. }) = Packet::decode(&rx[..n]) {
+                        let mut dec = decoder_for(codec).unwrap();
+                        let pcm = &mut pcm[..dec.channels() * FRAME_SIZE];
+                        dec.decode(payload, pcm).unwrap();
+                        let p = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                        peaks.lock().unwrap().push((Instant::now(), p));
+                    }
+                }
+            }
+        });
+        out
+    };
+
+    // 1 kHz sines: Alice quiet (-37 dB RMS), Bob loud (-9 dB RMS).
+    let sine = |amp: f32, seq: u32| -> Vec<f32> {
+        (0..FRAME_SIZE)
+            .map(|i| {
+                let n = (seq as usize * FRAME_SIZE + i) as f32;
+                amp * (std::f32::consts::TAU * 1000.0 * n / 48_000.0).sin()
+            })
+            .collect()
+    };
+    let start = Instant::now();
+    let mut started_at = None;
+    for seq in 0..1200u32 {
+        if seq == 100 {
+            engine
+                .control
+                .send(ControlCommand::Soundcheck(true))
+                .unwrap();
+            started_at = Some(Instant::now());
+        }
+        alice.send(seq, &sine(0.02, seq));
+        bob.send(seq, &sine(0.5, seq));
+        if let Some(wait) =
+            (start + frames_to_duration(seq as u64 + 1)).checked_duration_since(Instant::now())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let started_at = started_at.unwrap();
+
+    // Sealed server packets: checked with the session key like the real client.
+    let sealed = |c: &FakeClient, pick: &mut dyn FnMut(Packet<'_>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rx = [0u8; 2048];
+        while Instant::now() < deadline {
+            let Ok(n) = c.socket.recv(&mut rx) else {
+                continue;
+            };
+            if !nmp_core::protocol::is_sealed_server_packet(&rx[..n]) {
+                continue;
+            }
+            let (body, tag) = nmp_core::protocol::split_tag(&rx[..n]).unwrap();
+            assert!(
+                auth::verify_tag(&c.session_key, body, tag),
+                "bad server tag"
+            );
+            if pick(Packet::decode(body).unwrap()) {
+                return;
+            }
+        }
+        panic!("expected sealed packet never came");
+    };
+    let gain_of = |c: &FakeClient| {
+        let mut gain = 0.0;
+        sealed(c, &mut |p| match p {
+            Packet::GainSet { gains, .. } => {
+                gain = nmp_core::protocol::gain_from_wire(gains[0]);
+                true
+            }
+            _ => false,
+        });
+        gain
+    };
+    // Target -20, K-weighting ~+0.7 dB at 1 kHz: Alice +16.3 dB, Bob -11.7 dB.
+    let (ga, gb) = (gain_of(&alice), gain_of(&bob));
+    assert!((ga - 16.3).abs() < 1.0, "alice gain {ga}");
+    assert!((gb + 11.7).abs() < 1.0, "bob gain {gb}");
+    // Results for the console (also sent to the clients, a few times only).
+    let snap = engine.control.snapshot();
+    assert!(snap.soundcheck_s.is_none());
+    for c in &snap.clients {
+        assert_eq!(c.soundcheck_warnings, [0, 0], "{}", c.name);
+        assert!(c.soundcheck_change_db[0].is_some(), "{}", c.name);
+    }
+    engine.stop();
+
+    // Bob heard Alice before and after, nothing during the soundcheck.
+    let peaks = bob_peaks.lock().unwrap();
+    let window = |from: Duration, to: Duration| {
+        peaks
+            .iter()
+            .filter(|(t, _)| *t > started_at + from && *t < started_at + to)
+            .map(|(_, p)| *p)
+            .fold(0.0f32, f32::max)
+    };
+    assert!(window(Duration::from_millis(100), Duration::from_millis(1800)) < 1e-4);
+    assert!(window(Duration::from_millis(2300), Duration::from_millis(2800)) > 0.01);
+}
+
+#[test]
+fn split_tracks_get_their_own_pan_and_mute() {
+    let engine = engine::spawn(config()).unwrap();
+    // Alice sends voice (left input, 0.4) and guitar (right input, 0.2) as two tracks.
+    let alice = FakeClient::try_join_with(
+        engine.local_addr,
+        "alice",
+        PASSWORD,
+        nmp_core::protocol::FLAG_SPLIT_TRACKS,
+    )
+    .unwrap();
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    let stop = Arc::new(AtomicBool::new(false));
+    let bob_hears = spawn_listener(bob.socket.try_clone().unwrap(), stop.clone());
+    let alice_id = wait_for_clients(&engine, 2)
+        .into_iter()
+        .find(|(_, name)| name == "alice")
+        .unwrap()
+        .0;
+    let update = |update: ClientUpdate| {
+        engine
+            .control
+            .send(ControlCommand::UpdateClient {
+                id: alice_id,
+                update,
+            })
+            .unwrap();
+    };
+    // Voice hard left, guitar hard right.
+    update(ClientUpdate {
+        pan: Some(-1.0),
+        pan_2: Some(1.0),
+        ..Default::default()
+    });
+
+    let duo: Vec<f32> = (0..FRAME_SIZE).flat_map(|_| [0.4f32, 0.2]).collect();
+    let silence = vec![0.0f32; FRAME_SIZE];
+    let start = Instant::now();
+    let mut muted_at = None;
+    for seq in 0..300u32 {
+        if seq == 150 {
+            update(ClientUpdate {
+                muted_2: Some(true),
+                ..Default::default()
+            });
+            muted_at = Some(Instant::now());
+        }
+        alice.send_stereo(seq, &duo);
+        bob.send(seq, &silence);
+        if let Some(wait) =
+            (start + frames_to_duration(seq as u64 + 1)).checked_duration_since(Instant::now())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+    let streamed_until = Instant::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let snap = engine.control.snapshot();
+    let a = snap.clients.iter().find(|c| c.name == "alice").unwrap();
+    assert!(a.split && a.muted_2 && !a.muted);
+    stop.store(true, Ordering::Relaxed);
+    engine.stop();
+
+    let frames = bob_hears.lock().unwrap();
+    let muted_at = muted_at.unwrap();
+    let close = |v: f32, want: f32| (v - want).abs() < 0.02;
+    let mostly = |set: &[&Levels], want: [f32; 2]| {
+        let ok = set
+            .iter()
+            .filter(|(_, [l, r])| close(*l, want[0]) && close(*r, want[1]))
+            .count();
+        ok * 10 >= set.len() * 9 // a few concealed frames are tolerated
+    };
+    // Before the mute (steady state): voice on the left, guitar on the right.
+    let before: Vec<_> = frames
+        .iter()
+        .filter(|(t, _)| *t < muted_at && *t > start + Duration::from_millis(200))
+        .collect();
+    assert!(!before.is_empty());
+    assert!(
+        mostly(&before, [0.4, 0.2]),
+        "tracks not placed independently"
+    );
+    // After the mute (+ a few frames of buffering): guitar gone, voice unchanged.
+    let after: Vec<_> = frames
+        .iter()
+        .filter(|(t, _)| *t > muted_at + Duration::from_millis(100) && *t < streamed_until)
+        .collect();
+    assert!(!after.is_empty());
+    assert!(
+        mostly(&after, [0.4, 0.0]),
+        "track 2 still audible after its mute"
+    );
+}
+
+#[test]
 fn metronome_command_is_applied() {
     let engine = engine::spawn(EngineConfig {
         snapshot_interval: Duration::from_millis(10),
@@ -446,6 +805,9 @@ fn adpcm_link_recovers_losses_and_diagnosis_reaches_the_panel() {
         client_time_us: 42,
         last_rtt_us: 1_000,
         down_mode: LinkMode::DEGRADED.to_wire(),
+        flags: 0,
+        input_gains: [0; 2],
+        gain_ack: 0,
     });
     let server_time = alice.recv_until(|p| match p {
         Packet::Pong {

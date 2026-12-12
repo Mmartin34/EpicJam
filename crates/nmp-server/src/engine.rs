@@ -38,7 +38,10 @@ use nmp_core::diag::{LatencyReport, ServerDiag};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
 use nmp_core::protocol::{self, session_token, split_tag};
-use nmp_core::protocol::{Packet, RejectReason, FLAG_SELF_MONITOR, MAX_PACKET_SIZE};
+use nmp_core::protocol::{
+    ClickInfo, Packet, RejectReason, SoundcheckInfo, GAIN_UNCHANGED, MAX_PACKET_SIZE,
+    SOUNDCHECK_CANCELLED, SOUNDCHECK_RUNNING,
+};
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +62,11 @@ const HOUSEKEEPING_EVERY: u64 = 10;
 const MAX_BEHIND_FRAMES: u64 = 8;
 /// Meter decay per tick (~ -20 dB/s at 375 ticks/s), like the per-client meters.
 const PEAK_DECAY: f32 = 0.994;
+/// Housekeeping rounds between two `ClickInfo` to local-click clients (~210 ms): often
+/// enough to follow tempo changes, negligible traffic (24 bytes).
+const CLICK_INFO_EVERY: u64 = 8;
+/// The soundcheck results are repeated this many times (~1 s), in case one is lost.
+const SOUNDCHECK_RESULT_ROUNDS: u8 = 5;
 /// A handshake cookie (the `Challenge` nonce) is valid this long.
 const COOKIE_LIFETIME_S: u32 = 10;
 /// Failed audio logins tolerated per source IP and per minute before its `Auth`
@@ -171,6 +179,15 @@ struct Engine {
     monitor_click_buf: Vec<f32>,
     record_click_buf: Vec<f32>,
     master_gain: f32,
+    /// Automatic level balancing of the musicians.
+    /// Frames left in the running soundcheck (0 = none).
+    soundcheck_frames: u32,
+    /// Housekeeping rounds left to repeat the soundcheck results.
+    soundcheck_result_rounds: u8,
+    /// Silent mix sent while a soundcheck measures (preallocated).
+    silence: Vec<f32>,
+    /// Metronome locked on the sequence's click track.
+    metro_sync: bool,
     master_peak: f32,
     click_peak: f32,
     started: Instant,
@@ -182,6 +199,7 @@ struct Engine {
     mix_time_us: f32,
     late_ticks: u64,
     last_snapshot: Instant,
+    housekeeping_count: u64,
     /// When the next tick consumes the jitter buffers (µs since `started`).
     next_tick_us: u64,
     /// Server first-hop RTT, measured off-thread for diagnoses.
@@ -222,6 +240,10 @@ impl Engine {
             monitor_click_buf: vec![0.0; FRAME_SIZE],
             record_click_buf: vec![0.0; FRAME_SIZE],
             master_gain: 1.0,
+            soundcheck_frames: 0,
+            soundcheck_result_rounds: 0,
+            silence: vec![0.0; 2 * FRAME_SIZE],
+            metro_sync: false,
             master_peak: 0.0,
             click_peak: 0.0,
             started: Instant::now(),
@@ -232,6 +254,7 @@ impl Engine {
             mix_time_us: 0.0,
             late_ticks: 0,
             last_snapshot: Instant::now(),
+            housekeeping_count: 0,
             next_tick_us: 0,
             lan_probe,
         }
@@ -369,12 +392,17 @@ impl Engine {
                 client_time_us,
                 last_rtt_us,
                 down_mode,
+                flags,
+                input_gains,
+                gain_ack,
                 ..
             } => {
                 if last_rtt_us > 0 {
                     s.rtt_us = Some(last_rtt_us);
                 }
-                let up_mode = s.on_ping(down_mode, now).to_wire();
+                let up_mode = s
+                    .on_ping(down_mode, flags, input_gains, gain_ack, now)
+                    .to_wire();
                 let pong = Packet::Pong {
                     client_time_us,
                     server_time_us: arrival_us,
@@ -474,7 +502,7 @@ impl Engine {
             token,
             from,
             name,
-            flags & FLAG_SELF_MONITOR != 0,
+            flags,
             auth::session_key(&key, nonce),
             &self.cfg,
         );
@@ -530,7 +558,22 @@ impl Engine {
     fn apply_commands(&mut self) {
         while let Some(cmd) = self.control.try_next() {
             match cmd {
-                ControlCommand::SetMetronome(settings) => self.metronome.set_settings(settings),
+                ControlCommand::SetMetronome(settings) => {
+                    self.metronome.set_settings(settings);
+                    self.apply_sync_tempo();
+                }
+                ControlCommand::SetMetronomeSync(on) => {
+                    self.metro_sync = on;
+                    self.apply_sync_tempo();
+                }
+                ControlCommand::SetInputGain { id, track, db } => {
+                    if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                        self.sessions[i].set_input_gain(track as usize, db);
+                        self.send_pending_gain(i);
+                    }
+                }
+                ControlCommand::Soundcheck(true) => self.start_soundcheck(),
+                ControlCommand::Soundcheck(false) => self.cancel_soundcheck(),
                 ControlCommand::SetMasterGain(g) if g.is_finite() => {
                     self.master_gain = g.clamp(0.0, 2.0)
                 }
@@ -545,7 +588,7 @@ impl Engine {
                     self.sessions.retain(|s| {
                         let keep = users.contains_key(&s.name);
                         if !keep {
-                            info!(client = s.id, user = %s.name, "user removed: disconnecting");
+                            info!(client = s.id, user = %s.name, "user removed or blocked: disconnecting");
                         }
                         keep
                     });
@@ -559,6 +602,7 @@ impl Engine {
                     if let Some(old) = old {
                         let _ = self.garbage.send(Box::new(old));
                     }
+                    self.apply_sync_tempo();
                 }
                 ControlCommand::SequenceTransport(t) => {
                     if let Some(seek) = t.seek_s.filter(|s| s.is_finite()) {
@@ -614,16 +658,54 @@ impl Engine {
         }
     }
 
+    /// With the sync on, the metronome takes the tempo and bar length detected in
+    /// the sequence's click track (it keeps them after the sequence stops).
+    fn apply_sync_tempo(&mut self) {
+        let Some(t) = self.metro_sync.then(|| self.sequence_tempo()).flatten() else {
+            return;
+        };
+        let (bpm, beats_per_bar) = (t.bpm, t.beats_per_bar);
+        let mut settings = self.metronome.settings();
+        settings.bpm = bpm;
+        settings.beats_per_bar = beats_per_bar;
+        self.metronome.set_settings(settings);
+    }
+
+    fn sequence_tempo(&self) -> Option<&nmp_core::tempo::TempoMap> {
+        self.sequence.sequence.as_ref()?.tempo.as_ref()
+    }
+
+    /// Renders this tick's metronome: locked on the sequence's clicks while it plays
+    /// with the sync on (a beat starts exactly on each sequence click), else on the
+    /// metronome's own grid.
+    fn render_metronome(&mut self) {
+        let follow = self.metro_sync && self.sequence.playing;
+        let next = follow.then(|| self.sequence_tempo()).flatten().map(|t| {
+            let pos = self.sequence.pos;
+            t.next_beat(pos)
+                .filter(|b| (b.at as usize) < pos + FRAME_SIZE)
+                .map(|b| (b.at as usize - pos, b.in_bar))
+        });
+        match next {
+            Some(beat) => self.metronome.render_follow(&mut self.metro_buf, beat),
+            None => self.metronome.render_add(&mut self.metro_buf),
+        }
+    }
+
     /// One audio tick: pull, mix, encode, send (+ record tap).
     fn mix_and_send(&mut self) {
         let t0 = Instant::now();
+        let measuring = self.soundcheck_frames > 0;
         for s in &mut self.sessions {
             s.pull_frame();
+            if measuring {
+                s.measure_soundcheck();
+            }
         }
 
         // Clicks and sequence for this tick, rendered into preallocated buffers.
         self.metro_buf.fill(0.0);
-        self.metronome.render_add(&mut self.metro_buf);
+        self.render_metronome();
         self.click_peak = (self.click_peak * PEAK_DECAY).max(peak(&self.metro_buf));
         self.sequence
             .render(&mut self.seq_music_buf, &mut self.seq_click_buf);
@@ -640,6 +722,7 @@ impl Engine {
             self.sessions.iter().map(|s| (s.frame(), s.mix_gains())),
             &self.seq_music_buf,
             &self.monitor_click_buf,
+            &self.metro_buf,
         );
         self.master_peak =
             (self.master_peak * PEAK_DECAY).max(self.mixer.bus_peak() * self.master_gain);
@@ -651,7 +734,14 @@ impl Engine {
                 s.self_monitor,
                 self.master_gain,
                 s.stereo,
+                s.local_click,
             );
+            // Soundcheck: everyone plays at once for the measure; nobody hears it.
+            let mix = if measuring {
+                &self.silence[..mix.len()]
+            } else {
+                mix
+            };
             self.payload_buf.clear();
             let channels = if s.stereo { 2 } else { 1 };
             let codec = s.encode_mix(mix, channels, &mut self.payload_buf);
@@ -695,9 +785,100 @@ impl Engine {
 
         let elapsed = t0.elapsed().as_secs_f32() * 1e6;
         self.mix_time_us += (elapsed - self.mix_time_us) * 0.01;
+        if measuring {
+            self.soundcheck_frames -= 1;
+            if self.soundcheck_frames == 0 {
+                self.finish_soundcheck();
+            }
+        }
+    }
+
+    fn start_soundcheck(&mut self) {
+        for s in &mut self.sessions {
+            s.start_soundcheck();
+        }
+        self.soundcheck_frames =
+            (self.cfg.soundcheck.as_secs_f64() * SAMPLE_RATE as f64 / FRAME_SIZE as f64) as u32;
+        info!("soundcheck started");
+        self.send_soundcheck_status(SOUNDCHECK_RUNNING);
+    }
+
+    /// Computes every track's new GAIN and sends it with the results. The results
+    /// are repeated a few times (UDP); the gains until acknowledged.
+    fn finish_soundcheck(&mut self) {
+        for i in 0..self.sessions.len() {
+            let info = self.sessions[i].finish_soundcheck();
+            self.send_sealed_to(i, &Packet::Soundcheck(info));
+            self.send_pending_gain(i);
+        }
+        self.soundcheck_result_rounds = SOUNDCHECK_RESULT_ROUNDS;
+        info!("soundcheck finished");
+    }
+
+    fn cancel_soundcheck(&mut self) {
+        if self.soundcheck_frames > 0 {
+            self.soundcheck_frames = 0;
+            info!("soundcheck cancelled");
+            self.send_soundcheck_status(SOUNDCHECK_CANCELLED);
+        }
+    }
+
+    fn send_soundcheck_status(&mut self, phase: u8) {
+        let info = SoundcheckInfo {
+            phase,
+            remaining_s: self.soundcheck_remaining_s(),
+            change: [GAIN_UNCHANGED; 2],
+            warnings: [0; 2],
+        };
+        for i in 0..self.sessions.len() {
+            self.send_sealed_to(i, &Packet::Soundcheck(info));
+        }
+    }
+
+    fn soundcheck_remaining_s(&self) -> u8 {
+        (frames_to_duration(self.soundcheck_frames as u64)
+            .as_secs_f32()
+            .ceil())
+        .min(255.0) as u8
+    }
+
+    /// The GAIN change of session `i`, if one waits for its acknowledgement.
+    fn send_pending_gain(&mut self, i: usize) {
+        if let Some(p) = self.sessions[i].pending_gain() {
+            self.send_sealed_to(i, &p);
+        }
+    }
+
+    /// Server -> client packet carrying the session tag (it changes what the client
+    /// sends: a spoofed one must be rejected).
+    fn send_sealed_to(&mut self, i: usize, packet: &Packet<'_>) {
+        let s = &self.sessions[i];
+        if packet.encode(&mut self.send_buf).is_ok()
+            && protocol::seal(&mut self.send_buf, s.session_key()).is_ok()
+        {
+            let _ = self.socket.send_to(&self.send_buf, s.addr);
+        }
     }
 
     fn housekeeping(&mut self) {
+        self.housekeeping_count += 1;
+        if self.housekeeping_count.is_multiple_of(CLICK_INFO_EVERY) {
+            self.send_click_info();
+            // Resent until acknowledged in the client's pings (UDP may lose them).
+            for i in 0..self.sessions.len() {
+                self.send_pending_gain(i);
+            }
+            if self.soundcheck_frames > 0 {
+                self.send_soundcheck_status(SOUNDCHECK_RUNNING);
+            } else if self.soundcheck_result_rounds > 0 {
+                self.soundcheck_result_rounds -= 1;
+                for i in 0..self.sessions.len() {
+                    if let Some(info) = self.sessions[i].soundcheck {
+                        self.send_sealed_to(i, &Packet::Soundcheck(info));
+                    }
+                }
+            }
+        }
         let timeout = self.cfg.client_timeout;
         self.sessions.retain(|s| {
             let alive = s.last_seen.elapsed() < timeout;
@@ -724,17 +905,57 @@ impl Engine {
         }
     }
 
+    /// Tells the clients playing a local click where the next beat is, on the server
+    /// clock. Called right after a tick: `next_tick_us` is that tick's time, whose
+    /// frame was just rendered.
+    fn send_click_info(&mut self) {
+        if !self.sessions.iter().any(|s| s.local_click) {
+            return;
+        }
+        let st = self.metronome.settings();
+        let following = self.metro_sync && self.sequence.playing;
+        let next = following
+            .then(|| self.sequence_tempo())
+            .flatten()
+            .and_then(|t| t.next_beat(self.sequence.pos))
+            .map(|b| ((b.at as usize - self.sequence.pos) as f64, b.in_bar))
+            .unwrap_or_else(|| self.metronome.next_beat());
+        let sample_us = 1e6 / SAMPLE_RATE as f64;
+        let beat_server_us = self.next_tick_us as f64 + (FRAME_SIZE as f64 + next.0) * sample_us;
+        let mut info = ClickInfo {
+            enabled: st.enabled,
+            beat_server_us: beat_server_us as u64,
+            period_ns: (60e9 / st.bpm as f64) as u32,
+            beat_in_bar: next.1,
+            beats_per_bar: st.beats_per_bar,
+            volume: (st.volume.clamp(0.0, 1.0) * 255.0).round() as u8,
+            server_wait_us: 0,
+        };
+        for i in 0..self.sessions.len() {
+            let s = &self.sessions[i];
+            if !s.local_click {
+                continue;
+            }
+            info.server_wait_us = s.server_wait_us();
+            let addr = s.addr;
+            self.send_to(&Packet::ClickInfo(info), addr);
+        }
+    }
+
     fn snapshot(&self) -> ServerSnapshot {
         let seq = &self.sequence;
         let src = self.record_sources;
         ServerSnapshot {
+            version: nmp_core::VERSION,
             uptime_s: self.started.elapsed().as_secs_f64(),
             sample_rate: SAMPLE_RATE,
             frame_size: FRAME_SIZE,
             frame_ms: FRAME_DURATION_MS,
             master_gain: self.master_gain,
+            soundcheck_s: (self.soundcheck_frames > 0).then(|| self.soundcheck_remaining_s()),
             metronome: self.metronome.settings(),
             metronome_beat: self.metronome.current_beat(),
+            metronome_sync: self.metro_sync,
             mix_time_us: self.mix_time_us,
             master_level_dbfs: to_dbfs(self.master_peak),
             click_level_dbfs: to_dbfs(self.click_peak),
@@ -750,6 +971,10 @@ impl Engine {
                 click_gain: seq.click_gain,
                 click_muted: seq.click_muted,
                 click_level_dbfs: to_dbfs(seq.click_peak),
+                bpm: s.tempo.as_ref().map(|t| t.bpm),
+                beats_per_bar: s.tempo.as_ref().map(|t| t.beats_per_bar),
+                meter_detected: s.tempo.as_ref().is_some_and(|t| t.meter_detected),
+                tempo_analyzed: s.tempo_analyzed,
             }),
             record: RecordSnapshot {
                 active: self.recording.is_some(),

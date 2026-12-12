@@ -7,9 +7,9 @@
 //! (cpal streams must stay on the thread that created them). The blocking
 //! handshake runs on a helper thread so the window stays responsive.
 
-use crate::audio::{self, AudioControls, AudioOptions, DeviceInfo, DeviceList};
+use crate::audio::{self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMode};
 use crate::net::Connection;
-use crate::session::{Session, SessionStatus};
+use crate::session::{LocalClickState, Session, SessionStatus};
 use anyhow::{anyhow, Result};
 use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
@@ -17,7 +17,9 @@ use eframe::egui::{
 use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
 use nmp_core::diag::{Analysis, LatencyReport, Path};
 use nmp_core::dsp::to_dbfs;
-use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_SELF_MONITOR};
+use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
+use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
+use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -71,18 +73,26 @@ struct Settings {
     input_device: Option<String>,
     output_device: Option<String>,
     input_channel: usize,
-    /// Send `input_channel` and the next one as a stereo pair.
-    stereo_input: bool,
+    /// Second channel (stereo pair right side, or track 2).
+    input_channel_2: usize,
+    /// Mono, stereo pair or two separate tracks.
+    input_mode: InputMode,
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
     jitter_frames: u32,
     /// Grow the jitter buffer after underruns, shrink back to `jitter_frames` when stable.
     auto_jitter: bool,
-    input_gain: f32,
+    /// Input gain of tracks 1 and 2 (dB): the GAIN knobs of the server's console.
+    input_gain_db: [f32; 2],
     monitor_gain: f32,
     /// Headphones level (linear).
     output_gain: f32,
     self_monitor: bool,
+    /// Latency-compensated local metronome click, and its fine tuning (ms).
+    local_click: bool,
+    click_offset_ms: f32,
+    /// Receive the band's mix in stereo (else its mono fold-down, half the download).
+    stereo_mix: bool,
 }
 
 impl Default for Settings {
@@ -94,14 +104,18 @@ impl Default for Settings {
             input_device: None,
             output_device: None,
             input_channel: 0,
-            stereo_input: false,
+            input_channel_2: 1,
+            input_mode: InputMode::Mono,
             buffer: 128,
             jitter_frames: 2,
             auto_jitter: true,
-            input_gain: 1.0,
+            input_gain_db: [0.0; 2],
             monitor_gain: 0.0,
             output_gain: 1.0,
             self_monitor: false,
+            local_click: false,
+            click_offset_ms: 0.0,
+            stereo_mix: true,
         }
     }
 }
@@ -136,6 +150,7 @@ pub struct ClientApp {
     state: State,
     error: Option<String>,
     input_meter: f32,
+    input_meter_2: f32,
     output_meter: f32,
     diagnosis: Option<Diagnosis>,
 }
@@ -205,7 +220,7 @@ impl ClientApp {
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
         let controls = Arc::new(AudioControls::new(
-            settings.input_gain,
+            settings.input_gain_db,
             settings.monitor_gain,
             false,
         ));
@@ -222,6 +237,7 @@ impl ClientApp {
             state: State::Idle,
             error: None,
             input_meter: 0.0,
+            input_meter_2: 0.0,
             output_meter: 0.0,
             diagnosis: None,
         };
@@ -299,11 +315,16 @@ impl ClientApp {
         let server = self.settings.server.trim().to_owned();
         let name = self.settings.name.trim().to_owned();
         let password = self.password.clone();
-        let flags = if self.settings.self_monitor {
-            FLAG_SELF_MONITOR
-        } else {
-            0
-        };
+        let mut flags = 0;
+        if self.settings.self_monitor {
+            flags |= FLAG_SELF_MONITOR;
+        }
+        if self.settings.input_mode == InputMode::Split {
+            flags |= FLAG_SPLIT_TRACKS;
+        }
+        if !self.settings.stereo_mix {
+            flags |= FLAG_MONO_MIX;
+        }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Connection::connect(
@@ -344,7 +365,11 @@ impl ClientApp {
                 self.settings.auto_jitter,
             )
         }) {
-            Ok(session) => State::Connected(Box::new(session)),
+            Ok(session) => {
+                session.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
+                session.set_mono_mix(!self.settings.stereo_mix);
+                State::Connected(Box::new(session))
+            }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 State::Idle
@@ -358,7 +383,8 @@ impl ClientApp {
             input_device: self.settings.input_device.clone(),
             output_device: self.settings.output_device.clone(),
             input_channel: self.settings.input_channel,
-            stereo_input: self.settings.stereo_input,
+            input_channel_2: self.settings.input_channel_2,
+            input_mode: self.settings.input_mode,
             buffer_frames: (self.settings.buffer > 0).then_some(self.settings.buffer),
         }
     }
@@ -372,7 +398,26 @@ impl ClientApp {
 
     fn update_meters(&mut self) {
         self.input_meter = (self.input_meter * METER_DECAY).max(self.controls.take_input_peak());
+        self.input_meter_2 =
+            (self.input_meter_2 * METER_DECAY).max(self.controls.take_input_peak_2());
         self.output_meter = (self.output_meter * METER_DECAY).max(self.controls.take_output_peak());
+        // The gains may be set remotely (console GAIN knob, soundcheck): show and save
+        // what is actually applied.
+        for t in 0..2 {
+            self.settings.input_gain_db[t] = self.controls.input_gain_db(t);
+        }
+    }
+
+    /// Soundcheck news from the server: running (play now), then the results.
+    fn soundcheck_card(&self, ui: &mut Ui, info: &SoundcheckInfo) {
+        label(ui, "Soundcheck");
+        let running = info.phase == SOUNDCHECK_RUNNING;
+        for (i, line) in crate::session::soundcheck_text(info).iter().enumerate() {
+            let warn = line.contains("·") || line.contains("no signal");
+            let color = if running || warn { WARN } else { OK };
+            let size = if running && i == 0 { 18.0 } else { 14.0 };
+            ui.label(RichText::new(line).color(color).size(size));
+        }
     }
 
     fn session(&self) -> Option<&Session> {
@@ -409,10 +454,14 @@ impl ClientApp {
                         .size(12.0),
                 );
                 ui.label(
-                    RichText::new(format!("id {}", crate::build_info::fingerprint()))
-                        .color(DIM)
-                        .size(12.0)
-                        .monospace(),
+                    RichText::new(format!(
+                        "v{} · id {}",
+                        crate::build_info::VERSION,
+                        crate::build_info::fingerprint()
+                    ))
+                    .color(DIM)
+                    .size(12.0)
+                    .monospace(),
                 )
                 .on_hover_text(format!(
                     "EpicJam client {}\nCompare the id with the one shown under the download \
@@ -572,29 +621,9 @@ impl ClientApp {
                     );
                     ui.end_row();
 
-                    ui.label(RichText::new("Channel").color(MUTED));
+                    ui.label(RichText::new("Channels").color(MUTED));
                     let channels = self.selected_input().map_or(2, |d| d.channels.max(1)) as usize;
-                    // A stereo pair needs two channels: N and N+1.
-                    self.settings.stereo_input &= channels >= 2;
-                    let last = channels - 1 - usize::from(self.settings.stereo_input);
-                    self.settings.input_channel = self.settings.input_channel.min(last);
-                    ui.horizontal(|ui| {
-                        let mut shown = self.settings.input_channel + 1;
-                        ui.add(egui::DragValue::new(&mut shown).range(1..=last + 1))
-                            .on_hover_text(
-                                "Channel of your audio interface carrying the instrument.",
-                            );
-                        self.settings.input_channel = shown - 1;
-                        if self.settings.stereo_input {
-                            ui.label(RichText::new(format!("+ {}", shown + 1)).color(DIM));
-                        }
-                        ui.add_enabled_ui(channels >= 2, |ui| {
-                            toggle(ui, &mut self.settings.stereo_input, "Stereo").on_hover_text(
-                                "Send this channel and the next as a stereo pair \
-                                 (keyboards, stereo effects). Doubles your upload.",
-                            );
-                        });
-                    });
+                    self.channel_row(ui, channels);
                     ui.end_row();
 
                     ui.label(RichText::new("Output").color(MUTED));
@@ -653,6 +682,47 @@ impl ClientApp {
         }
     }
 
+    /// Input mode and the channel(s) it uses, for a device with `channels` inputs.
+    fn channel_row(&mut self, ui: &mut Ui, channels: usize) {
+        let s = &mut self.settings;
+        if channels < 2 {
+            s.input_mode = InputMode::Mono;
+        }
+        s.input_channel = s.input_channel.min(channels - 1);
+        s.input_channel_2 = s.input_channel_2.min(channels - 1);
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(channels >= 2, |ui| {
+                egui::ComboBox::from_id_salt("input-mode")
+                    .width(130.0)
+                    .selected_text(input_mode_label(s.input_mode))
+                    .show_ui(ui, |ui| {
+                        for m in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
+                            ui.selectable_value(&mut s.input_mode, m, input_mode_label(m));
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Mono: one channel. Stereo: two channels as one stereo source \
+                         (keyboards, stereo effects). 2 tracks: two channels sent as \
+                         separate tracks (e.g. voice + guitar), each with its own fader \
+                         on the server. Stereo and 2 tracks double your upload.",
+                    );
+            });
+            let (first, second) = match s.input_mode {
+                InputMode::Mono => ("", ""),
+                InputMode::Stereo => ("L", "R"),
+                InputMode::Split => ("1", "2"),
+            };
+            channel_value(ui, first, &mut s.input_channel, channels);
+            if s.input_mode.two_channels() {
+                if s.input_channel_2 == s.input_channel {
+                    s.input_channel_2 = (s.input_channel + 1) % channels;
+                }
+                channel_value(ui, second, &mut s.input_channel_2, channels);
+            }
+        });
+    }
+
     fn levels_card(&mut self, ui: &mut Ui) {
         label(ui, "Levels & monitoring");
         ui.spacing_mut().slider_width = (ui.available_width() - 240.0).clamp(80.0, 220.0);
@@ -660,20 +730,54 @@ impl ClientApp {
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Input gain").color(MUTED));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.input_gain, 0.0..=4.0)
+                let two = self.settings.input_mode == InputMode::Split;
+                for t in 0..if two { 2 } else { 1 } {
+                    let name = if two {
+                        format!("Gain track {}", t + 1)
+                    } else {
+                        "Input gain".to_owned()
+                    };
+                    ui.label(RichText::new(name).color(MUTED));
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut self.settings.input_gain_db[t],
+                                MIN_GAIN_DB..=MAX_GAIN_DB,
+                            )
+                            .suffix(" dB")
+                            .fixed_decimals(1)
                             .trailing_fill(true),
-                    )
-                    .changed()
-                {
-                    self.controls.set_input_gain(self.settings.input_gain);
+                        )
+                        .on_hover_text(
+                            "Level sent to the band. Also the GAIN knob of your strip in the \
+                             server's console: an admin or a soundcheck may set it for you.",
+                        )
+                        .changed()
+                    {
+                        self.controls
+                            .set_input_gain_db(t, self.settings.input_gain_db[t]);
+                    }
+                    ui.end_row();
                 }
-                ui.end_row();
 
-                ui.label(RichText::new("Sent to band").color(MUTED));
-                meter(ui, self.input_meter);
+                match self.settings.input_mode {
+                    InputMode::Mono => {
+                        ui.label(RichText::new("Sent to band").color(MUTED));
+                        meter(ui, self.input_meter);
+                    }
+                    mode => {
+                        let (a, b) = if mode == InputMode::Split {
+                            ("Track 1", "Track 2")
+                        } else {
+                            ("Sent left", "Sent right")
+                        };
+                        ui.label(RichText::new(a).color(MUTED));
+                        meter(ui, self.input_meter);
+                        ui.end_row();
+                        ui.label(RichText::new(b).color(MUTED));
+                        meter(ui, self.input_meter_2);
+                    }
+                }
                 ui.end_row();
 
                 ui.label(RichText::new("Local monitor").color(MUTED));
@@ -707,6 +811,20 @@ impl ClientApp {
 
                 ui.label(RichText::new("Headphones").color(MUTED));
                 meter(ui, self.output_meter);
+                ui.end_row();
+
+                ui.label(RichText::new("Return mix").color(MUTED));
+                if toggle(ui, &mut self.settings.stereo_mix, "Stereo")
+                    .on_hover_text(
+                        "The band's mix in stereo (~1.6 Mbit/s download), or off: its mono \
+                         fold-down, half the download (slow or shared connection, mono headphones).",
+                    )
+                    .changed()
+                {
+                    if let State::Connected(s) = &self.state {
+                        s.set_mono_mix(!self.settings.stereo_mix);
+                    }
+                }
                 ui.end_row();
 
                 ui.label(RichText::new("Jitter buffer").color(MUTED));
@@ -749,7 +867,50 @@ impl ClientApp {
                     self.controls.set_test_tone(self.test_tone);
                 }
                 ui.end_row();
+
+                ui.label(RichText::new("Local click").color(MUTED));
+                self.local_click_row(ui);
+                ui.end_row();
             });
+    }
+
+    /// Latency-compensated metronome: toggle, fine tuning and what it is doing.
+    fn local_click_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let mut changed = toggle(ui, &mut self.settings.local_click, "Ahead of time")
+                .on_hover_text(
+                    "Plays the server's metronome here, early by your latency, so that \
+                     what you play reaches the band exactly on the beat. The server then \
+                     stops sending you its click. No added latency.",
+                )
+                .changed();
+            if self.settings.local_click {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.settings.click_offset_ms)
+                            .range(-100.0..=100.0)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text("Fine tuning: positive = later. Usually 0.")
+                    .changed();
+            }
+            if changed {
+                if let State::Connected(s) = &self.state {
+                    s.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
+                }
+            }
+            if let Some(s) = self.session() {
+                let (text, color) = match s.status().local_click {
+                    LocalClickState::Off => (String::new(), DIM),
+                    LocalClickState::Waiting => ("waiting for the server".into(), WARN),
+                    LocalClickState::MetronomeOff => ("metronome off".into(), DIM),
+                    LocalClickState::Playing { lead_ms } => (format!("{lead_ms:.1} ms ahead"), OK),
+                };
+                ui.label(RichText::new(text).color(color).size(12.0));
+            }
+        });
     }
 
     fn stat_tiles(&self, ui: &mut Ui, s: &SessionStatus) {
@@ -955,6 +1116,17 @@ impl eframe::App for ClientApp {
                         _ => self.levels_card(ui),
                     });
                     let status = self.session().map(Session::status);
+                    // Running: while news keep coming; results: for a minute.
+                    if let Some((info, age)) = status.as_ref().and_then(|s| s.soundcheck) {
+                        let fresh = if info.phase == SOUNDCHECK_RUNNING {
+                            age < Duration::from_secs(2)
+                        } else {
+                            age < Duration::from_secs(60)
+                        };
+                        if fresh {
+                            bento_row(ui, &[1.0], 0.0, |_, ui| self.soundcheck_card(ui, &info));
+                        }
+                    }
                     match status {
                         Some(s) => self.stat_tiles(ui, &s),
                         None => bento_row(ui, &[1.0], 0.0, |_, ui| {
@@ -1169,6 +1341,25 @@ fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &
                 ui.selectable_value(selected, Some(d.name.clone()), text);
             }
         });
+}
+
+fn input_mode_label(mode: InputMode) -> &'static str {
+    match mode {
+        InputMode::Mono => "Mono",
+        InputMode::Stereo => "Stereo",
+        InputMode::Split => "2 tracks",
+    }
+}
+
+/// 1-based channel picker with a short prefix ("L", "R", "1", "2" or none).
+fn channel_value(ui: &mut Ui, prefix: &str, channel: &mut usize, channels: usize) {
+    if !prefix.is_empty() {
+        ui.label(RichText::new(prefix).color(DIM));
+    }
+    let mut shown = *channel + 1;
+    ui.add(egui::DragValue::new(&mut shown).range(1..=channels))
+        .on_hover_text("Input channel of your audio interface.");
+    *channel = shown - 1;
 }
 
 fn buffer_label(frames: u32) -> String {

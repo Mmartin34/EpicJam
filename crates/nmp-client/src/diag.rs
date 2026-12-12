@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 use nmp_core::audio::{FRAME_DURATION_US, SAMPLE_RATE};
 use nmp_core::diag::{ClientDiag, LatencyReport, Path, NA};
 use nmp_core::jitter::JitterBuffer;
-use nmp_core::protocol::Packet;
+use nmp_core::protocol::{gain_to_wire, Packet};
 use nmp_netprobe::FirstHop;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -128,6 +128,9 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
             client_time_us: now_us(),
             last_rtt_us: h.stats.rtt_us.load(Ordering::Relaxed),
             down_mode: h.stats.down_mode.load(Ordering::Relaxed),
+            flags: h.stats.ping_flags(),
+            input_gains: [0, 1].map(|t| gain_to_wire(h.controls.input_gain_db(t))),
+            gain_ack: h.stats.gain_ack.load(Ordering::Relaxed),
         });
         if let Ok(jb) = h.jitter.lock() {
             depth_sum += jb.depth() as u64;

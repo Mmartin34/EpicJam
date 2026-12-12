@@ -33,7 +33,10 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
   windows-client:
+    needs: version
     runs-on: windows-latest
+    env:
+      EPICJAM_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,7 +68,10 @@ jobs:
 
   # Apple Silicon natively, Intel Macs cross-compiled on the same arm64 runner.
   macos-client:
+    needs: version
     runs-on: macos-latest
+    env:
+      EPICJAM_VERSION: ${{ needs.version.outputs.version }}
     strategy:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
@@ -85,7 +91,10 @@ jobs:
   # Linux client (Ubuntu 26.04 in Docker) and ffmpeg.exe (MinGW cross-build): both
   # need Linux containers, which Windows runners do not have.
   linux-builds:
+    needs: version
     runs-on: ubuntu-latest
+    env:
+      EPICJAM_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/package-client-linux.sh
@@ -166,7 +175,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cat > notes.md <<EOF
+          # Hand-written notes for this tag (.github/release-notes/<tag>.md) come first.
+          : > notes.md
+          if [ -f ".github/release-notes/${GITHUB_REF_NAME}.md" ]; then
+            cat ".github/release-notes/${GITHUB_REF_NAME}.md" >> notes.md
+          fi
+          cat >> notes.md <<EOF
           ## Downloads
 
           | File | What |

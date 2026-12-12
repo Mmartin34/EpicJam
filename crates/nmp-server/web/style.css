@@ -148,7 +148,7 @@ tr:last-child td { border-bottom: 0; }
 .strip .top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); min-height: 22px; }
 .strip .kick { padding: 0 6px; border-radius: 6px; font-size: 12px; line-height: 18px; color: var(--muted); }
 .strip .kick:hover { color: var(--bad); border-color: var(--bad); }
-.strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: 42px; white-space: pre-line; }
+.strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: calc(5 * 1.35em); white-space: pre-line; }
 .strip .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .strip .btns button { padding: 3px 0; font-size: 11px; font-weight: 700; border-radius: 6px; }
 .strip .btns button.mute.on { background: var(--bad); border-color: var(--bad); color: #fff; }
@@ -157,7 +157,9 @@ tr:last-child td { border-bottom: 0; }
 .strip .jb button { padding: 0 6px; font-size: 11px; border-radius: 6px; }
 .strip .jb b { color: var(--fg); font-weight: 600; }
 
-.fz { display: flex; gap: 5px; height: 240px; justify-content: center; }
+/* margin-top:auto pins fader, readout and name to the strip bottom: strips share one height,
+   so faders stay aligned whatever the number of info lines above them. */
+.fz { display: flex; gap: 5px; height: 240px; justify-content: center; margin-top: auto; }
 .scale { position: relative; width: 22px; font-size: 9px; color: var(--dim); }
 .scale span { position: absolute; right: 0; transform: translateY(-50%); }
 .fader { position: relative; width: 26px; cursor: ns-resize; touch-action: none; }
@@ -167,6 +169,15 @@ tr:last-child td { border-bottom: 0; }
               background: linear-gradient(#5d6472, #3a404b 45%, #2a2f38 55%, #444b57); border: 1px solid #626a78;
               box-shadow: 0 2px 6px rgba(0,0,0,.6); }
 .fader .cap::after { content: ""; position: absolute; left: 3px; right: 3px; top: 16px; height: 2px; background: #e8eaed; }
+/* GAIN knob (trim): the musician's input gain. */
+.strip .trim { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.strip .trim .knob { width: 26px; height: 26px; border-radius: 50%; position: relative; flex: none;
+                     background: radial-gradient(circle at 35% 30%, #3a404c, #1b1f26 70%); border: 1px solid var(--line);
+                     box-shadow: 0 0 0 2px #0c0e12; touch-action: none; }
+.strip .trim .knob i { position: absolute; left: 50%; top: 3px; width: 2px; height: 9px; margin-left: -1px;
+                       border-radius: 1px; background: var(--accent); }
+body.is-admin .strip .trim .knob { cursor: ns-resize; }
+.strip .trim b { color: var(--fg); font-weight: 600; min-width: 34px; text-align: left; }
 .meter { position: relative; width: 10px; border-radius: 3px; background: #0c0e12; overflow: hidden;
          box-shadow: inset 0 0 0 1px #2a2f38; }
 .meter .lvl { position: absolute; left: 0; right: 0; bottom: 0; height: 0;
@@ -255,3 +266,24 @@ input[type=text]:focus, input[type=password]:focus, select:focus { border-color:
 .strip .btns { min-height: 24px; }.rec-settings { display: flex; gap: 6px; margin-bottom: 8px; }
 .rec-settings select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }
 body:not(.is-admin) .admin-only { display: none !important; }
+.rec-bulk { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;
+            font-size: 12px; color: var(--muted); }
+.rec-bulk button { padding: 3px 10px; font-size: 12px; }
+.tag.blocked { color: var(--bad); border-color: var(--bad); }
+.media-devices { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.media-devices select { width: 100%; padding: 4px 6px; font-size: 12px; }
+.media-devices label { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.sub a { color: var(--accent); }
+/* Help page */
+.help { align-items: start; }
+.help .toc { position: sticky; top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.help .toc a, .help-body a { color: var(--accent); text-decoration: none; font-size: 13px; }
+.help-body { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.help-body section { scroll-margin-top: 14px; line-height: 1.55; font-size: 14px; }
+.help-body p, .help-body ul, .help-body ol { margin: 6px 0 10px; }
+.help-body li { margin: 4px 0; }
+.help-body th { white-space: nowrap; vertical-align: top; width: 1%; padding-right: 16px; }
+.help-body td { vertical-align: top; white-space: normal; font-size: 14px; }
+.help-body code { background: var(--card-2); border: 1px solid var(--line); border-radius: 6px; padding: 0 5px; font-size: 12.5px; }
+@media (max-width: 900px) { .help .toc { position: static; } .help .s3, .help .s9 { grid-column: span 12; } }
+.s9 { grid-column: span 9; }

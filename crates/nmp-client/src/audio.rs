@@ -16,7 +16,7 @@
 //! Settings that can change while playing (gains, test tone) and level meters are
 //! shared with the UI through [`AudioControls`] atomics, read once per callback.
 
-use crate::net::AudioSender;
+use crate::net::{now_us, AudioSender, NetStats};
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -25,6 +25,9 @@ use cpal::{
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::dsp::Declicker;
 use nmp_core::jitter::JitterBuffer;
+use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
+use nmp_core::metronome::{ClickSchedule, LocalClick};
+use nmp_core::protocol::ClickInfo;
 use nmp_core::resample::{PullResampler, PushResampler};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +40,27 @@ const DEFAULT_MONITOR_BACKLOG: usize = 512;
 /// Name of the ASIO host as reported by cpal.
 const ASIO: &str = "ASIO";
 
+/// How the input channels are sent to the band.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InputMode {
+    /// One channel (`input_channel`).
+    #[default]
+    Mono,
+    /// `input_channel` left, `input_channel_2` right: one stereo source (keyboards,
+    /// stereo effects). 2x uplink.
+    Stereo,
+    /// `input_channel` and `input_channel_2` as two independent tracks (e.g. voice and
+    /// guitar), each with its own fader and pan on the server. Same uplink as stereo.
+    Split,
+}
+
+impl InputMode {
+    /// Frames carry two channels.
+    pub fn two_channels(self) -> bool {
+        self != Self::Mono
+    }
+}
+
 /// Device-level settings, fixed for the lifetime of the streams.
 #[derive(Debug, Clone, Default)]
 pub struct AudioOptions {
@@ -48,8 +72,9 @@ pub struct AudioOptions {
     pub output_device: Option<String>,
     /// Which channel of the input device carries the instrument (0-based).
     pub input_channel: usize,
-    /// Send `input_channel` and `input_channel + 1` as a stereo pair (2x uplink).
-    pub stereo_input: bool,
+    /// Second channel (0-based), used by [`InputMode::Stereo`] and [`InputMode::Split`].
+    pub input_channel_2: usize,
+    pub input_mode: InputMode,
     /// Requested device buffer in frames (`None` = driver default).
     pub buffer_frames: Option<u32>,
 }
@@ -74,12 +99,16 @@ impl StreamInfo {
 /// Lock-free settings and meters shared between the audio callbacks and the UI.
 #[derive(Debug)]
 pub struct AudioControls {
-    input_gain: AtomicU32,
+    /// Input gain of each track (linear): the console's GAIN knobs. Track 2 is only
+    /// used by the "2 tracks" mode; mono and stereo use track 1 for both sides.
+    input_gain: [AtomicU32; 2],
     monitor_gain: AtomicU32,
     /// Headphones level, applied to everything played (server mix + local monitor).
     output_gain: AtomicU32,
     test_tone: AtomicBool,
+    /// Sent levels: first input channel, and second channel (stereo / split modes).
     input_peak: AtomicU32,
+    input_peak_2: AtomicU32,
     output_peak: AtomicU32,
     /// Samples per callback actually delivered by the driver (may differ from the request).
     input_block: AtomicU32,
@@ -94,13 +123,15 @@ pub struct AudioControls {
 }
 
 impl AudioControls {
-    pub fn new(input_gain: f32, monitor_gain: f32, test_tone: bool) -> Self {
+    /// `input_gain_db`: GAIN of tracks 1 and 2 (dB).
+    pub fn new(input_gain_db: [f32; 2], monitor_gain: f32, test_tone: bool) -> Self {
         let c = Self {
-            input_gain: AtomicU32::new(0),
+            input_gain: [AtomicU32::new(0), AtomicU32::new(0)],
             monitor_gain: AtomicU32::new(0),
             output_gain: AtomicU32::new(1.0f32.to_bits()),
             test_tone: AtomicBool::new(test_tone),
             input_peak: AtomicU32::new(0),
+            input_peak_2: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
             input_block: AtomicU32::new(0),
             output_block: AtomicU32::new(0),
@@ -108,14 +139,30 @@ impl AudioControls {
             output_latency_us: AtomicU32::new(0),
             stream_error: Mutex::new(None),
         };
-        c.set_input_gain(input_gain);
+        c.set_input_gain_db(0, input_gain_db[0]);
+        c.set_input_gain_db(1, input_gain_db[1]);
         c.set_monitor_gain(monitor_gain);
         c
     }
 
-    /// Linear input gain, clamped to 0..=4.
-    pub fn set_input_gain(&self, g: f32) {
-        store_f32(&self.input_gain, sanitize(g, 4.0));
+    /// Input gain of `track` (0 or 1) in dB, clamped to the soundcheck range
+    /// (`nmp_core::loudness`, -40..+24 dB). Set by the user, the console's GAIN knob
+    /// or a soundcheck.
+    pub fn set_input_gain_db(&self, track: usize, db: f32) {
+        if let Some(a) = self.input_gain.get(track) {
+            let db = if db.is_finite() {
+                db.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+            } else {
+                0.0
+            };
+            store_f32(a, 10f32.powf(db / 20.0));
+        }
+    }
+
+    /// Input gain of `track` (0 or 1) in dB.
+    pub fn input_gain_db(&self, track: usize) -> f32 {
+        let g = self.input_gain.get(track).map_or(1.0, load_f32);
+        (20.0 * g.max(1e-6).log10()).clamp(MIN_GAIN_DB, MAX_GAIN_DB)
     }
 
     /// Software local monitor level (0 = off), clamped to 0..=2.
@@ -132,9 +179,15 @@ impl AudioControls {
         self.test_tone.store(on, Ordering::Relaxed);
     }
 
-    /// Peak level sent to the server since the previous call (resets it).
+    /// Peak level sent to the server since the previous call (resets it); with two
+    /// channels, the first one.
     pub fn take_input_peak(&self) -> f32 {
         f32::from_bits(self.input_peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// Peak level of the second input channel (stereo / split modes), resets it.
+    pub fn take_input_peak_2(&self) -> f32 {
+        f32::from_bits(self.input_peak_2.swap(0, Ordering::Relaxed))
     }
 
     /// Peak level played to the headphones since the previous call (resets it).
@@ -375,6 +428,7 @@ pub fn start(
     controls: Arc<AudioControls>,
     sender: AudioSender,
     jitter: Arc<Mutex<JitterBuffer>>,
+    stats: Arc<NetStats>,
 ) -> Result<AudioStreams> {
     let host = open_host(opts.host.as_deref())?;
     let host_name = host.id().name();
@@ -389,7 +443,13 @@ pub fn start(
     let in_supported = input.default_input_config()?;
     let out_supported = output.default_output_config()?;
     let in_channels = in_supported.channels() as usize;
-    let last_channel = opts.input_channel + usize::from(opts.stereo_input);
+    let two = opts.input_mode.two_channels();
+    let second = if two {
+        opts.input_channel_2
+    } else {
+        opts.input_channel
+    };
+    let last_channel = opts.input_channel.max(second);
     if last_channel >= in_channels {
         bail!(
             "input channel {} out of range (device has {in_channels})",
@@ -435,16 +495,17 @@ pub fn start(
 
     let capture = Capture {
         resampler: (in_rate != SAMPLE_RATE).then(|| PushResampler::new(in_rate, SAMPLE_RATE)),
-        stereo: opts.stereo_input,
         sink: CaptureSink {
             sender,
-            stereo: opts.stereo_input,
-            frame_len: FRAME_SIZE * (1 + usize::from(opts.stereo_input)),
+            stereo: two,
+            split: opts.input_mode == InputMode::Split,
+            frame_len: FRAME_SIZE * (1 + usize::from(two)),
             frame: Vec::with_capacity(2 * FRAME_SIZE),
             tone: Tone::default(),
             monitor: monitor_tx,
         },
         channel: opts.input_channel,
+        channel_2: second,
         channels: in_open,
         controls: controls.clone(),
     };
@@ -459,6 +520,7 @@ pub fn start(
         },
         resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
         channels: out_open,
+        click: ClickPlayer::new(stats, controls.clone()),
         controls,
         // Allow at most ~2 device buffers of backlog in the monitor path (L/R pairs).
         monitor_backlog: 2 * opts
@@ -632,22 +694,20 @@ where
                 &capture.controls.input_latency_us,
             );
             let block = capture.begin_block();
-            let mut peak = 0.0f32;
+            let mut peak = [0.0f32; 2];
             let read = |frame: &[T], ch: usize| {
                 frame
                     .get(ch)
                     .map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
             };
             for frame in data.chunks(capture.channels) {
+                // In mono mode `channel_2 == channel`: the source lands on both sides.
                 let l = read(frame, capture.channel);
-                let r = if capture.stereo {
-                    read(frame, capture.channel + 1)
-                } else {
-                    l
-                };
+                let r = read(frame, capture.channel_2);
                 capture.process([l, r], &block, &mut peak);
             }
-            publish_peak(&capture.controls.input_peak, peak);
+            publish_peak(&capture.controls.input_peak, peak[0]);
+            publish_peak(&capture.controls.input_peak_2, peak[1]);
             let frames = (data.len() / capture.channels) as u32;
             capture
                 .controls
@@ -669,6 +729,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = playout.channels;
+    let rate = cfg.sample_rate;
     let errors = playout.controls.clone();
     let mut latency = 0.0f32;
     let stream = device.build_output_stream(
@@ -681,6 +742,7 @@ where
                 &playout.controls.output_latency_us,
             );
             playout.source.trim_monitor_backlog(playout.monitor_backlog);
+            playout.click.begin_block(data.len() / channels, rate);
             let monitor_gain = load_f32(&playout.controls.monitor_gain);
             let output_gain = load_f32(&playout.controls.output_gain);
             let mut peak = 0.0f32;
@@ -711,7 +773,8 @@ where
 
 /// Live settings sampled once per input callback.
 struct BlockSettings {
-    gain: f32,
+    /// Left / right input gains (track 1 on both sides unless "2 tracks").
+    gain: [f32; 2],
     tone: bool,
     monitor: bool,
 }
@@ -720,18 +783,24 @@ struct BlockSettings {
 struct Capture {
     /// `None` when the device already runs at 48 kHz.
     resampler: Option<PushResampler<2>>,
-    /// Read `channel` and `channel + 1` (else `channel` on both sides).
-    stereo: bool,
     sink: CaptureSink,
+    /// Device channels read as left and right (equal in mono mode).
     channel: usize,
+    channel_2: usize,
     channels: usize,
     controls: Arc<AudioControls>,
 }
 
 impl Capture {
     fn begin_block(&self) -> BlockSettings {
+        let g1 = load_f32(&self.controls.input_gain[0]);
+        let g2 = if self.sink.split {
+            load_f32(&self.controls.input_gain[1])
+        } else {
+            g1
+        };
         BlockSettings {
-            gain: load_f32(&self.controls.input_gain),
+            gain: [g1, g2],
             tone: self.controls.test_tone.load(Ordering::Relaxed),
             monitor: load_f32(&self.controls.monitor_gain) > 0.0,
         }
@@ -739,8 +808,8 @@ impl Capture {
 
     /// Processes one device-rate input frame (L, R; equal for a mono source).
     #[inline]
-    fn process(&mut self, input: [f32; 2], block: &BlockSettings, peak: &mut f32) {
-        let x = input.map(|s| s * block.gain);
+    fn process(&mut self, input: [f32; 2], block: &BlockSettings, peak: &mut [f32; 2]) {
+        let x = [input[0] * block.gain[0], input[1] * block.gain[1]];
         match &mut self.resampler {
             None => self.sink.emit(x, block, peak),
             Some(r) => {
@@ -756,6 +825,8 @@ struct CaptureSink {
     sender: AudioSender,
     /// Frames are interleaved L/R when true, mono (left) otherwise.
     stereo: bool,
+    /// L and R are two separate tracks: the local monitor hears them both centred.
+    split: bool,
     /// Samples per network frame: `FRAME_SIZE`, or twice that in stereo.
     frame_len: usize,
     frame: Vec<f32>,
@@ -766,7 +837,7 @@ struct CaptureSink {
 
 impl CaptureSink {
     #[inline]
-    fn emit(&mut self, s: [f32; 2], block: &BlockSettings, peak: &mut f32) {
+    fn emit(&mut self, s: [f32; 2], block: &BlockSettings, peak: &mut [f32; 2]) {
         let [l, r] = if block.tone {
             let t = self.tone.next();
             [t, t]
@@ -775,10 +846,12 @@ impl CaptureSink {
         };
         // Whole pairs only, so L/R never swap; ring full -> drop (output not consuming).
         if block.monitor && self.monitor.slots() >= 2 {
-            let _ = self.monitor.push(l);
-            let _ = self.monitor.push(r);
+            let [ml, mr] = if self.split { [l + r; 2] } else { [l, r] };
+            let _ = self.monitor.push(ml);
+            let _ = self.monitor.push(mr);
         }
-        *peak = peak.max(l.abs()).max(r.abs());
+        peak[0] = peak[0].max(l.abs());
+        peak[1] = peak[1].max(r.abs());
         self.frame.push(l);
         if self.stereo {
             self.frame.push(r);
@@ -798,18 +871,129 @@ struct Playout {
     channels: usize,
     controls: Arc<AudioControls>,
     monitor_backlog: usize,
+    click: ClickPlayer,
 }
 
 impl Playout {
     #[inline]
     fn next_sample(&mut self, monitor_gain: f32) -> [f32; 2] {
-        match &mut self.resampler {
-            None => self.source.next(monitor_gain),
-            Some(r) => {
-                let source = &mut self.source;
-                r.pull(|| source.next(monitor_gain))
+        let Self {
+            source,
+            resampler,
+            click,
+            ..
+        } = self;
+        let mut generate = || {
+            let s = source.next(monitor_gain);
+            let c = click.next();
+            [s[0] + c, s[1] + c]
+        };
+        match resampler {
+            None => generate(),
+            Some(r) => r.pull(generate),
+        }
+    }
+}
+
+/// Latency-compensated local click, played in the output callback (48 kHz domain).
+///
+/// Each sample is tagged with the time it will be heard (client clock); the
+/// [`LocalClick`] generator starts a click when a beat of the schedule is reached.
+/// The schedule is the server's beat grid shifted earlier by everything between the
+/// musician playing and their sound being mixed on the server (see
+/// docs/ARCHITECTURE.md §9), so their playing lands on the server's beat. Adds no
+/// buffering: only atomics and a `try_lock` per callback.
+struct ClickPlayer {
+    stats: Arc<NetStats>,
+    controls: Arc<AudioControls>,
+    gen: LocalClick,
+    /// Heard time of the next 48 kHz sample (µs, `now_us` clock).
+    clock_us: f64,
+    info: Option<ClickInfo>,
+    version: u32,
+}
+
+/// A beat grid older than this is ignored (server gone, or no longer sending).
+const CLICK_INFO_MAX_AGE_US: u64 = 1_000_000;
+/// Time base jumps larger than this are applied at once; smaller ones are smoothed.
+const CLICK_RESYNC_US: f64 = 5_000.0;
+const SAMPLE_US: f64 = 1e6 / SAMPLE_RATE as f64;
+
+impl ClickPlayer {
+    fn new(stats: Arc<NetStats>, controls: Arc<AudioControls>) -> Self {
+        Self {
+            stats,
+            controls,
+            gen: LocalClick::default(),
+            clock_us: 0.0,
+            info: None,
+            version: 0,
+        }
+    }
+
+    /// Called at the start of each output callback (`frames` device frames at `rate`).
+    fn begin_block(&mut self, frames: usize, rate: u32) {
+        let now = now_us();
+        let wanted = self.stats.local_click.load(Ordering::Relaxed);
+        let fresh = now.saturating_sub(self.stats.click_info_rx_us.load(Ordering::Relaxed))
+            < CLICK_INFO_MAX_AGE_US;
+        if !(wanted && fresh) {
+            self.gen.set_schedule(ClickSchedule::default());
+            self.stats.click_lead_us.store(0, Ordering::Relaxed);
+            return;
+        }
+        // Time base: when this block's first sample will be heard. Driver timestamps
+        // jitter: follow them smoothly, jump only on large gaps.
+        let out_us = match self.controls.output_latency_us.load(Ordering::Relaxed) {
+            0 => frames as f64 * 1e6 / rate as f64,
+            us => us as f64,
+        };
+        let measured = now as f64 + out_us;
+        let error = measured - self.clock_us;
+        if error.abs() > CLICK_RESYNC_US {
+            self.clock_us = measured;
+        } else {
+            self.clock_us += error * 0.05;
+        }
+
+        let version = self.stats.click_info_version.load(Ordering::Acquire);
+        if version != self.version {
+            if let Ok(slot) = self.stats.click_info.try_lock() {
+                self.info = *slot;
+                self.version = version;
             }
         }
+        let (Some(info), Some(offset)) = (self.info, self.stats.server_offset()) else {
+            return;
+        };
+        let in_us = match self.controls.input_latency_us.load(Ordering::Relaxed) {
+            0 => self.controls.input_block.load(Ordering::Relaxed) as f64 * SAMPLE_US,
+            us => us as f64,
+        };
+        // From the musician playing to their sound in the server's mix: input
+        // buffering, filling one network frame, then (offset) uplink + clock offset,
+        // then waiting for the server's tick and jitter buffer.
+        let behind = in_us + FRAME_SIZE as f64 * SAMPLE_US + info.server_wait_us as f64;
+        let user = self.stats.click_offset_us.load(Ordering::Relaxed) as f64;
+        self.gen.set_schedule(ClickSchedule {
+            enabled: info.enabled,
+            anchor_us: info.beat_server_us as f64 - offset as f64 - behind + user,
+            period_us: info.period_ns as f64 / 1000.0,
+            anchor_in_bar: info.beat_in_bar,
+            beats_per_bar: info.beats_per_bar,
+            volume: info.volume as f32 / 255.0,
+        });
+        let up_us = self.stats.rtt_us.load(Ordering::Relaxed) as f64 / 2.0;
+        self.stats
+            .click_lead_us
+            .store((behind + up_us - user).max(0.0) as u32, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn next(&mut self) -> f32 {
+        let c = self.gen.next(self.clock_us);
+        self.clock_us += SAMPLE_US;
+        c
     }
 }
 
@@ -906,7 +1090,7 @@ mod tests {
 
     #[test]
     fn peak_meter_keeps_maximum_until_taken() {
-        let c = AudioControls::new(1.0, 0.0, false);
+        let c = AudioControls::new([0.0; 2], 0.0, false);
         publish_peak(&c.input_peak, 0.25);
         publish_peak(&c.input_peak, 0.75);
         publish_peak(&c.input_peak, 0.5);
@@ -916,8 +1100,11 @@ mod tests {
 
     #[test]
     fn gains_are_clamped_and_nan_safe() {
-        let c = AudioControls::new(10.0, f32::NAN, false);
-        assert_eq!(load_f32(&c.input_gain), 4.0);
+        let c = AudioControls::new([40.0, f32::NAN], f32::NAN, false);
+        assert!((c.input_gain_db(0) - MAX_GAIN_DB).abs() < 1e-3);
+        assert_eq!(c.input_gain_db(1), 0.0);
+        c.set_input_gain_db(1, -6.0);
+        assert!((load_f32(&c.input_gain[1]) - 0.501).abs() < 1e-3);
         assert_eq!(load_f32(&c.monitor_gain), 0.0);
     }
 }

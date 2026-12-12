@@ -16,6 +16,7 @@ pub mod config;
 pub mod control;
 pub mod downloads;
 pub mod engine;
+pub mod https_redirect;
 pub mod lanprobe;
 pub mod mixer;
 pub mod recorder;

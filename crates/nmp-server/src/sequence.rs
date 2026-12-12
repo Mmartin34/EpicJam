@@ -13,6 +13,7 @@
 
 use anyhow::{bail, Context, Result};
 use nmp_core::audio::SAMPLE_RATE;
+use nmp_core::tempo::{self, TempoMap};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -77,6 +78,11 @@ pub struct Sequence {
     pub name: String,
     pub music: Box<[i16]>,
     pub click: Box<[i16]>,
+    /// Beats found in the click track (see `nmp_core::tempo`), for the metronome sync.
+    pub tempo: Option<TempoMap>,
+    /// The click track was analysed (an option of the load: `tempo` is then `None`
+    /// only when no usable click was found).
+    pub tempo_analyzed: bool,
 }
 
 impl Sequence {
@@ -106,38 +112,62 @@ pub fn ffmpeg_available(ffmpeg: &Path) -> bool {
 
 /// Decodes a file with ffmpeg (blocking, seconds). Files without the click channels
 /// (e.g. plain stereo) fall back to music only, with a silent click track.
-pub fn decode(ffmpeg: &Path, path: &Path, name: &str, map: ChannelMap) -> Result<Sequence> {
+/// `detect_tempo`: also analyse the click track (tempo, bar) for the metronome sync.
+pub fn decode(
+    ffmpeg: &Path,
+    path: &Path,
+    name: &str,
+    map: ChannelMap,
+    detect_tempo: bool,
+) -> Result<Sequence> {
     let pcm = run_ffmpeg(ffmpeg, path, &map.pan_filter()).or_else(|e| {
         tracing::warn!(%name, "channel map {map:?} failed ({e:#}); loading as music only");
         decode_music_only(ffmpeg, path)
     })?;
-    Ok(split(name, &pcm))
+    Ok(split(name, &pcm, detect_tempo))
 }
 
 /// Decodes a plain stereo (or mono) file as music with a silent click, e.g. a
 /// recording played back into the band mix.
 pub fn decode_music(ffmpeg: &Path, path: &Path, name: &str) -> Result<Sequence> {
-    Ok(split(name, &decode_music_only(ffmpeg, path)?))
+    Ok(split(name, &decode_music_only(ffmpeg, path)?, false))
 }
 
-fn decode_music_only(ffmpeg: &Path, path: &Path) -> Result<Vec<i16>> {
+fn decode_music_only(ffmpeg: &Path, path: &Path) -> Result<Vec<u8>> {
     run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[0])
         .or_else(|_| run_ffmpeg(ffmpeg, path, FALLBACK_FILTERS[1]))
 }
 
-/// Splits interleaved [music L, music R, click] into a [`Sequence`].
-fn split(name: &str, pcm: &[i16]) -> Sequence {
-    let frames = pcm.as_chunks::<3>().0;
-    let mut music = Vec::with_capacity(frames.len() * 2);
-    let mut click = Vec::with_capacity(frames.len());
-    for &[l, r, c] in frames {
-        music.extend_from_slice(&[l, r]);
-        click.push(c);
+/// Splits ffmpeg's raw output (interleaved little-endian s16 [music L, music R,
+/// click]) into a [`Sequence`] in one pass, analysing the click track when asked
+/// (~10 ms for a song in release builds).
+fn split(name: &str, raw: &[u8], detect_tempo: bool) -> Sequence {
+    let frames = raw.as_chunks::<6>().0;
+    let mut music = vec![0i16; frames.len() * 2];
+    let mut click = vec![0i16; frames.len()];
+    for ((f, m), c) in frames
+        .iter()
+        .zip(music.as_chunks_mut::<2>().0)
+        .zip(click.iter_mut())
+    {
+        *m = [
+            i16::from_le_bytes([f[0], f[1]]),
+            i16::from_le_bytes([f[2], f[3]]),
+        ];
+        *c = i16::from_le_bytes([f[4], f[5]]);
+    }
+    let tempo = detect_tempo
+        .then(|| tempo::analyze(&click, SAMPLE_RATE))
+        .flatten();
+    if let Some(t) = &tempo {
+        tracing::info!(%name, bpm = t.bpm, beats_per_bar = t.beats_per_bar, "click track tempo detected");
     }
     Sequence {
         name: name.to_owned(),
         music: music.into(),
         click: click.into(),
+        tempo,
+        tempo_analyzed: detect_tempo,
     }
 }
 
@@ -161,8 +191,9 @@ fn demuxer(path: &Path) -> Result<&'static str> {
     })
 }
 
-/// Runs ffmpeg with `filter` (which must output 3 channels), returns interleaved s16.
-pub(crate) fn run_ffmpeg(ffmpeg: &Path, path: &Path, filter: &str) -> Result<Vec<i16>> {
+/// Runs ffmpeg with `filter` (which must output 3 channels), returns its raw output:
+/// interleaved little-endian s16 (converted once, by [`split`]).
+pub(crate) fn run_ffmpeg(ffmpeg: &Path, path: &Path, filter: &str) -> Result<Vec<u8>> {
     let out = Command::new(ffmpeg)
         // Local files only (an uploaded playlist cannot make ffmpeg fetch URLs), and
         // the demuxer is chosen from the validated extension.
@@ -183,17 +214,10 @@ pub(crate) fn run_ffmpeg(ffmpeg: &Path, path: &Path, filter: &str) -> Result<Vec
     if !out.status.success() {
         bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let samples: Vec<i16> = out
-        .stdout
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| i16::from_le_bytes(b))
-        .collect();
-    if samples.is_empty() {
+    if out.stdout.len() < 6 {
         bail!("ffmpeg produced no audio");
     }
-    Ok(samples)
+    Ok(out.stdout)
 }
 
 /// File name accepted in the library: no path, no hidden file, known extension.
@@ -383,11 +407,26 @@ mod tests {
     }
 
     #[test]
+    fn split_reads_music_and_click_from_raw_s16le() {
+        // Two frames of [L, R, click]: (1, -2, 3) and (-32768, 32767, 0).
+        let raw: Vec<u8> = [1i16, -2, 3, i16::MIN, i16::MAX, 0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let s = split("t", &raw, false);
+        assert_eq!(&*s.music, &[1, -2, i16::MIN, i16::MAX]);
+        assert_eq!(&*s.click, &[3, 0]);
+        assert!(!s.tempo_analyzed && s.tempo.is_none());
+    }
+
+    #[test]
     fn player_renders_with_gains_then_stops_at_end() {
         let seq = Arc::new(Sequence {
             name: "t".into(),
             music: [i16::MIN, 0].repeat(5).into(),
             click: vec![-16384; 5].into(),
+            tempo: None,
+            tempo_analyzed: false,
         });
         let mut p = SequencePlayer {
             sequence: Some(seq),

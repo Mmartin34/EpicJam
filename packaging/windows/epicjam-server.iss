@@ -69,7 +69,9 @@ Name: "{group}\Uninstall EpicJam Server"; Filename: "{uninstallexe}"
 Filename: "{sys}\icacls.exe"; Parameters: """{#DataDir}"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"; Flags: runhidden waituntilterminated
 Filename: "{sys}\icacls.exe"; Parameters: """{#DataDir}\logs"" /grant *S-1-5-32-545:(OI)(CI)RX"; Flags: runhidden waituntilterminated
 ; Admin account, server secret and TLS certificate (first install only; no-op later).
-Filename: "{app}\nmp-server.exe"; Parameters: "--data-dir ""{#DataDir}"" --init"; StatusMsg: "Initializing the server data..."; Flags: runhidden waituntilterminated
+; The admin password chosen on the wizard page goes through a temporary file, never
+; the command line (visible to other processes).
+Filename: "{app}\nmp-server.exe"; Parameters: "{code:InitParams}"; StatusMsg: "Initializing the server data..."; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam audio (UDP)"" dir=in action=allow protocol=UDP localport=7400 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam video STUN (UDP)"" dir=in action=allow protocol=UDP localport=3478 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EpicJam control room (TCP)"" dir=in action=allow protocol=TCP localport=8080 program=""{app}\nmp-server.exe"""; Tasks: firewall; Flags: runhidden waituntilterminated
@@ -93,12 +95,78 @@ Type: files; Name: "{group}\EpicJam control room.url"
 [Code]
 var
   AdminPassword: String;
+  // The installer user typed the admin password (else a random one is generated).
+  ChosenPassword: Boolean;
+  PasswordPage: TInputQueryWizardPage;
 
 procedure RunHidden(const Exe, Params: String);
 var
   Code: Integer;
 begin
   Exec(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// Accounts already exist (upgrade): the admin password is not asked again.
+function UsersExist: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{#DataDir}\users.json'));
+end;
+
+procedure InitializeWizard;
+begin
+  PasswordPage := CreateInputQueryPage(wpSelectTasks,
+    'Administrator password', 'Choose the password of the "admin" account',
+    'You will log in to the control room as "admin" with this password (10 characters ' +
+    'or more). Leave both fields empty to generate a random one, shown at the end.');
+  PasswordPage.Add('Password:', True);
+  PasswordPage.Add('Confirm the password:', True);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = PasswordPage.ID) and UsersExist;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = PasswordPage.ID then
+  begin
+    if PasswordPage.Values[0] <> PasswordPage.Values[1] then
+    begin
+      MsgBox('The two passwords are different.', mbError, MB_OK);
+      Result := False;
+    end
+    else if (PasswordPage.Values[0] <> '') and (Length(PasswordPage.Values[0]) < 10) then
+    begin
+      MsgBox('The password needs at least 10 characters.', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+function PasswordFile: String;
+begin
+  Result := ExpandConstant('{tmp}\admin-password.txt');
+end;
+
+// Parameters of `nmp-server --init`; writes the chosen password to a temporary file
+// (deleted right after, and {tmp} is removed at the end of the setup anyway).
+function InitParams(Param: String): String;
+var
+  Lines: TArrayOfString;
+begin
+  Result := '--data-dir "' + ExpandConstant('{#DataDir}') + '" --init';
+  ChosenPassword := (not UsersExist) and (PasswordPage.Values[0] <> '');
+  if ChosenPassword then
+  begin
+    SetArrayLength(Lines, 1);
+    Lines[0] := PasswordPage.Values[0];
+    if SaveStringsToUTF8File(PasswordFile, Lines, False) then
+      Result := Result + ' --admin-password-file "' + PasswordFile + '"'
+    else
+      ChosenPassword := False;
+  end;
 end;
 
 // Upgrade: stop the running server so its files can be replaced, and drop old
@@ -118,13 +186,20 @@ var
   Text: AnsiString;
 begin
   if CurStep = ssPostInstall then
+  begin
+    DeleteFile(PasswordFile);
     if LoadStringFromFile(ExpandConstant('{#DataDir}\initial-admin-password.txt'), Text) then
       AdminPassword := Trim(String(Text));
+  end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (AdminPassword <> '') then
+  if (CurPageID = wpFinished) and ChosenPassword then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      'Control room: https://localhost:8080 (accept the self-signed certificate once).' + #13#10 +
+      'First login: user "admin" with the password you chose.'
+  else if (CurPageID = wpFinished) and (AdminPassword <> '') then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       'Control room: https://localhost:8080 (accept the self-signed certificate once).' + #13#10 +
       'First login: user "admin", password: ' + AdminPassword + #13#10 +

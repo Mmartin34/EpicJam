@@ -9,13 +9,14 @@
 <body>
 <header>
   <h1>Epic<span>Jam</span></h1>
+  <span class="fmt num" id="version" title="EpicJam server version"></span>
   <span class="pill">Users</span>
   <span class="spacer"></span>
-  <div class="actions"><a href="/"><button>← Control room</button></a></div>
+  <div class="actions"><a href="/help"><button>Help</button></a><a href="/"><button>← Control room</button></a></div>
 </header>
 <main class="bento">
   <section class="card s8">
-    <div class="label">Accounts <span class="hint">admins manage users · every user can control the mixer</span></div>
+    <div class="label">Accounts <span class="hint">admins manage users · every user can control the mixer · a blocked user can neither play nor log in</span></div>
     <div class="list" id="users"></div>
     <div class="error" id="list-err"></div>
   </section>
@@ -28,6 +29,13 @@
       <div class="error" id="create-err"></div>
       <button class="primary">Create</button>
     </form>
+  </section>
+  <section class="card s12">
+    <div class="label">Server <span class="hint" id="server-hint"></span></div>
+    <p class="sub">Stops the audio engine and this control room for everyone (a recording in progress is
+      finished first). It does not start again by itself: see <a href="/help#admin">Help › Administration</a>.</p>
+    <button class="danger" id="stop-server">Stop the server</button>
+    <div class="error" id="stop-err"></div>
   </section>
 </main>
 <script src="/assets/admin.js"></script>

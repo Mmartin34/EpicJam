@@ -22,3 +22,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[profile.dev]
+# Unoptimised code is ~30x slower on the big loops (sequence decoding: minutes for
+# a song, audio engine late ticks); opt-level 1 keeps fast builds and debug info.
+opt-level = 1

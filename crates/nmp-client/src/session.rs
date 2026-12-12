@@ -9,6 +9,7 @@ use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, 
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
 use nmp_core::jitter::{JitterBuffer, JitterStats};
+use nmp_core::protocol::{gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -41,6 +42,23 @@ pub struct SessionStatus {
     /// Fatal audio driver error: the caller must drop the session (see
     /// `AudioControls::stream_error`).
     pub audio_error: Option<String>,
+    pub local_click: LocalClickState,
+    /// Last soundcheck news from the server and its age.
+    pub soundcheck: Option<(SoundcheckInfo, Duration)>,
+}
+
+/// What the latency-compensated local click is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LocalClickState {
+    Off,
+    /// Asked for, but no beat grid from the server yet (or a server without it).
+    Waiting,
+    /// The server's metronome is off: nothing to play.
+    MetronomeOff,
+    /// Playing, heard this long before the server's beat (ms).
+    Playing {
+        lead_ms: f64,
+    },
 }
 
 impl SessionStatus {
@@ -90,6 +108,17 @@ impl Session {
             session.jitter.clone(),
             session.stats.clone(),
             session.shutdown.clone(),
+            {
+                // GAIN knob / soundcheck: applied like the user's own Input gain.
+                let controls = controls.clone();
+                move |gains: [i16; 2]| {
+                    for (track, g) in gains.into_iter().enumerate() {
+                        if g != GAIN_UNCHANGED {
+                            controls.set_input_gain_db(track, gain_from_wire(g));
+                        }
+                    }
+                }
+            },
         )?);
         session.threads.push(spawn_pinger(
             &session.conn,
@@ -99,11 +128,15 @@ impl Session {
                 let jitter = session.jitter.clone();
                 move || jitter.lock().map_or(0, |jb| jb.stats().loss_events())
             },
+            {
+                let controls = controls.clone();
+                move || [0, 1].map(|t| gain_to_wire(controls.input_gain_db(t)))
+            },
         )?);
         let sender = AudioSender::new(
             &session.conn,
             session.stats.clone(),
-            audio_opts.stereo_input,
+            audio_opts.input_mode.two_channels(),
         )?;
         controls.clear_stream_error();
         session.streams = Some(audio::start(
@@ -111,6 +144,7 @@ impl Session {
             controls,
             sender,
             session.jitter.clone(),
+            session.stats.clone(),
         )?);
         Ok(session)
     }
@@ -174,12 +208,104 @@ impl Session {
             up_codec: self.stats.up_mode().label(),
             down_codec: self.stats.down_mode().label(),
             audio_error: self.controls.stream_error(),
+            local_click: self.local_click_state(),
+            soundcheck: self
+                .stats
+                .soundcheck
+                .lock()
+                .ok()
+                .and_then(|s| *s)
+                .map(|info| {
+                    let rx = self.stats.soundcheck_rx_us.load(Ordering::Relaxed);
+                    (info, Duration::from_micros(now_us().saturating_sub(rx)))
+                }),
+        }
+    }
+
+    /// Return mix: stereo, or its mono fold-down (half the download). Applied by the
+    /// server at the next ping (≤ 0.5 s).
+    pub fn set_mono_mix(&self, mono: bool) {
+        self.stats.mono_mix.store(mono, Ordering::Relaxed);
+    }
+
+    /// Latency-compensated local click on/off, with a fine tuning (ms, + = later).
+    /// Takes effect at the next ping (≤ 0.5 s): the server then stops sending its
+    /// metronome click to this musician and sends the beat grid instead.
+    pub fn set_local_click(&self, on: bool, offset_ms: f32) {
+        self.stats.local_click.store(on, Ordering::Relaxed);
+        let offset = if offset_ms.is_finite() {
+            (offset_ms.clamp(-100.0, 100.0) * 1000.0) as i32
+        } else {
+            0
+        };
+        self.stats.click_offset_us.store(offset, Ordering::Relaxed);
+    }
+
+    fn local_click_state(&self) -> LocalClickState {
+        if !self.stats.local_click.load(Ordering::Relaxed) {
+            return LocalClickState::Off;
+        }
+        let age = now_us().saturating_sub(self.stats.click_info_rx_us.load(Ordering::Relaxed));
+        let info = self.stats.click_info.lock().ok().and_then(|i| *i);
+        match info {
+            Some(i) if age < 1_000_000 => {
+                if i.enabled {
+                    LocalClickState::Playing {
+                        lead_ms: self.stats.click_lead_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    }
+                } else {
+                    LocalClickState::MetronomeOff
+                }
+            }
+            _ => LocalClickState::Waiting,
         }
     }
 }
 
 fn auto_range(min: u32) -> (u32, u32) {
     (min, AUTO_JITTER_MAX.max(min))
+}
+
+/// What a soundcheck tells this musician, one line each (CLI and GUI).
+pub fn soundcheck_text(info: &SoundcheckInfo) -> Vec<String> {
+    use nmp_core::loudness::{WARN_CLIP, WARN_LOW, WARN_NO_SIGNAL};
+    use nmp_core::protocol::{SOUNDCHECK_CANCELLED, SOUNDCHECK_RUNNING};
+    match info.phase {
+        SOUNDCHECK_RUNNING => vec![format!(
+            "play normally, as in a song: {} s left (the band's mix is muted meanwhile)",
+            info.remaining_s
+        )],
+        SOUNDCHECK_CANCELLED => vec!["cancelled".into()],
+        _ => {
+            let both = info.change[1] != GAIN_UNCHANGED || info.warnings[1] != 0;
+            let mut lines = Vec::new();
+            for t in 0..if both { 2 } else { 1 } {
+                let name = if both {
+                    format!("track {}: ", t + 1)
+                } else {
+                    String::new()
+                };
+                let w = info.warnings[t];
+                let mut line = if w & WARN_NO_SIGNAL != 0 {
+                    format!("{name}no signal heard, gain unchanged (check your input and channel)")
+                } else {
+                    let c = gain_from_wire(info.change[t]);
+                    format!(
+                        "{name}input gain {}{c:.1} dB",
+                        if c >= 0.0 { "+" } else { "" }
+                    )
+                };
+                if w & WARN_CLIP != 0 {
+                    line += " · it clipped: if it still distorts, lower your interface's gain";
+                }
+                if w & WARN_LOW != 0 {
+                    line += " · very quiet: raise your interface's gain (less noise)";
+                }
+                lines.push(line);
+            }
+            lines
+        }
+    }
 }
 
 impl Drop for Session {

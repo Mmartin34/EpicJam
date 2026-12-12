@@ -9,6 +9,7 @@
 <body>
 <header>
   <h1>Epic<span>Jam</span></h1>
+  <span class="fmt num" id="version" title="EpicJam server version"></span>
   <span class="pill"><span class="dot" id="engine-dot"></span><span id="engine-text">connecting…</span></span>
   <span class="fmt num" id="fmt"></span>
   <span class="spacer"></span>
@@ -16,6 +17,7 @@
     <button class="rec" id="rec-btn" title="Record the mix"><span class="dot"></span><span id="rec-text">REC</span></button>
     <button id="join-open">Join the jam</button>
     <a href="/admin" id="admin-link" hidden><button>Users</button></a>
+    <a href="/help" target="_blank" rel="noopener"><button title="How things work: inputs, mixer, GAIN and soundcheck, clicks, local click, video, administration">Help</button></a>
     <span class="who" id="who"></span>
     <button id="pw-btn" title="Change my password">Password</button>
     <button id="logout">Log out</button>
@@ -34,6 +36,11 @@
       <button id="cam-btn" title="Small video (240x180, 15 fps), sent browser to browser, never through the audio">Camera</button>
       <button id="mic-btn" title="Chat microphone, off by default. Use headphones: it can pick up your instrument">Mic</button>
     </div>
+    <div class="media-devices">
+      <select id="cam-device" title="Camera used for the video wall"></select>
+      <select id="mic-device" title="Microphone used for the chat (not your instrument: that goes through the EpicJam client)"></select>
+      <label title="By default the video pauses while your audio link is degraded (ADPCM), to leave it the bandwidth. Tick to keep the camera on anyway."><input type="checkbox" id="cam-keep"> Keep camera on (no auto-pause)</label>
+    </div>
     <div class="hint" id="wall-hint"></div>
     <div class="wall" id="wall"></div>
   </div>
@@ -41,7 +48,9 @@
 
 <main class="bento">
   <section class="card s12">
-    <div class="label">Mixer <span class="hint">drag faders · double-click = 0 dB · wheel = fine · M mute · S hear self · R include in recording</span></div>
+    <div class="label">Mixer <span class="hint">GAIN = musician's input level (admins) · drag faders · double-click = 0 dB · wheel = fine · M mute · S hear self · R include in recording</span>
+      <span class="hint warn" id="soundcheck-hint"></span>
+      <button id="soundcheck-btn" class="admin-only" title="Everyone plays normally for 8 s with the return mixes muted; then every GAIN is set so all tracks arrive at the same level, and problems (clipping, too quiet, no signal) are shown on the strips.">Soundcheck</button></div>
     <div class="console" id="console">
       <div class="placeholder" id="console-empty">No musician connected.</div>
     </div>
@@ -52,11 +61,13 @@
     <div class="row-gap" style="margin-bottom:12px">
       <select id="seq-select" style="flex:1;min-width:0"></select>
       <button id="seq-load">Load</button>
-      <button id="seq-upload-btn" class="admin-only">Upload…</button>
+      <label class="row-gap hint" title="Also analyse the click track at load (tempo, bar), to lock the metronome on it with Sync seq."><input type="checkbox" id="seq-tempo-detect"> Detect tempo</label>
+      <button id="seq-upload-btn" class="admin-only" title="Upload one or several files">Upload…</button>
       <button id="seq-delete" class="danger admin-only" title="Delete the selected file">✕</button>
-      <input type="file" id="seq-file" accept=".ac3,.eac3,.wav,.flac,.mp3,.ogg,.m4a" hidden>
+      <input type="file" id="seq-file" accept=".ac3,.eac3,.wav,.flac,.mp3,.ogg,.m4a" multiple hidden>
     </div>
     <div id="seq-loaded" class="sub" style="margin:0 0 8px">No sequence loaded.</div>
+    <div id="seq-tempo" class="hint" style="margin:-4px 0 8px"></div>
     <div class="progress" id="seq-progress" title="Click to seek"><div id="seq-bar" style="width:0"></div></div>
     <div class="row" style="margin-top:12px">
       <span class="row-gap">
@@ -69,7 +80,8 @@
   </section>
 
   <section class="card s3">
-    <div class="label">Metronome <button id="m-enabled">Off</button></div>
+    <div class="label">Metronome <button id="m-enabled">Off</button>
+      <button id="m-sync" title="Follow the loaded sequence's click track: its tempo, bar and beats, even when the tempo changes. The server click can stay off (beat display only).">Sync seq.</button></div>
     <div class="metro">
       <div class="col"><button data-bpm="-5">−5</button><button data-bpm="-1">−1</button></div>
       <div class="bpm num" id="m-bpm">120</div>
@@ -90,6 +102,10 @@
       <select id="rec-channels" title="Channels of the next recording">
         <option value="stereo">Stereo</option><option value="mono">Mono</option>
       </select>
+    </div>
+    <div class="rec-bulk admin-only">
+      <label class="row-gap"><input type="checkbox" id="rec-all"> All</label>
+      <button id="rec-del-sel" class="danger" disabled>Delete selected</button>
     </div>
     <div class="list" id="recordings"><span class="hint">No recording yet.</span></div>
   </section>
@@ -118,8 +134,8 @@
   <section class="card s12">
     <div class="label">Link quality</div>
     <table>
-      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
-      <tbody id="links"><tr><td colspan="10" class="empty">No musician connected.</td></tr></tbody>
+      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th title="Return mix the musician chose in their client: stereo, or mono (half the download)">Mix</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
+      <tbody id="links"><tr><td colspan="11" class="empty">No musician connected.</td></tr></tbody>
     </table>
   </section>
 

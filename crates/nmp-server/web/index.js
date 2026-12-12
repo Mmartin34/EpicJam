@@ -30,19 +30,25 @@ const meterFrac = (db) => Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER
 const hue = (id) => `hsl(${(id * 67) % 360} 70% 62%)`;
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
+// ---------- GAIN knob (trim): the musician's input gain, applied by their client ----------
+const TRIM_MIN = -40;
+const TRIM_MAX = 24;
+const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
+
 // ---------- Reusable fader + meter strip ----------
-function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, onStereo, onRec, onPan, onJb, onKick }) {
+function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, onRec, onPan, onJb, onKick, onTrim }) {
   const el = document.createElement('div');
   el.className = 'strip' + (kind ? ' ' + kind : '');
   const extra = [
     onSelf ? '<button class="self" title="Hear own signal in return mix">S</button>' : '',
-    onStereo ? '<button class="stereo" title="Stereo return mix (off: mono, half the bandwidth)">ST</button>' : '',
     onRec ? '<button class="recsel" title="Include in the recording">R</button>' : '',
   ].filter(Boolean);
   const btns = (onMute ? '<button class="mute" title="Mute">M</button>' : '<span></span>') +
     (extra.length ? extra.join('') : '<span></span>');
   el.innerHTML = `
     <div class="top"><span class="title"></span>${onKick ? '<button class="kick admin-only" title="Kick">✕</button>' : ''}</div>
+    <div class="trim"${onTrim ? '' : ' style="visibility:hidden"'} title="GAIN: this musician's input gain, applied by their client before sending (their Input gain slider follows). Admins: drag up/down, wheel = fine, double-click = 0 dB. A soundcheck sets it.">
+      <div class="knob"><i></i></div><b class="num">0.0</b></div>
     <div class="info num"></div>
     <div class="btns${extra.length > 1 ? ' three' : ''}">${btns}</div>
     <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Pan (double-click: centre)">
@@ -71,12 +77,44 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
   const readout = el.querySelector('.readout');
   const lvl = el.querySelector('.lvl');
   const hold = el.querySelector('.hold');
-  const st = { gain: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
+  const st = { gain: 0, trim: 0, trimEditedAt: 0, trimSent: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
 
   const render = () => {
     cap.style.top = `${(1 - gainToPos(st.gain, maxGain)) * 100}%`;
     readout.textContent = fmtDb(st.gain);
   };
+
+  // GAIN knob: 270° sweep from TRIM_MIN to TRIM_MAX.
+  const knob = el.querySelector('.trim .knob');
+  const trimLabel = el.querySelector('.trim b');
+  const renderTrim = () => {
+    knob.style.transform = `rotate(${((st.trim - TRIM_MIN) / (TRIM_MAX - TRIM_MIN)) * 270 - 135}deg)`;
+    trimLabel.textContent = fmtTrim(st.trim);
+  };
+  if (onTrim) {
+    const canEdit = () => document.body.classList.contains('is-admin');
+    const setTrim = (db, final) => {
+      st.trim = Math.round(Math.max(TRIM_MIN, Math.min(TRIM_MAX, db)) * 10) / 10;
+      st.trimEditedAt = performance.now();
+      renderTrim();
+      if (final || performance.now() - st.trimSent > 80) { st.trimSent = performance.now(); onTrim(st.trim); }
+    };
+    let drag = null; // { y, db }
+    knob.addEventListener('pointerdown', (e) => {
+      if (!canEdit()) return;
+      drag = { y: e.clientY, db: st.trim };
+      knob.setPointerCapture(e.pointerId);
+    });
+    knob.addEventListener('pointermove', (e) => { if (drag) setTrim(drag.db + (drag.y - e.clientY) * 0.25); });
+    knob.addEventListener('pointerup', () => { if (drag) { drag = null; setTrim(st.trim, true); } });
+    knob.addEventListener('dblclick', () => { if (canEdit()) setTrim(0, true); });
+    knob.addEventListener('wheel', (e) => {
+      if (!canEdit()) return;
+      e.preventDefault();
+      setTrim(st.trim - Math.sign(e.deltaY) * 0.5, true);
+    }, { passive: false });
+  }
+  renderTrim();
   const setLocal = (g, final) => {
     st.gain = Math.max(0, Math.min(maxGain, g));
     st.editedAt = performance.now();
@@ -105,7 +143,6 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
   };
   const mute = toggle('mute', onMute);
   const self = toggle('self', onSelf);
-  const stereo = toggle('stereo', onStereo);
   const rec = toggle('recsel', onRec);
   const panInput = el.querySelector('.pan input');
   const panLabel = el.querySelector('.pan b');
@@ -125,14 +162,16 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
 
   return {
     el,
-    // Server -> UI. Skipped while the user is touching this strip.
-    update({ gain, muted, selfOn, stereoOn, recOn, pan, jb, levelDb, info }) {
+    // Server -> UI. Skipped while the user is touching this strip. `trim`: GAIN (dB)
+    // as applied by the musician's client.
+    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, info, trim }) {
       const now = performance.now();
+      // The client confirms within a ping (≤ 0.5 s): hold the local value meanwhile.
+      if (trim !== undefined && now - st.trimEditedAt > 1500 && trim !== st.trim) { st.trim = trim; renderTrim(); }
       if (!st.dragging && now - st.editedAt > HOLD_MS) {
         st.gain = gain; render();
         if (mute) mute.classList.toggle('on', !!muted);
         if (self) self.classList.toggle('on', !!selfOn);
-        if (stereo) stereo.classList.toggle('on', !!stereoOn);
         if (rec) rec.classList.toggle('on', !!recOn);
         if (onPan && pan !== undefined) { const v = Math.round(pan * 100); panInput.value = v; showPan(v); }
         if (onJb && jb !== undefined) el.querySelector('.jb b').textContent = jb;
@@ -176,7 +215,7 @@ const masterStrip = makeStrip({
 });
 
 const consoleEl = $('console');
-const strips = new Map(); // client id -> strip
+const strips = new Map(); // client id (or "id:2" for a split uplink's track 2) -> strip
 consoleEl.append(seqStrip.el, seqClickStrip.el, clickStrip.el, masterStrip.el);
 
 function clientStrip(c) {
@@ -186,17 +225,65 @@ function clientStrip(c) {
   s = makeStrip({
     title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2,
     onGain: (g) => put({ gain: g }), onMute: (m) => put({ muted: m }),
-    onSelf: (v) => put({ self_monitor: v }), onStereo: (v) => put({ stereo: v }),
+    onSelf: (v) => put({ self_monitor: v }),
     onPan: (v) => put({ pan: v }), onJb: (v) => put({ jitter_target: v }),
     onKick: () => quiet(api('DELETE', `/api/clients/${c.id}`)),
+    onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 0, db })),
   });
   strips.set(c.id, s);
   consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, click, master
   return s;
 }
 
+// Track 2 of a musician sending two separate tracks: its own fader, mute and pan.
+function trackStrip(c) {
+  const key = `${c.id}:2`;
+  let s = strips.get(key);
+  if (s) return s;
+  const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
+  s = makeStrip({
+    title: `#${c.id} · 2`, name: `${c.name} · 2`, color: hue(c.id), maxGain: 2,
+    onGain: (g) => put({ gain_2: g }), onMute: (m) => put({ muted_2: m }),
+    onPan: (v) => put({ pan_2: v }),
+    onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 1, db })),
+  });
+  strips.set(key, s);
+  clientStrip(c).el.after(s.el);
+  return s;
+}
+
+// ---------- Soundcheck (admin) ----------
+// Everyone plays normally for a few seconds with the return mixes muted; the server
+// then sets every GAIN so the tracks arrive at the same loudness.
+let soundcheckRunning = false;
+$('soundcheck-btn').onclick = async () => {
+  if (!soundcheckRunning && !confirm('Start a soundcheck? Every musician\'s return mix is muted for 8 s while they play normally, then their GAIN is set so everyone arrives at the same level.')) return;
+  try { await api('POST', '/api/soundcheck', { start: !soundcheckRunning }); } catch (e) { alert(e.message); }
+};
+function renderSoundcheck(s) {
+  soundcheckRunning = s != null;
+  $('soundcheck-btn').classList.toggle('on', soundcheckRunning);
+  $('soundcheck-btn').textContent = soundcheckRunning ? `Soundcheck ${s} s · cancel` : 'Soundcheck';
+  $('soundcheck-hint').textContent = soundcheckRunning ? `everyone plays normally… ${s} s · return mixes muted` : '';
+}
+// Strip line with the last soundcheck result of a track.
+const WARN = { 1: 'clipped', 2: 'very quiet: raise the interface gain', 4: 'no signal' };
+function soundcheckLine(change, warnings) {
+  const warns = Object.entries(WARN).filter(([bit]) => warnings & Number(bit)).map(([, t]) => t);
+  if (change == null && !warns.length) return '';
+  const head = change == null ? 'check' : `check ${change >= 0 ? '+' : ''}${change.toFixed(1)} dB`;
+  return `\n${head}${warns.length ? ' ⚠ ' + warns.join(', ') : ' ✓'}`;
+}
+
 // ---------- Metronome card ----------
+let metroSync = false;
+let metroSyncEditedAt = 0;
 $('m-enabled').addEventListener('click', () => { metro.enabled = !metro.enabled; sendMetro(); });
+$('m-sync').addEventListener('click', () => {
+  metroSync = !metroSync; metroSyncEditedAt = performance.now();
+  renderMetro();
+  quiet(api('PUT', '/api/metronome/sync', { enabled: metroSync }));
+});
 document.querySelectorAll('[data-bpm]').forEach((b) => b.addEventListener('click', () => {
   metro.bpm = Math.max(20, Math.min(300, Math.round(metro.bpm) + Number(b.dataset.bpm))); sendMetro();
 }));
@@ -206,23 +293,33 @@ document.querySelectorAll('[data-bpb]').forEach((b) => b.addEventListener('click
 function renderMetro(beat) {
   $('m-enabled').textContent = metro.enabled ? 'On' : 'Off';
   $('m-enabled').classList.toggle('on', metro.enabled);
-  $('m-bpm').textContent = Math.round(metro.bpm);
+  $('m-sync').classList.toggle('on', metroSync);
+  // Whole BPM when it is one (a detected 124.002 shows as 124), else one decimal.
+  const whole = Math.abs(metro.bpm - Math.round(metro.bpm)) < 0.05;
+  $('m-bpm').textContent = whole ? Math.round(metro.bpm) : metro.bpm.toFixed(1);
   $('m-bpb').textContent = metro.beats_per_bar;
   const beats = $('beats');
   if (beats.children.length !== metro.beats_per_bar) {
     beats.replaceChildren(...Array.from({ length: metro.beats_per_bar }, (_, i) =>
       Object.assign(document.createElement('div'), { className: 'beat' + (i === 0 ? ' first' : '') })));
   }
-  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', metro.enabled && i === beat));
+  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', (metro.enabled || metroSync) && i === beat));
 }
 
 // ---------- Sequence card ----------
 let seqState = null;
 let busy = false;
+// Shows the elapsed time while the server works (decoding a long file takes seconds).
 async function withBusy(label, fn) {
   if (busy) return;
-  busy = true; $('seq-hint').textContent = label;
-  try { await fn(); $('seq-hint').textContent = ''; } catch (e) { $('seq-hint').textContent = e.message; }
+  busy = true;
+  const start = performance.now();
+  const tick = () => { $('seq-hint').textContent = `${label} ${Math.floor((performance.now() - start) / 1000)} s`; };
+  tick();
+  const timer = setInterval(tick, 500);
+  const setLabel = (l) => { label = l; tick(); };
+  try { await fn(setLabel); $('seq-hint').textContent = ''; } catch (e) { $('seq-hint').textContent = e.message; }
+  clearInterval(timer);
   busy = false;
 }
 async function loadLibrary(select) {
@@ -238,18 +335,30 @@ async function loadLibrary(select) {
   for (const id of ['seq-load', 'seq-upload-btn', 'seq-delete']) $(id).disabled = !lib.ffmpeg && id !== 'seq-delete';
 }
 $('seq-upload-btn').onclick = () => $('seq-file').click();
+// Several files at once: uploaded one after the other (each streams to disk).
 $('seq-file').onchange = () => {
-  const f = $('seq-file').files[0];
-  if (!f) return;
-  withBusy(`Uploading ${f.name}…`, async () => {
-    await api('PUT', `/api/sequences/${encodeURIComponent(f.name)}`, undefined, f);
-    await loadLibrary(f.name);
+  const files = [...$('seq-file').files];
+  if (!files.length) return;
+  withBusy(`Uploading ${files.length} file(s)…`, async (setLabel) => {
+    const failed = [];
+    for (const [i, f] of files.entries()) {
+      setLabel(`Uploading ${i + 1}/${files.length}: ${f.name}…`);
+      try { await api('PUT', `/api/sequences/${encodeURIComponent(f.name)}`, undefined, f); }
+      catch (e) { failed.push(`${f.name}: ${e.message}`); }
+    }
+    await loadLibrary(files[files.length - 1].name);
+    if (failed.length) throw new Error(`Not uploaded: ${failed.join(' · ')}`);
   });
   $('seq-file').value = '';
 };
 $('seq-load').onclick = () => {
   const name = $('seq-select').value;
-  if (name) withBusy('Decoding…', () => api('POST', `/api/sequences/${encodeURIComponent(name)}/load`));
+  const tempo = $('seq-tempo-detect').checked;
+  if (name) withBusy(tempo ? 'Decoding + tempo…' : 'Decoding…', () => api('POST', `/api/sequences/${encodeURIComponent(name)}/load?tempo=${tempo}`));
+};
+try { $('seq-tempo-detect').checked = localStorage.getItem('epicjam.seq.tempo') === '1'; } catch { /* private mode */ }
+$('seq-tempo-detect').onchange = () => {
+  try { localStorage.setItem('epicjam.seq.tempo', $('seq-tempo-detect').checked ? '1' : ''); } catch { /* private mode */ }
 };
 $('seq-delete').onclick = () => {
   const name = $('seq-select').value;
@@ -269,6 +378,10 @@ $('seq-progress').onclick = (e) => {
 function renderSequence(s, rec) {
   seqState = s;
   $('seq-loaded').textContent = s ? `Loaded: ${s.name}` : 'No sequence loaded.';
+  $('seq-tempo').textContent = !s ? '' : !s.tempo_analyzed ? 'tempo not detected (tick "Detect tempo" before Load to sync the metronome)'
+    : s.bpm == null ? 'no click detected'
+    : `click ${s.bpm.toFixed(1)} BPM · ${s.beats_per_bar}/4${s.meter_detected ? '' : ' (assumed)'}`;
+  $('m-sync').disabled = !(s && s.bpm != null) && !metroSync;
   $('seq-time').textContent = s ? `${fmtTime(s.position_s)} / ${fmtTime(s.duration_s)}` : '0:00 / 0:00';
   $('seq-bar').style.width = s ? `${(s.position_s / Math.max(1, s.duration_s)) * 100}%` : '0';
   $('seq-play').textContent = s && s.playing ? '❚❚ Pause' : '▶ Play';
@@ -295,6 +408,33 @@ const sendRecSettings = () => quiet(api('PUT', '/api/record/settings', {
 }));
 $('rec-format').onchange = sendRecSettings;
 $('rec-channels').onchange = sendRecSettings;
+// Recordings ticked for a bulk delete (kept across list refreshes).
+const recSelected = new Set();
+function renderRecSelection() {
+  const boxes = [...document.querySelectorAll('#recordings input[type=checkbox]')];
+  $('rec-del-sel').disabled = !recSelected.size;
+  $('rec-del-sel').textContent = recSelected.size ? `Delete ${recSelected.size} selected` : 'Delete selected';
+  $('rec-all').checked = boxes.length > 0 && boxes.every((b) => b.checked);
+}
+$('rec-all').onchange = () => {
+  for (const b of document.querySelectorAll('#recordings input[type=checkbox]')) {
+    if (b.disabled) continue;
+    b.checked = $('rec-all').checked;
+    if (b.checked) recSelected.add(b.value); else recSelected.delete(b.value);
+  }
+  renderRecSelection();
+};
+$('rec-del-sel').onclick = async () => {
+  const files = [...recSelected];
+  if (!files.length || !confirm(`Delete ${files.length} recording(s)? This cannot be undone.`)) return;
+  const failed = [];
+  for (const f of files) {
+    try { await api('DELETE', `/api/recordings/${encodeURIComponent(f)}`); recSelected.delete(f); }
+    catch (e) { failed.push(`${f}: ${e.message}`); }
+  }
+  await loadRecordings().catch(() => {});
+  if (failed.length) alert(`Not deleted:\n${failed.join('\n')}`);
+};
 async function loadRecordings() {
   const r = await api('GET', '/api/recordings');
   $('rec-btn').disabled = !r.ffmpeg;
@@ -304,10 +444,16 @@ async function loadRecordings() {
     $('rec-channels').value = r.settings.stereo ? 'stereo' : 'mono';
   }
   const box = $('recordings');
-  if (!r.files.length) { box.innerHTML = '<span class="hint">No recording yet.</span>'; return; }
+  const names = new Set(r.files.map((f) => f.file));
+  for (const f of [...recSelected]) if (!names.has(f) || f === recFile) recSelected.delete(f);
+  if (!r.files.length) { box.innerHTML = '<span class="hint">No recording yet.</span>'; renderRecSelection(); return; }
   box.replaceChildren(...r.files.map((f) => {
     const row = document.createElement('div');
     row.className = 'item';
+    const pick = Object.assign(document.createElement('input'), { type: 'checkbox', className: 'admin-only', value: f.file, title: 'Select for deletion' });
+    pick.checked = recSelected.has(f.file);
+    pick.disabled = f.file === recFile;
+    pick.onchange = () => { if (pick.checked) recSelected.add(f.file); else recSelected.delete(f.file); renderRecSelection(); };
     const a = Object.assign(document.createElement('a'), { className: 'grow', href: `/recordings/${encodeURIComponent(f.file)}`, textContent: f.file });
     const size = Object.assign(document.createElement('span'), { className: 'hint', textContent: `${(f.size / 1048576).toFixed(1)} MB` });
     const del = Object.assign(document.createElement('button'), { className: 'danger admin-only', textContent: '✕', title: 'Delete' });
@@ -324,9 +470,10 @@ async function loadRecordings() {
       } catch (e) { alert(e.message); }
       play.disabled = false;
     };
-    row.append(a, size, play, del);
+    row.append(pick, a, size, play, del);
     return row;
   }));
+  renderRecSelection();
 }
 function renderRecord(r) {
   const was = recActive;
@@ -396,7 +543,7 @@ const fmtUptime = (s) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60
 function renderLinks(clients) {
   const tbody = $('links');
   if (!clients.length) {
-    tbody.innerHTML = '<tr><td colspan="10" class="empty">No musician connected.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" class="empty">No musician connected.</td></tr>';
     return;
   }
   tbody.replaceChildren(...clients.map((c) => {
@@ -408,6 +555,7 @@ function renderLinks(clients) {
       [`${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3)],
       [`${c.jb_depth}/${c.jb_target}`, ''],
       [`${c.up_codec} / ${c.down_codec}`, degraded ? 'warn' : ''],
+      [c.stereo ? 'Stereo' : 'Mono', ''],
       [c.lost, cls(c.lost, 1, 50)], [c.late, cls(c.late, 1, 50)], [c.underruns, cls(c.underruns, 1, 50)],
       [c.recovered, c.recovered ? 'warn' : ''],
     ];
@@ -503,6 +651,9 @@ function render(state) {
   $('t-up-sub').textContent = `${state.uptime_s.toFixed(0)} s`;
 
   if (performance.now() - metroEditedAt > HOLD_MS) metro = { ...state.metronome };
+  if (performance.now() - metroSyncEditedAt > HOLD_MS) metroSync = state.metronome_sync;
+  renderSoundcheck(state.soundcheck_s);
+  $('version').textContent = `v${state.version}`;
   renderMetro(state.metronome_beat);
   const rec = state.record;
   clickStrip.update({ gain: state.metronome.volume, muted: !state.metronome.enabled, recOn: rec.include_click, levelDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
@@ -510,15 +661,24 @@ function render(state) {
   renderSequence(state.sequence, rec);
   renderRecord(rec);
 
-  const alive = new Set(state.clients.map((c) => c.id));
+  const alive = new Set(state.clients.flatMap((c) => (c.split ? [c.id, `${c.id}:2`] : [c.id])));
   for (const [id, s] of strips) if (!alive.has(id)) { s.el.remove(); strips.delete(id); }
   for (const c of state.clients) {
     const rtt = c.rtt_ms == null ? '—' : c.rtt_ms.toFixed(1);
+    const input = c.split ? ' · track 1' : c.stereo_input ? ' · stereo in' : '';
+    const click = c.local_click ? '\nlocal click' : '';
     clientStrip(c).update({
-      gain: c.gain, muted: c.muted, selfOn: c.self_monitor, stereoOn: c.stereo, pan: c.pan,
-      jb: c.jb_target, levelDb: c.level_dbfs,
-      info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${c.stereo_input ? ' · stereo in' : ''}`,
+      gain: c.gain, muted: c.muted, selfOn: c.self_monitor, pan: c.pan,
+      jb: c.jb_target, levelDb: c.level_dbfs, trim: c.input_gain_db[0],
+      info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${input}${click}${soundcheckLine(c.soundcheck_change_db[0], c.soundcheck_warnings[0])}`,
     });
+    if (c.split) {
+      trackStrip(c).update({
+        gain: c.gain_2, muted: c.muted_2, pan: c.pan_2, levelDb: c.level_dbfs_2,
+        trim: c.input_gain_db[1],
+        info: `track 2\nsame link as #${c.id}${soundcheckLine(c.soundcheck_change_db[1], c.soundcheck_warnings[1])}`,
+      });
+    }
   }
   $('console-empty').style.display = n ? 'none' : '';
   renderLinks(state.clients);

@@ -10,11 +10,16 @@ use nmp_core::auth;
 use nmp_core::diag::ServerDiag;
 use nmp_core::jitter::JitterBuffer;
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
-use nmp_core::protocol::{seal, with_default_port, Packet, RejectReason, MAX_PACKET_SIZE};
+use nmp_core::protocol::{
+    is_sealed_server_packet, seal, split_tag, with_default_port, ClickInfo, Packet, RejectReason,
+    SoundcheckInfo, MAX_PACKET_SIZE, PING_LOCAL_CLICK, PING_MONO_MIX,
+};
 use nmp_core::stats::JitterEstimator;
 use std::io::ErrorKind;
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,6 +34,9 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(200);
 pub const DIAG_MAX_PONGS: usize = 256;
 /// Smoothing of the send-time average per frame.
 const SEND_SMOOTHING: f32 = 0.01;
+/// Window of the server clock offset minimum: long enough to catch a ping without
+/// queuing, short enough to follow the drift of the two clocks (±100 ppm).
+const OFFSET_WINDOW_US: u64 = 5_000_000;
 
 /// Microseconds since process start (monotonic). Used for RTT and latency measurement.
 pub fn now_us() -> u64 {
@@ -72,6 +80,28 @@ pub struct NetStats {
     /// Average time to encode, sign and send one frame (µs).
     pub send_us: AtomicU32,
     pub diag: DiagCollector,
+    /// Latency-compensated local click (see `audio` and docs/ARCHITECTURE.md §9):
+    /// the user wants it (sent in the pings).
+    pub local_click: AtomicBool,
+    /// The user wants the mono fold-down of the return mix (sent in the pings).
+    pub mono_mix: AtomicBool,
+    /// User fine tuning of the local click (µs, positive = later).
+    pub click_offset_us: AtomicI32,
+    /// min(server receive time - client send time) of recent pings, µs: clock offset
+    /// plus uplink delay without queuing. Exactly what the click compensation needs,
+    /// so an asymmetric link does not bias it.
+    pub server_offset_us: AtomicI64,
+    /// Last beat grid sent by the server, when (`now_us`) and a change counter.
+    pub click_info: Mutex<Option<ClickInfo>>,
+    pub click_info_rx_us: AtomicU64,
+    pub click_info_version: AtomicU32,
+    /// How long before its server beat the local click is heard (µs), for display.
+    pub click_lead_us: AtomicU32,
+    /// Sequence number of the last GAIN change applied (acknowledged in the pings).
+    pub gain_ack: AtomicU8,
+    /// Last soundcheck state from the server, and when (`now_us`).
+    pub soundcheck: Mutex<Option<SoundcheckInfo>>,
+    pub soundcheck_rx_us: AtomicU64,
 }
 
 impl NetStats {
@@ -81,6 +111,24 @@ impl NetStats {
 
     pub fn down_mode(&self) -> LinkMode {
         LinkMode::from_wire(self.down_mode.load(Ordering::Relaxed))
+    }
+
+    /// Flags of our pings: the live client choices.
+    pub fn ping_flags(&self) -> u8 {
+        let mut flags = 0;
+        if self.local_click.load(Ordering::Relaxed) {
+            flags |= PING_LOCAL_CLICK;
+        }
+        if self.mono_mix.load(Ordering::Relaxed) {
+            flags |= PING_MONO_MIX;
+        }
+        flags
+    }
+
+    /// Server clock offset known (at least one pong received).
+    pub fn server_offset(&self) -> Option<i64> {
+        let v = self.server_offset_us.load(Ordering::Relaxed);
+        (v != 0 && v != i64::MAX).then_some(v)
     }
 }
 
@@ -365,16 +413,19 @@ impl FrameSink for Arc<Mutex<JitterBuffer>> {
 }
 
 /// Spawns the receive thread: decodes mix packets into `sink`, handles Pong for RTT
-/// and the link mode, and diagnosis replies.
+/// and the link mode, diagnosis replies, and the server's sealed control packets:
+/// GAIN changes go to `on_gains` (wire gains, `GAIN_UNCHANGED` = keep).
 pub fn spawn_receiver<S: FrameSink>(
     conn: &Connection,
     mut sink: S,
     stats: Arc<NetStats>,
     shutdown: Arc<AtomicBool>,
+    mut on_gains: impl FnMut([i16; 2]) + Send + 'static,
 ) -> Result<JoinHandle<()>> {
     let socket = conn.socket()?;
     socket.set_read_timeout(Some(POLL_TIMEOUT))?;
     let token = conn.token;
+    let session_key = conn.session_key;
     let handle = std::thread::Builder::new()
         .name("nmp-net-rx".into())
         .spawn(move || {
@@ -383,6 +434,8 @@ pub fn spawn_receiver<S: FrameSink>(
             let mut buf = [0u8; 2048];
             let mut decoder = LinkDecoder::new(FRAME_SIZE);
             let mut jitter = JitterEstimator::default();
+            // Server clock offset: minimum over the current and the previous window.
+            let (mut off_cur, mut off_prev, mut off_since) = (i64::MAX, i64::MAX, now_us());
             while !shutdown.load(Ordering::Relaxed) {
                 let len = match socket.recv(&mut buf) {
                     Ok(len) => len,
@@ -402,7 +455,35 @@ pub fn spawn_receiver<S: FrameSink>(
                     }
                 };
                 let now = now_us();
-                match Packet::decode(&buf[..len]) {
+                // GAIN changes and soundcheck: only with our session's tag.
+                let datagram = &buf[..len];
+                let packet = if is_sealed_server_packet(datagram) {
+                    match split_tag(datagram) {
+                        Some((body, tag)) if auth::verify_tag(&session_key, body, tag) => {
+                            Packet::decode(body)
+                        }
+                        _ => {
+                            debug!("dropping a server control packet with a bad tag");
+                            continue;
+                        }
+                    }
+                } else {
+                    Packet::decode(datagram)
+                };
+                match packet {
+                    Ok(Packet::GainSet { seq, gains }) => {
+                        // Resent until acknowledged: apply each change once, so a
+                        // repeat cannot undo what the musician changed meanwhile.
+                        if stats.gain_ack.swap(seq, Ordering::Relaxed) != seq {
+                            on_gains(gains);
+                        }
+                    }
+                    Ok(Packet::Soundcheck(info)) => {
+                        if let Ok(mut slot) = stats.soundcheck.lock() {
+                            *slot = Some(info);
+                        }
+                        stats.soundcheck_rx_us.store(now, Ordering::Relaxed);
+                    }
                     Ok(Packet::Audio {
                         token: t,
                         seq,
@@ -449,6 +530,13 @@ pub fn spawn_receiver<S: FrameSink>(
                             .rtt_us
                             .store(rtt.min(u32::MAX as u64) as u32, Ordering::Relaxed);
                         stats.up_mode.store(up_mode, Ordering::Relaxed);
+                        if now.saturating_sub(off_since) > OFFSET_WINDOW_US {
+                            (off_prev, off_cur, off_since) = (off_cur, i64::MAX, now);
+                        }
+                        off_cur = off_cur.min(server_time_us as i64 - client_time_us as i64);
+                        stats
+                            .server_offset_us
+                            .store(off_cur.min(off_prev), Ordering::Relaxed);
                         if stats.diag.active.load(Ordering::Relaxed) {
                             if let Ok(mut pongs) = stats.diag.pongs.lock() {
                                 if pongs.len() < DIAG_MAX_PONGS {
@@ -468,6 +556,13 @@ pub fn spawn_receiver<S: FrameSink>(
                             *slot = Some(d);
                         }
                     }
+                    Ok(Packet::ClickInfo(info)) => {
+                        if let Ok(mut slot) = stats.click_info.lock() {
+                            *slot = Some(info);
+                        }
+                        stats.click_info_rx_us.store(now, Ordering::Relaxed);
+                        stats.click_info_version.fetch_add(1, Ordering::Release);
+                    }
                     Ok(_) => {}
                     Err(e) => debug!("invalid datagram: {e}"),
                 }
@@ -477,13 +572,15 @@ pub fn spawn_receiver<S: FrameSink>(
 }
 
 /// Spawns the ping thread: measures RTT, reports it to the server for the web UI,
-/// and asks for the downlink mode decided from `loss_events` (cumulative loss events
-/// of the receiving side, see `JitterStats::loss_events`).
+/// asks for the downlink mode decided from `loss_events` (cumulative loss events
+/// of the receiving side, see `JitterStats::loss_events`), and reports the input
+/// gains (`gains`, wire units) shown by the console's GAIN knobs.
 pub fn spawn_pinger(
     conn: &Connection,
     stats: Arc<NetStats>,
     shutdown: Arc<AtomicBool>,
     loss_events: impl Fn() -> u64 + Send + 'static,
+    gains: impl Fn() -> [i16; 2] + Send + 'static,
 ) -> Result<JoinHandle<()>> {
     let mut sender = conn.packet_sender()?;
     let handle = std::thread::Builder::new()
@@ -499,6 +596,9 @@ pub fn spawn_pinger(
                     client_time_us: now_us(),
                     last_rtt_us: rtt,
                     down_mode: down.to_wire(),
+                    flags: stats.ping_flags(),
+                    input_gains: gains(),
+                    gain_ack: stats.gain_ack.load(Ordering::Relaxed),
                 };
                 sender.send(&ping);
                 std::thread::sleep(PING_INTERVAL);

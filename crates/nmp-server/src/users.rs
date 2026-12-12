@@ -33,6 +33,23 @@ struct StoredUser {
     admin: bool,
     salt: String,
     key: String,
+    /// Blocked by an admin until this Unix time (seconds; `u64::MAX` = until unblocked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_until: Option<u64>,
+}
+
+impl StoredUser {
+    fn blocked(&self, now: u64) -> bool {
+        self.blocked_until.is_some_and(|t| t > now)
+    }
+
+    fn info(&self, now: u64) -> UserInfo {
+        UserInfo {
+            username: self.username.clone(),
+            admin: self.admin,
+            blocked_until: self.blocked_until.filter(|&t| t > now),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -45,6 +62,21 @@ struct UsersFile {
 pub struct UserInfo {
     pub username: String,
     pub admin: bool,
+    /// Set while the account is blocked (Unix seconds; `u64::MAX` = until unblocked).
+    pub blocked_until: Option<u64>,
+}
+
+impl UserInfo {
+    pub fn blocked(&self) -> bool {
+        self.blocked_until.is_some()
+    }
+}
+
+/// Current Unix time in seconds.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Debug)]
@@ -168,14 +200,8 @@ impl UserStore {
     }
 
     pub fn list(&self) -> Vec<UserInfo> {
-        let mut v: Vec<_> = self
-            .users
-            .iter()
-            .map(|u| UserInfo {
-                username: u.username.clone(),
-                admin: u.admin,
-            })
-            .collect();
+        let now = unix_now();
+        let mut v: Vec<_> = self.users.iter().map(|u| u.info(now)).collect();
         v.sort_by(|a, b| a.username.cmp(&b.username));
         v
     }
@@ -184,13 +210,12 @@ impl UserStore {
         self.users
             .iter()
             .find(|u| u.username == username)
-            .map(|u| UserInfo {
-                username: u.username.clone(),
-                admin: u.admin,
-            })
+            .map(|u| u.info(unix_now()))
     }
 
-    /// Checks a password (Argon2: ~20-50 ms, call from a blocking context).
+    /// Checks a password (Argon2: ~20-50 ms, call from a blocking context). A blocked
+    /// user with the right password is returned too ([`UserInfo::blocked`]): the
+    /// caller refuses the login with a clear message.
     pub fn verify(&self, username: &str, password: &str) -> Option<UserInfo> {
         let Some(u) = self.users.iter().find(|u| u.username == username) else {
             // Same cost as a real check, so response time does not reveal user names.
@@ -199,10 +224,7 @@ impl UserStore {
         };
         let salt = unhex::<SALT_LEN>(&u.salt)?;
         let stored = unhex::<KEY_LEN>(&u.key)?;
-        auth::keys_equal(&auth::derive_key(password, &salt), &stored).then(|| UserInfo {
-            username: u.username.clone(),
-            admin: u.admin,
-        })
+        auth::keys_equal(&auth::derive_key(password, &salt), &stored).then(|| u.info(unix_now()))
     }
 
     pub fn create(&mut self, username: &str, password: &str, admin: bool) -> Result<()> {
@@ -217,6 +239,7 @@ impl UserStore {
             admin,
             salt,
             key,
+            blocked_until: None,
         });
         self.save()
     }
@@ -266,11 +289,53 @@ impl UserStore {
         self.save()
     }
 
-    /// Credentials for the audio engine.
+    /// Blocks a user until `until` (Unix seconds; `None` = until unblocked): no web
+    /// login and no audio handshake meanwhile. Persisted, so a restart keeps it.
+    pub fn block(&mut self, username: &str, until: Option<u64>) -> Result<()> {
+        let u = self
+            .users
+            .iter_mut()
+            .find(|u| u.username == username)
+            .with_context(|| format!("no user '{username}'"))?;
+        u.blocked_until = Some(until.unwrap_or(u64::MAX));
+        self.save()
+    }
+
+    pub fn unblock(&mut self, username: &str) -> Result<()> {
+        let u = self
+            .users
+            .iter_mut()
+            .find(|u| u.username == username)
+            .with_context(|| format!("no user '{username}'"))?;
+        u.blocked_until = None;
+        self.save()
+    }
+
+    /// Forgets the blocks that ended; true when the audio keys must be refreshed.
+    pub fn expire_blocks(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for u in &mut self.users {
+            if u.blocked_until.is_some() && !u.blocked(now) {
+                u.blocked_until = None;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.save() {
+                tracing::warn!("cannot save users: {e:#}");
+            }
+        }
+        changed
+    }
+
+    /// Credentials for the audio engine (blocked users excluded: they cannot join,
+    /// and the engine drops their current session).
     pub fn audio_keys(&self) -> Arc<AudioKeys> {
+        let now = unix_now();
         Arc::new(
             self.users
                 .iter()
+                .filter(|u| !u.blocked(now))
                 .filter_map(|u| Some((u.username.clone(), (unhex(&u.salt)?, unhex(&u.key)?))))
                 .collect(),
         )
@@ -367,6 +432,28 @@ mod tests {
         assert_eq!(s2.list().len(), 2);
         assert!(s2.verify("alice", "alice-password").is_some());
         assert_eq!(s2.audio_keys().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_users_lose_audio_access_until_the_block_ends() {
+        let dir = temp_dir("b");
+        let (mut s, _) = UserStore::open(&dir, Some("admin-password")).unwrap();
+        s.create("bob", "bob-password", false).unwrap();
+        let now = unix_now();
+        s.block("bob", Some(now + 60)).unwrap();
+        assert!(!s.audio_keys().contains_key("bob"));
+        assert!(s.verify("bob", "bob-password").is_some_and(|u| u.blocked()));
+        assert!(!s.expire_blocks(now), "still running");
+        // Persisted across a restart, then lifted once expired.
+        let (mut s, _) = UserStore::open(&dir, None).unwrap();
+        assert!(s.get("bob").is_some_and(|u| u.blocked()));
+        assert!(s.expire_blocks(now + 61));
+        assert!(s.audio_keys().contains_key("bob"));
+        s.block("bob", None).unwrap();
+        assert_eq!(s.get("bob").unwrap().blocked_until, Some(u64::MAX));
+        s.unblock("bob").unwrap();
+        assert!(!s.get("bob").unwrap().blocked());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

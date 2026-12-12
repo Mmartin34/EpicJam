@@ -65,7 +65,7 @@ flowchart LR
 
 | Crate        | Responsibility                                                         | I/O |
 |--------------|-------------------------------------------------------------------------|-----|
-| `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, DSP, stats estimators | none (pure, unit-tested) |
+| `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, soundcheck loudness, click-track tempo detection, DSP, stats estimators | none (pure, unit-tested) |
 | `nmp-netprobe` | First-hop (local link) RTT probe used by the latency diagnosis on both sides | ICMP |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
 | `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe and diagnosis | audio, UDP |
@@ -116,18 +116,21 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
-Protocol version 5.
+Protocol version 6.
 
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
-| Hello     | C -> S  | join (user name, flags e.g. self-monitor), zero-padded to 64 bytes |
+| Hello     | C -> S  | join (user name, flags: self-monitor, split tracks, mono return mix), zero-padded to 64 bytes |
 | Challenge | S -> C  | user's salt + nonce (a stateless server cookie)      |
 | Auth      | C -> S  | user, flags, nonce + HMAC-SHA256(Argon2id(password, salt), nonce) |
 | Welcome   | S -> C  | session token, client id, audio format check         |
 | Reject    | S -> C  | server full / bad credentials                        |
 | Audio   | both      | token, sequence number, codec id, payload (+ tag C -> S) |
-| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + tag |
+| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + flags (local click, mono mix) + input gain of each track + GainSet acknowledgement + tag |
 | Pong    | S -> C    | ping echo + server clock + uplink mode wanted        |
+| ClickInfo | S -> C  | metronome beat grid on the server clock, only to clients asking for a local click (§9) |
+| GainSet | S -> C    | new input gain of each track (console GAIN knob, soundcheck), resent until acknowledged + tag |
+| Soundcheck | S -> C | soundcheck progress, then each track's gain change and findings + tag |
 | Bye     | C -> S    | graceful leave + tag                                 |
 | DiagRequest | C -> S | start a latency diagnosis / fetch the server figures, padded + tag |
 | DiagReport  | S -> C | server figures of the diagnosis (`ServerDiag`)      |
@@ -138,6 +141,8 @@ with an 8-byte **tag**:
 `HMAC(session_key, packet)` truncated, where `session_key = HMAC(key, "session" ||
 nonce)` is known only to the client (from the password) and the server. The token
 only routes packets; the tag proves the sender (cost: 0.4 µs per packet, 8 bytes).
+The server's `GainSet` and `Soundcheck` carry the same tag the other way: they change
+what a musician sends, so the client rejects a spoofed one.
 
 **Why raw UDP**: TCP (and anything built on it, like WebSockets) retransmits and
 blocks on loss (head-of-line blocking): a lost packet would delay every following
@@ -277,9 +282,38 @@ on the audio thread.
   duplicated), placed with a balance pan law (centre = unity on both sides, so the
   mono fold-down is unchanged); sequences are stereo; clicks are centred. Each
   listener gets the stereo mix (`Pcm16Stereo`, codec 2) or its mono fold-down
-  (`Pcm16`), selectable per musician. A musician may also **send** stereo (two
-  input channels, e.g. a keyboard: `--stereo-input`), at twice the uplink.
+  (`Pcm16`), chosen by each musician in their client (`FLAG_MONO_MIX` at join, then
+  `PING_MONO_MIX` in the pings; the console only shows it): it is their headphones
+  and their download. A musician may also **send** stereo (two
+  input channels, any pair, e.g. a keyboard: `--stereo-input`), at twice the uplink.
   The client always plays stereo frames (mono mixes are duplicated on reception).
+* **Two separate tracks** (`FLAG_SPLIT_TRACKS` in `Hello`/`Auth`, `--split-tracks`,
+  "2 tracks" in the GUI): a musician singing and playing sends both inputs in the
+  stereo uplink, left = track 1, right = track 2, and the server mixes each as its
+  own mono source (fader, pan, mute, meter). No new codec, packet or buffer: the
+  bandwidth and latency of a stereo uplink. Each source is mixed through a 2x2 gain
+  matrix (`mixer::Gains`) instead of one gain per side, so a split source places its
+  tracks anywhere (4 multiply-adds per sample instead of 2), and the N−1 subtraction
+  uses the same matrix. More than two tracks would need a protocol change and
+  multiply the upload; two covers "voice + instrument" for the price of stereo.
+* **GAIN knob = the client's input gain.** Level differences between musicians come
+  from upstream of the software (instrument output, interface preamp, input gain),
+  so the fix is the input gain, applied by the **client** before sending: its meters
+  and local monitor follow, and it is saved with the client's settings. The client
+  reports its gains in every ping (tenths of dB); the console's knob sends a sealed
+  `GainSet` with a sequence number, resent every ~210 ms until the client
+  acknowledges it in a ping, and applied once per number (a repeat cannot undo a
+  change the musician made meanwhile). Admin only. Range −40..+24 dB.
+* **Soundcheck** (`nmp_core::loudness`, admin button): for 8 s every return mix is
+  replaced by silence (nobody hears the band while everybody plays at once) and each
+  track is measured inside the tick: ITU-R BS.1770 K-weighting (two biquads, the LUFS
+  filter), frames under -55 dB gated out, mean of the rest, and the peak. Then each
+  track's GAIN is set to `current + (-20 dB - loudness)` and sent with `GainSet`;
+  the results (change, and `WARN_CLIP` / `WARN_LOW` above +18 dB / `WARN_NO_SIGNAL`
+  under 1.5 s of playing) go to the console and to the client (`Soundcheck`). One shot
+  ("learn then freeze"): nothing moves while the band plays, unlike an automatic
+  gain that would pump or lift soft passages. Preallocated meters, a few float
+  operations per sample: no allocation, no added latency.
 * Musicians hear themselves **locally**: ideally with their audio interface's direct
   monitoring (zero latency), or with the client's software monitor
   (`--local-monitor`, lock-free ring between input and output callbacks).
@@ -315,10 +349,43 @@ with everyone else's audio and needs no clock synchronisation.
 Honest limitation: each musician hears the click `downlink` late and their playing
 reaches the server `uplink` later, so at the server each musician is offset by their
 own RTT. Players naturally lock onto what they hear, which mostly hides this for
-similar RTTs. **Planned improvement**: a latency-compensated *local* click — the
-client generates the click itself (same `Metronome` code from `nmp-core`), shifted
-earlier by its measured RTT, so that every musician's audio arrives at the server
-on the beat.
+similar RTTs.
+
+**Latency-compensated local click** ("Local click → Ahead of time" in the client,
+`--local-click`): the client plays the metronome itself, early by exactly the time
+its sound needs to reach the server's mix, so that the musician's playing lands on
+the server's beat whatever their distance.
+
+* The client sets `PING_LOCAL_CLICK` in its pings. The server then
+  leaves its metronome (not the sequence click) out of that musician's mix, and
+  ~5 times per second sends a `ClickInfo` to that session's address: next beat time
+  on the server clock (the mix position where the click would be rendered), beat
+  period, bar position, level, on/off, and how long this musician's frames wait on
+  the server (tick alignment + jitter buffer).
+* Clock: from the pongs, the client keeps `D = min(server receive time − client send
+  time)` over a 5–10 s window. D is the clock offset *plus* the uplink delay without
+  queuing — exactly the quantity needed, so the up/down asymmetry of the link does
+  not matter (no RTT/2 guess).
+* A beat at server time `T` must be *heard* at client time
+  `T − D − server_wait − one frame − input latency` (+ the user's fine tuning). The
+  output callback tags each 48 kHz sample with the time it will be heard (callback
+  time + driver output latency, smoothed) and `nmp_core::metronome::LocalClick`
+  starts a click when a beat is reached (same waveform as the server's).
+* Real-time: one `try_lock` per output callback (only when a new grid arrived),
+  atomics otherwise, no allocation, **no added buffering**. The click follows tempo,
+  bar, level and the sequence sync (the grid is recomputed by the engine from the
+  same state, in its housekeeping, never per sample). Without a recent grid (old
+  server, metronome off) the client plays nothing and the server click stays.
+
+**Following a sequence's click** (`nmp_core::tempo`, "Detect tempo" at load, then
+"Sync seq."): when a sequence is loaded with the option, its click track is analysed once on the decoding thread (onset detection,
+dominant beat spacing -> tempo; accented clicks, by level or by pitch via zero
+crossings -> bar length and downbeats; otherwise 4/4 from the first click). The result
+is a beat map (sample position and bar position of every click). With the sync on,
+the metronome takes that tempo and bar, and while the sequence plays it renders in
+"follow" mode: a beat starts exactly at each sequence click position (binary search in
+the map, once per tick, no allocation), so it stays locked through tempo changes and
+never drifts. The beat display follows even with the server click switched off.
 
 ## 10. Video wall and chat: strictly outside the audio path
 
@@ -343,7 +410,11 @@ the audio:
    sends one copy per viewer, so beyond ~5 cameras it gets heavy). Audio packets are
    DSCP EF, video is not.
 5. **Auto-pause**: a musician's video stops while their audio link is degraded
-   (ADPCM mode in either direction, §6) and resumes when it is clean.
+   (ADPCM mode in either direction, §6) and resumes when it is clean, unless they
+   tick "Keep camera on" (their choice: a steady picture over a weak link). A camera
+   track ended by the system (device unplugged, taken by another application, sleep)
+   is reopened every 3 s while the user wants it on. Camera and chat microphone are
+   chosen per browser among the devices it sees.
 6. The chat microphone is **off by default** (echo cancellation on): it picks up the
    instrument and headphones bleed otherwise.
 7. Chat history: last 200 messages, in memory only. Messages are length-limited,
@@ -362,7 +433,11 @@ it is for visual cues, not for sync.
 * **Web panel**: HTTPS (rustls, `ring` provider; self-signed certificate generated in
   `<data>/tls/` and reused, its SHA-256 logged at startup, or `NMP_TLS_CERT` /
   `NMP_TLS_KEY`; for Internet exposure prefer `docker-compose.proxy.yml`: Caddy with
-  Let's Encrypt). Login sets a random 256-bit session cookie (`HttpOnly; Secure;
+  Let's Encrypt). A plain `http://` request on the HTTPS port is detected from its
+  first byte (a TLS handshake starts with `0x16`) and answered with a 307 redirect to
+  the same host, port and path in `https://` (`https_redirect.rs`; `Host` and path
+  are validated, nothing else is served in clear; temporary so that no browser
+  caches it if TLS later moves to a reverse proxy). Login sets a random 256-bit session cookie (`HttpOnly; Secure;
   SameSite=Strict`, 24 h, in memory). Every request re-reads the user, so deleting
   or demoting someone takes effect immediately; changing one's password logs out
   the other browsers. **Login throttling**: 5 failures per 5 min per IP and per user
@@ -372,7 +447,16 @@ it is for visual cues, not for sync.
   never expose paths or ffmpeg output. Passwords: 10+ characters.
 * **Roles**: admins manage users, kick musicians, upload and delete sequences and
   delete recordings. Every logged-in user may drive the mixer, transport and
-  recording.
+  recording. Admins can also **disconnect** a user (audio session kicked, web
+  sessions removed) or **block** them for a while or until unblocked:
+  `blocked_until` is stored in `users.json`, blocked users are left out of the
+  engine's credentials (`SetUsers` drops their session, the handshake refuses them)
+  and refused by the web login and on every request; a web task lifts expired blocks.
+  Installers can set the first admin password without a command line
+  (`--admin-password-file`). An admin can also **stop the server** from the Users
+  page (`POST /api/server/stop`): same clean path as Ctrl+C / a service stop (a
+  recording in progress is finished first; open WebSockets get 3 s), exit code 0 so
+  neither systemd (`Restart=on-failure`) nor the Windows task restarts it.
 * **Uploads and ffmpeg**: uploads stream to disk (512 MB cap, never held in memory);
   ffmpeg runs with `-protocol_whitelist file,pipe` and a demuxer forced from the
   validated extension, so an uploaded file cannot make it fetch URLs.
@@ -423,8 +507,9 @@ it is for visual cues, not for sync.
    their own balance). Lower latency option: 64-sample frames (1.33 ms) at 48 kHz.
    (Lowering the sample rate would not help: buffers are sized in samples, devices
    run at 44.1/48 kHz, and quality would suffer.)
-4. **Timing** — latency-compensated local metronome; ✅ server-side recording (MP3/FLAC),
-   playback of takes into the mix, and backing sequences.
+4. **Timing** — ✅ latency-compensated local metronome; ✅ server-side recording (MP3/FLAC),
+   playback of takes into the mix, and backing sequences; ✅ metronome following the
+   sequence's click track.
 5. ✅ **Security** — accounts, HTTPS panel with login, roles and throttling,
    authenticated handshake and tagged audio packets, hardened container. Next:
    optional audio encryption.

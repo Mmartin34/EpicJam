@@ -19,11 +19,11 @@
 <p align="center"><i>How it works: each musician's client streams audio to the EpicJam server, which mixes it and sends everyone their own mix back in real time.</i></p>
 
 <p align="center">
-  <img src="docs/images/server-panel.png" alt="EpicJam web control room: the video wall sidebar on the left with two cameras and three audio-only musicians, the mixing console with four musicians, a stereo backing sequence and its click, the metronome and master while recording, and the band chat sidebar on the right" width="100%">
+  <img src="docs/images/server-panel.png" alt="EpicJam web control room: the video wall sidebar on the left with one camera and four audio-only musicians, the mixing console with a GAIN knob on each musician strip (one musician playing two separate tracks), the Soundcheck button, a backing sequence with its detected click tempo, the metronome synced to it and master while recording, and the band chat sidebar on the right" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/images/client.png" alt="EpicJam desktop client connected: levels and monitoring, round trip with the link mode of each direction, jitter buffer, device block, dropouts, and a latency diagnosis splitting the delay stage by stage" width="100%">
+  <img src="docs/images/client.png" alt="EpicJam desktop client connected with two separate tracks: per-track gain sliders mirrored by the console's GAIN knobs, track and headphones meters, stereo return mix, local click ahead of time, the soundcheck result card, round trip, jitter buffer, device block, dropouts, and a latency diagnosis splitting the delay stage by stage" width="100%">
 </p>
 
 <p align="center"><i>Top: the web control room: video wall (left), mixer, chat (right). Bottom: the musician's client with its latency diagnosis.</i></p>
@@ -76,18 +76,31 @@ a server exposed to the internet and handling live audio needs.
 * Adaptive link: a congested or lossy direction (Wi-Fi, saturated upload) switches
   to ADPCM with redundant copies of the previous frames, still with no codec delay,
   so isolated lost packets are rebuilt instead of concealed; back to PCM when clean.
-* Stereo return mix (or mono fold-down per musician to halve the bandwidth); stereo
-  uplink option for keyboards and stereo effects.
+* Stereo return mix, or its mono fold-down to halve the download (each musician's
+  choice, in the client); inputs
+  sent as **mono**, as a **stereo** pair (any two channels: keyboards, stereo effects),
+  or as **two separate tracks** (e.g. voice + guitar), each with its own fader, pan
+  and mute on the server, for the bandwidth of a stereo uplink.
+* **GAIN knob and soundcheck**: each strip's GAIN is the musician's input gain, set
+  from the console or the client (both stay in sync, saved by the client). One click
+  on **Soundcheck** measures every track for 8 s (return mixes muted) and sets every
+  GAIN so all musicians arrive at the same level, flagging clipping and too-quiet
+  inputs. Gain only: no added latency.
 * Adaptive jitter buffers on both sides, with automatic latency trimming after bursts.
 * High-quality sample-rate conversion for devices stuck at 44.1 kHz (~0.5 ms).
 * Click-free loss concealment, NAT rebinding, real-time thread priority, DSCP EF marking.
 
 **Rehearsal tools**
-* Metronome rendered into the mix (BPM, beats per bar, accent, level).
+* Metronome rendered into the mix (BPM, beats per bar, accent, level), which can
+  **follow a sequence's click track** (tempo, bar and beats detected at load time),
+  or be played by each client **ahead of time** (latency-compensated local click), so
+  every musician lands on the beat at the server whatever their distance.
 * Backing sequences: music in stereo plus their own click track (any ffmpeg-readable
-  file; AC3 5.0 layout by default), decoded once, played sample-accurately.
+  file; AC3 5.0 layout by default), decoded once, played sample-accurately; several
+  files can be uploaded at once.
 * Recording of the full mix, MP3 320 kbps or FLAC 24-bit, stereo or mono, choosing
-  which of sequence / clicks go into the file; playback of a take into the band mix.
+  which of sequence / clicks go into the file; playback of a take into the band mix;
+  bulk deletion of takes.
 
 **Control room (web)**
 * Console-style mixer: one strip per musician (fader, peak meter, mute, pan, stereo,
@@ -95,9 +108,12 @@ a server exposed to the internet and handling live audio needs.
 * Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
   link mode of each direction) and the musicians' latency diagnoses.
 * **Video wall and text chat**: small camera tiles (240x180, peer-to-peer between
-  browsers, never through the server or the audio), optional chat microphone (off
-  by default), video paused automatically while your audio link is degraded.
-* Accounts with admin role, HTTPS, client downloads with build fingerprints.
+  browsers, never through the server or the audio), choice of camera and chat
+  microphone, optional chat microphone (off by default), video paused automatically
+  while your audio link is degraded (unless "Keep camera on"), camera reopened by
+  itself if the system stops it.
+* Accounts with admin role (disconnect or temporarily block a user), HTTPS, client
+  downloads with build fingerprints; the EpicJam version is shown in both UIs.
 
 **Client**
 * Desktop window (egui) or command line; ASIO (Windows), PipeWire (Linux), CoreAudio.
@@ -121,9 +137,11 @@ and the trade-offs.
 
 **Ready-made packages**: the [Releases](https://github.com/Mmartin34/EpicJam/releases)
 page has a **Windows server installer** (`EpicJam-Server-Setup-*.exe`: background
-service at boot, firewall rules, first admin password shown at the end) and a **Linux
+service at boot, firewall rules, admin password chosen during the setup or generated
+and shown at the end) and a **Linux
 server package** (`epicjam-server-*-linux-x86_64.tar.gz`: `tar xzf`, then
-`sudo ./epicjam/install.sh`), both including the Windows, Linux and macOS clients, plus the
+`sudo ./epicjam/install.sh`, which asks for the admin password), both including the
+Windows, Linux and macOS clients, plus the
 clients alone.
 
 **Docker** (any Linux host, or Docker Desktop):
@@ -134,7 +152,8 @@ docker compose logs nmp-server | grep admin     # first admin password
 ```
 
 * Forward **UDP 7400** (audio) from your router to the server.
-* The control room is on **https://localhost:8080** (self-signed certificate). To
+* The control room is on **https://localhost:8080** (self-signed certificate; typing
+  `http://` on that port redirects to `https://`). To
   reach it from the internet with a real certificate, see
   [Exposing the server](#exposing-the-server-on-the-internet).
 
@@ -190,13 +209,33 @@ Setup 6 and Docker) installs the server in `Program Files\EpicJam Server` with a
 minimal ffmpeg and the clients, keeps the data in `C:\ProgramData\EpicJam` (readable
 by administrators only, kept on uninstall) and runs it as a background scheduled task
 at boot (as SYSTEM, high priority). Logs: `C:\ProgramData\EpicJam\logs\server.log`
-(Start menu > EpicJam server log). The first admin password is shown at the end of the
-setup and kept in `initial-admin-password.txt` until an admin changes it.
+(Start menu > EpicJam server log). The setup asks for the `admin` password on the first
+install (leave it empty to generate one: it is then shown at the end of the setup and
+kept in `initial-admin-password.txt` until an admin changes it).
+
+### Starting and stopping the server
+
+The audio engine (UDP) and the control room (web) are one process: stopping it stops
+both.
+
+| Platform | Stop / start now | Do not start at boot / start at boot again |
+|---|---|---|
+| **Windows** (admin PowerShell) | `Stop-ScheduledTask "EpicJam Server"` / `Start-ScheduledTask "EpicJam Server"` | `Disable-ScheduledTask "EpicJam Server"` / `Enable-ScheduledTask "EpicJam Server"` |
+| **Linux** (systemd) | `sudo systemctl stop epicjam` / `sudo systemctl start epicjam` | `sudo systemctl disable epicjam` / `sudo systemctl enable epicjam` |
+| **Docker** | `docker compose stop` / `docker compose start` | `restart: "no"` instead of `unless-stopped` in `docker-compose.yml` |
+
+On Windows the same is available in the Task Scheduler (task "EpicJam Server": End,
+Run, Disable). Admins can also stop it from the control room (**Users** page, Server
+card: **Stop the server**); start it again with the commands above (Docker restarts
+the container by itself: use `docker compose stop` to keep it down). To refuse
+musicians without stopping the server, block their accounts on the Users page.
 
 ### Publishing a release
 
 Push a version tag: GitHub Actions (`.github/workflows/release.yml`) builds both
-clients, both server packages and publishes them with checksums.
+clients, both server packages and publishes them with checksums. The release text
+starts with `.github/release-notes/<tag>.md` when that file exists (commit it before
+tagging).
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
@@ -222,10 +261,10 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 |---|---|---|
 | `NMP_AUDIO_BIND` / `NMP_HTTP_BIND` | `0.0.0.0:7400` / `0.0.0.0:8080` | UDP audio and HTTPS panel addresses |
 | `NMP_ADMIN_PASSWORD` | random, logged once | password of the first `admin` account |
+| `NMP_ADMIN_PASSWORD_FILE` | none | same, read from a file (installers, Docker secrets) |
 | `NMP_DATA_DIR` | `data` (`/data` in Docker) | users, secrets, certificate, sequences, recordings |
 | `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 2.67 ms) |
 | `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of adaptive |
-| `NMP_MONO_MIX` | off | send mono return mixes by default (half the downlink) |
 | `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
 | `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | STUN server for the browsers' video wall (open/forward this UDP port), or disable it |
 | `NMP_MAX_CLIENTS` / `NMP_CLIENT_TIMEOUT_SECS` | `16` / `5` | capacity, silence before a musician is dropped |
@@ -240,32 +279,65 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 ### Using the control room
 
 **Accounts.** Admins manage accounts on the **Users** page and are the only ones who
-can kick musicians, upload or delete sequences and delete recordings. Every logged-in
+can kick musicians, upload or delete sequences and delete recordings. On the Users
+page they can also **Disconnect** someone (ends their audio session and logs them out
+of the control room; they may come back) or **Block** them for 15 min, 1 hour, 1 day,
+7 days or until unblocked (no audio, no control room meanwhile; kept across restarts).
+Every logged-in
 user can drive the mixer, transport, metronome and recording, and change their own
 password (which logs out their other browsers). Musicians use the same name and
 password in the client.
 
 <p align="center">
   <img src="docs/images/login.png" alt="EpicJam login page: user name and password, with an eye button to show the password" width="32%">
-  <img src="docs/images/users.png" alt="EpicJam Users page: four musicians and the admin, with Make admin, Set password and Delete buttons, and a New user form" width="66%">
+  <img src="docs/images/users.png" alt="EpicJam Users page: four musicians (one blocked for a while) and the admin, with Make admin, Set password, Disconnect, Block / Unblock and Delete buttons, a New user form, and a Server card to stop the server" width="66%">
 </p>
 
-**Mixer.** One strip per musician: dB fader (double-click = 0 dB, wheel = fine), peak
-meter with hold, **M** mute, **S** hear yourself from the server, **ST** stereo or mono
-return mix, pan (double-click = centre), jitter buffer, kick. Then **SEQ**, **SEQ
+**Mixer.** One strip per musician: **GAIN** knob (their input gain, see below), dB
+fader (double-click = 0 dB, wheel = fine), peak
+meter with hold, **M** mute, **S** hear yourself from the server, pan (double-click =
+centre), jitter buffer, kick. A musician sending **two
+tracks** gets a second strip (`#id · 2`: its own GAIN, fader, mute and pan): each track
+is placed with its own pan. Then **SEQ**, **SEQ
 CLICK**, **CLICK** (metronome) and **MASTER**. The **R** buttons choose what goes into
-the recording besides the musicians.
+the recording besides the musicians. Whether a musician receives a stereo or mono
+return mix is their choice in the client, shown in the **Mix** column of Link quality.
 
-**Sequences.** Upload a backing track (`.ac3`, or wav/flac/mp3/ogg/m4a), Load, Play.
+**GAIN and soundcheck.** The GAIN knob is the musician's **input gain**, like the trim
+of a mixing desk: their client applies it before sending (their meters and local
+monitor follow) and saves it, so their setup stays calibrated from one session to the
+next. Admins turn it from the console (drag, wheel, double-click = 0 dB; −40..+24 dB)
+and the client's slider follows; a change made in the client moves the knob. The
+**Soundcheck** button (admins) evens out the levels, which differ with every
+instrument, interface and setting: everyone plays normally for 8 s with the return
+mixes muted (nobody gets blasted), each track's loudness is measured (K-weighted like
+LUFS meters, silences ignored) and its GAIN set so every track arrives at about
+−20 dB RMS. One shot, nothing moves afterwards. Each strip and each client show the
+result and what a gain cannot fix: **clipped** (lower the interface's gain if it still
+distorts), **very quiet** (raise the interface's gain: digital gain also raises the
+noise), **no signal**. The faders then do the artistic balance. No added latency.
+
+**Sequences.** Upload one or several backing tracks (`.ac3`, or wav/flac/mp3/ogg/m4a),
+Load, Play.
 The music (channels 1+2) stays stereo and the click (channels 4+5) is a separate
 strip; a plain stereo file plays as music only. It is decoded once into memory and
-played inside the audio tick: **no added latency**.
+played inside the audio tick: **no added latency**. With **Detect tempo** ticked before
+Load, the click track is
+analysed: its tempo and bar (from the accented clicks, else 4/4 is assumed) are shown
+under the sequence. **Sync seq.** (metronome card) locks the metronome on the
+sequence's clicks: same tempo and bar, each beat starting exactly on a sequence click
+(tempo changes included). The server click itself can stay off: the beat display
+then follows the sequence.
 
 **Recording.** **REC** in the header records the mix to `recordings/` in **MP3 320
 kbps** or **FLAC 24-bit**, stereo or mono (Recordings card). Encoding runs in a
 separate ffmpeg process fed through a lock-free ring: it never delays the band. The
 **▶** button next to a take plays it to everyone through the SEQ strip (level, mute,
-transport).
+transport). Admins can tick several takes (or **All**) and **Delete selected**.
+
+**Help.** The **Help** button (header) opens a page explaining inputs, mixer, GAIN
+and soundcheck, the clicks and the local click, sequences, video, latency and
+administration.
 
 **Join the jam.** Shows the server address to enter in the client and the client
 downloads, each with an **id** (first 8 hex digits of its SHA-256): the client shows
@@ -288,7 +360,12 @@ messages) and the browser remembers it. Every logged-in browser appears as a til
 musicians playing only with the client show as compact "audio only" rows. **Camera** sends a small video (240x180,
 15 fps, at most 150 kbit/s per viewer) directly to the other browsers; **Mic** adds
 your voice to the chat (off by default; wear headphones, or the browser picks up your
-instrument). Video pauses by itself while your audio link is degraded. Camera and
+instrument). The two lists under the buttons choose the camera and the chat
+microphone (any device the browser sees, e.g. a USB headset; the list shows names once
+the browser was allowed to use a camera or microphone). Video pauses by itself while
+your audio link is degraded, to leave it the bandwidth: tick **Keep camera on** to
+prevent it. A camera stopped by the system (unplugged, taken by another application,
+laptop sleep) is reopened automatically while Camera is on. Camera and
 microphone need HTTPS (or `localhost`), and the STUN port (3478/udp) must be open
 for browsers on different networks to see each other; a mesh works well up to ~5
 cameras. Chat history is kept in memory (last 200 messages).
@@ -321,10 +398,20 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
 In the window, enter the server, your user name and password (never saved; the eye
-button shows it while typing), then **Connect**. Main controls: input gain, local monitor (prefer your interface's
+button shows it while typing), then **Connect**. Main controls: **Input gain** (one per
+track in "2 tracks" mode; it is also your strip's GAIN knob in the console, which an
+admin or a soundcheck may set: the slider follows), **Return mix** (stereo, or mono
+for half the download), local monitor (prefer your interface's
 direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode,
-test tone, and the audio interface (driver, input, channel, **Stereo** to send two
-channels, buffer). Tiles show round trip (with the link mode of each direction),
+test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
+channels as left and right) or **2 tracks** (two channels sent as separate tracks,
+each with its own strip on the server, e.g. voice + guitar), buffer). The version and
+build id are shown at the top right. **Local click → Ahead of time** plays the
+server's metronome here, early by your latency (sound card, network, server buffer),
+so that what you play reaches the band exactly on the beat; the server then stops
+sending you its click, and the client shows how far ahead it plays (fine tuning in
+ms, usually 0). No added latency. During a soundcheck the client tells you to play
+and then shows the result. Tiles show round trip (with the link mode of each direction),
 jitter buffer, device block and dropouts. **Diagnose latency** measures for ~5 s,
 while you keep playing, and shows how many milliseconds each stage adds (sound card,
 your Ethernet/Wi-Fi link, internet, server link and buffers, both directions) and
@@ -343,7 +430,10 @@ nmp-client version                              # version, build time, id
 ```
 
 Useful `run` options: `--host ASIO|WASAPI|PipeWire|ALSA`, `--stereo-input` (send
-`--input-channel` and the next one), `--test-tone`, `--local-monitor 0.8`,
+`--input-channel` and `--input-channel-2`, default the next one, as a stereo pair),
+`--split-tracks` (the same two channels as two separate tracks), `--local-click`
+(latency-compensated metronome, fine tuning `--click-offset-ms`), `--input-gain-db 6`
+(and `--input-gain-db-2`), `--mono-mix`, `--test-tone`, `--local-monitor 0.8`,
 `--self-monitor`, `--output-gain 0.8`, `--jitter-frames 2`, `--no-auto-jitter`.
 Without a port, the server's default audio port 7400 is used.
 

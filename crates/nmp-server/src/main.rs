@@ -38,8 +38,10 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(if ok { 0 } else { 1 });
     }
     let data = args.data_dir.clone();
-    let (users, generated) = UserStore::open(&data, args.admin_password.as_deref())
-        .context("cannot open the users store")?;
+    tracing::info!("EpicJam server {}", nmp_core::VERSION);
+    let admin_password = args.initial_admin_password()?;
+    let (users, generated) =
+        UserStore::open(&data, admin_password.as_deref()).context("cannot open the users store")?;
     if let Some(pw) = generated {
         tracing::warn!(
             "first start: created user 'admin' with password '{pw}' (change it on the Users page)"
@@ -114,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
         },
         secure_cookies: tls.is_some() || args.cookie_secure,
         ice,
+        stop: Default::default(),
     };
     web::serve(args.http_bind, ctx, tls, shutdown_signal())
         .await

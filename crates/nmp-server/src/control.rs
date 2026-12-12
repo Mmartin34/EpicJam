@@ -18,7 +18,17 @@ use std::sync::{Arc, Mutex};
 /// Commands accepted by the engine.
 pub enum ControlCommand {
     SetMetronome(MetronomeSettings),
+    /// Lock the metronome on the loaded sequence's click track (tempo, bar, phase).
+    SetMetronomeSync(bool),
     SetMasterGain(f32),
+    /// GAIN knob: input gain (dB) of track 0 or 1 of a client, applied by the client.
+    SetInputGain {
+        id: u16,
+        track: u8,
+        db: f32,
+    },
+    /// Start (`true`) or cancel a soundcheck (see `nmp_core::loudness`).
+    Soundcheck(bool),
     UpdateClient {
         id: u16,
         update: ClientUpdate,
@@ -80,20 +90,28 @@ pub struct ClientUpdate {
     pub jitter_target: Option<u32>,
     /// Position in the stereo mix, -1 (left) .. +1 (right).
     pub pan: Option<f32>,
-    /// Send this client a stereo return mix (else its mono fold-down).
-    pub stereo: Option<bool>,
+    /// Second track of a split uplink (the client's right input channel).
+    pub gain_2: Option<f32>,
+    pub muted_2: Option<bool>,
+    pub pan_2: Option<f32>,
 }
 
 /// Read-only view of the whole server state, serialized as JSON for the UI.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ServerSnapshot {
+    /// EpicJam version of the server.
+    pub version: &'static str,
     pub uptime_s: f64,
     pub sample_rate: u32,
     pub frame_size: usize,
     pub frame_ms: f64,
     pub master_gain: f32,
+    /// Seconds left in the running soundcheck (`None` = none running).
+    pub soundcheck_s: Option<u8>,
     pub metronome: MetronomeSettings,
     pub metronome_beat: u8,
+    /// The metronome follows the sequence's click track.
+    pub metronome_sync: bool,
     /// Average time spent mixing one frame (µs). Must stay far below `frame_ms`.
     pub mix_time_us: f32,
     /// Ticks that started more than one frame late (scheduling problems).
@@ -119,6 +137,13 @@ pub struct SequenceSnapshot {
     pub click_gain: f32,
     pub click_muted: bool,
     pub click_level_dbfs: f32,
+    /// Tempo detected in the click track (`None`: no usable click).
+    pub bpm: Option<f32>,
+    pub beats_per_bar: Option<u8>,
+    /// The bar length comes from the click accents (else 4/4 is assumed).
+    pub meter_detected: bool,
+    /// Tempo detection was asked for at load ("Detect tempo").
+    pub tempo_analyzed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -148,6 +173,21 @@ pub struct ClientSnapshot {
     pub stereo: bool,
     /// Sends a stereo signal (pan then acts as a balance).
     pub stereo_input: bool,
+    /// Sends two independent tracks (left and right inputs): `gain`, `muted`, `pan`
+    /// and `level_dbfs` are track 1, the `_2` fields track 2.
+    pub split: bool,
+    pub gain_2: f32,
+    pub muted_2: bool,
+    pub pan_2: f32,
+    pub level_dbfs_2: f32,
+    /// Plays the metronome locally, ahead of time (latency-compensated click).
+    pub local_click: bool,
+    /// The client's input gain of each track (dB): the GAIN knobs.
+    pub input_gain_db: [f32; 2],
+    /// Last soundcheck: gain change applied to each track (dB; `None` = unchanged)
+    /// and its findings (`nmp_core::loudness::WARN_*`).
+    pub soundcheck_change_db: [Option<f32>; 2],
+    pub soundcheck_warnings: [u8; 2],
     /// Round-trip time reported by the client (ping/pong), if known.
     pub rtt_ms: Option<f64>,
     /// RFC 3550 inter-arrival jitter of the uplink, in ms.

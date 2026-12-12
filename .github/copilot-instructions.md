@@ -12,8 +12,11 @@ adds buffering, copying or a hop on the audio path.
   (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames),
   `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
-  `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`. Global
-  audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink and return mix each mono or stereo).
+  `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
+  `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map). Global
+  audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink and return mix each mono or stereo;
+  a split uplink carries two mono tracks in its stereo frame). `nmp_core::VERSION` is the
+  release version (`EPICJAM_VERSION` at build time) shown by both UIs.
 - `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,
   shared by client and server; blocking, so never call it from the engine or a callback
   (the server runs it on `lanprobe`'s helper thread).
@@ -62,6 +65,7 @@ adds buffering, copying or a hop on the audio path.
   `scripts/package-server-windows.sh` + `packaging/windows/epicjam-server.iss`, Linux
   tarball via `scripts/package-server.sh`, both with all clients). The Windows ffmpeg is
   cross-built in the Dockerfile (`ffmpeg-windows` stage) with the same feature list.
+  The release text starts with `.github/release-notes/<tag>.md` when present.
 - The server offers prebuilt clients from a folder (`downloads.rs`), named
   `nmp-client-<os>-<arch>[.exe]` (produced by `scripts/package-client*.sh`). Only listed
   files may be served (no path built from user input).

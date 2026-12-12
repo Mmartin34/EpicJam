@@ -17,7 +17,7 @@ fn default_audio_bind() -> SocketAddr {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "nmp-server",
-    version,
+    version = nmp_core::VERSION,
     about = "Low-latency networked music performance server"
 )]
 pub struct ServerArgs {
@@ -37,11 +37,6 @@ pub struct ServerArgs {
     /// grows after an underrun and shrinks, down to 1 frame, when the link allows).
     #[arg(long, env = "NMP_JITTER_FIXED")]
     pub jitter_fixed: bool,
-
-    /// Send new musicians the mono fold-down of the mix instead of stereo (halves the
-    /// downlink: ~0.8 instead of ~1.6 Mbit/s). Can still be changed per musician.
-    #[arg(long, env = "NMP_MONO_MIX")]
-    pub mono_mix: bool,
 
     /// Always use PCM16 in both directions. By default a link that shows queuing (RTT
     /// rise) or loss switches to ADPCM with redundant copies until it is clean again.
@@ -85,6 +80,15 @@ pub struct ServerArgs {
     /// a random one is generated and printed once in the logs.
     #[arg(long, env = "NMP_ADMIN_PASSWORD", hide_env_values = true)]
     pub admin_password: Option<String>,
+
+    /// Same as `--admin-password`, read from a file (first line), so the password
+    /// never appears in a command line (installers, Docker secrets).
+    #[arg(
+        long,
+        env = "NMP_ADMIN_PASSWORD_FILE",
+        conflicts_with = "admin_password"
+    )]
+    pub admin_password_file: Option<PathBuf>,
 
     /// Serve plain HTTP instead of HTTPS (only behind a TLS-terminating reverse proxy).
     #[arg(long, env = "NMP_NO_TLS")]
@@ -133,6 +137,23 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
+    /// Password for the first `admin` account: `--admin-password` or the first line
+    /// of `--admin-password-file`.
+    pub fn initial_admin_password(&self) -> anyhow::Result<Option<String>> {
+        use anyhow::Context;
+        if let Some(path) = &self.admin_password_file {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            let line = text
+                .trim_start_matches('\u{feff}') // UTF-8 BOM written by some editors / Inno Setup
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('\r');
+            return Ok(Some(line.to_owned()));
+        }
+        Ok(self.admin_password.clone())
+    }
     /// ffmpeg to use (see `ffmpeg`).
     pub fn resolved_ffmpeg(&self) -> PathBuf {
         if let Some(f) = &self.ffmpeg {
@@ -173,7 +194,6 @@ impl ServerArgs {
             secret,
             jitter_target: self.jitter_frames,
             jitter_auto: !self.jitter_fixed,
-            stereo_mix: !self.mono_mix,
             adaptive_codec: !self.codec_fixed,
             max_clients: self.max_clients,
             client_timeout: Duration::from_secs(self.client_timeout_secs),
@@ -196,14 +216,14 @@ pub struct EngineConfig {
     /// Adaptive jitter buffers (see `nmp_core::jitter`), between 1 and
     /// [`AUTO_JITTER_MAX`] frames.
     pub jitter_auto: bool,
-    /// Default return mix of new clients: stereo (true) or mono fold-down.
-    pub stereo_mix: bool,
     /// Adaptive link modes (see `nmp_core::link`); `false` = PCM16 only.
     pub adaptive_codec: bool,
     pub max_clients: usize,
     pub client_timeout: Duration,
     /// How often the engine publishes a snapshot for the web UI.
     pub snapshot_interval: Duration,
+    /// Length of a soundcheck (`nmp_core::loudness`).
+    pub soundcheck: Duration,
     /// Credentials accepted by the audio handshake (updated later with `SetUsers`).
     pub users: Arc<AudioKeys>,
     /// Server secret keying handshake cookies and decoy salts (`users::server_secret`).
@@ -217,11 +237,12 @@ impl Default for EngineConfig {
             jitter_target: 2,
             jitter_capacity: 64,
             jitter_auto: true,
-            stereo_mix: true,
             adaptive_codec: true,
             max_clients: 16,
             client_timeout: Duration::from_secs(5),
             snapshot_interval: Duration::from_millis(100),
+            // Long enough for a phrase or two of normal playing.
+            soundcheck: Duration::from_secs(8),
             users: Arc::default(),
             secret: crate::users::random_bytes(),
         }

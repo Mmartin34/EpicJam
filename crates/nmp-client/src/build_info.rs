@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = nmp_core::VERSION;
 pub const BUILT: &str = env!("NMP_BUILD_TIME");
 
 /// Fingerprint of the running executable (`"unknown"` if it cannot be read).

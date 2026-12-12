@@ -13,9 +13,18 @@
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
 //! - [`resample`]: low-latency sample-rate conversion (devices not running at 48 kHz).
 //! - [`stats`]: network quality estimators (RFC 3550 inter-arrival jitter).
+//! - [`loudness`]: K-weighted loudness of each track for the soundcheck.
+//! - [`tempo`]: tempo and beat detection of a sequence's click track.
 //!
 //! Everything here is deterministic and allocation-free on the hot path so it can be
 //! unit-tested in isolation and called from real-time audio callbacks.
+
+/// EpicJam release version shown by both UIs: `EPICJAM_VERSION` at build time (the
+/// release tag, set by CI and the packaging scripts), else the crate version.
+pub const VERSION: &str = match option_env!("EPICJAM_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 pub mod auth;
 pub mod codec;
@@ -24,10 +33,12 @@ pub mod dsp;
 pub mod fingerprint;
 pub mod jitter;
 pub mod link;
+pub mod loudness;
 pub mod metronome;
 pub mod protocol;
 pub mod resample;
 pub mod stats;
+pub mod tempo;
 
 /// Global audio parameters shared by every participant of a session.
 ///

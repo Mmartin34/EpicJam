@@ -27,8 +27,8 @@ mod session;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use net::Connection;
-use nmp_core::protocol::FLAG_SELF_MONITOR;
-use session::Session;
+use nmp_core::protocol::{FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
+use session::{LocalClickState, Session};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +39,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DIAGNOSE_SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
-#[command(name = "nmp-client", version, about = "EpicJam musician client")]
+#[command(name = "nmp-client", version = nmp_core::VERSION, about = "EpicJam musician client")]
 struct Cli {
     /// Defaults to `gui` when omitted (e.g. launched by double-click).
     #[command(subcommand)]
@@ -82,10 +82,18 @@ struct RunArgs {
     /// Input channel carrying the instrument (0-based).
     #[arg(long, default_value_t = 0)]
     input_channel: usize,
-    /// Send `--input-channel` and the next channel as a stereo pair (keyboards,
-    /// stereo effects; doubles the uplink to ~1.6 Mbit/s).
+    /// Second input channel (0-based) for `--stereo-input` / `--split-tracks`.
+    /// Default: the channel after `--input-channel`.
     #[arg(long)]
+    input_channel_2: Option<usize>,
+    /// Send the two channels as a stereo pair (keyboards, stereo effects; doubles
+    /// the uplink to ~1.6 Mbit/s).
+    #[arg(long, conflicts_with = "split_tracks")]
     stereo_input: bool,
+    /// Send the two channels as two separate tracks (e.g. voice + guitar), each with
+    /// its own fader and pan on the server. Same uplink as `--stereo-input`.
+    #[arg(long)]
+    split_tracks: bool,
     /// Audio device buffer in frames. Lower = less latency, more risk of glitches. 0 = driver default.
     #[arg(long, default_value_t = 128)]
     buffer: u32,
@@ -96,9 +104,12 @@ struct RunArgs {
     /// Keep the jitter buffer fixed instead of growing it after underruns.
     #[arg(long)]
     no_auto_jitter: bool,
-    /// Linear input gain.
-    #[arg(long, default_value_t = 1.0)]
-    input_gain: f32,
+    /// Input gain in dB (-40..+24), the console's GAIN knob (track 1, or the only one).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    input_gain_db: f32,
+    /// Input gain of track 2 in dB (`--split-tracks`).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    input_gain_db_2: f32,
     /// Software local monitoring level (0 = off). Prefer your interface's direct monitoring.
     #[arg(long, default_value_t = 0.0)]
     local_monitor: f32,
@@ -111,6 +122,17 @@ struct RunArgs {
     /// Linear headphones level (mix + local monitor).
     #[arg(long, default_value_t = 1.0)]
     output_gain: f32,
+    /// Play the server metronome locally, ahead of time, so that your playing reaches
+    /// the server exactly on the beat (latency-compensated click).
+    #[arg(long)]
+    local_click: bool,
+    /// Fine tuning of the local click in ms (positive = later, -100..100).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    click_offset_ms: f32,
+    /// Receive the mono fold-down of the band's mix instead of stereo (half the
+    /// download: ~0.8 instead of ~1.6 Mbit/s).
+    #[arg(long)]
+    mono_mix: bool,
 }
 
 /// Account created by the server admin (Users page).
@@ -209,11 +231,23 @@ fn main() -> Result<()> {
 
 /// Connects and starts audio + network threads (shared by `run` and `diagnose`).
 fn start_session(args: RunArgs) -> Result<Session> {
-    let flags = if args.self_monitor {
-        FLAG_SELF_MONITOR
+    let input_mode = if args.split_tracks {
+        audio::InputMode::Split
+    } else if args.stereo_input {
+        audio::InputMode::Stereo
     } else {
-        0
+        audio::InputMode::Mono
     };
+    let mut flags = 0;
+    if args.self_monitor {
+        flags |= FLAG_SELF_MONITOR;
+    }
+    if input_mode == audio::InputMode::Split {
+        flags |= FLAG_SPLIT_TRACKS;
+    }
+    if args.mono_mix {
+        flags |= FLAG_MONO_MIX;
+    }
     let conn = Connection::connect(
         &args.server,
         &args.credentials.user,
@@ -226,15 +260,18 @@ fn start_session(args: RunArgs) -> Result<Session> {
         input_device: args.input_device,
         output_device: args.output_device,
         input_channel: args.input_channel,
-        stereo_input: args.stereo_input,
+        input_channel_2: args.input_channel_2.unwrap_or(args.input_channel + 1),
+        input_mode,
         buffer_frames: (args.buffer > 0).then_some(args.buffer),
     };
     let controls = Arc::new(audio::AudioControls::new(
-        args.input_gain,
+        [args.input_gain_db, args.input_gain_db_2],
         args.local_monitor,
         args.test_tone,
     ));
     controls.set_output_gain(args.output_gain);
+    let (local_click, click_offset_ms, mono_mix) =
+        (args.local_click, args.click_offset_ms, args.mono_mix);
     let session = Session::start(
         conn,
         &opts,
@@ -242,6 +279,8 @@ fn start_session(args: RunArgs) -> Result<Session> {
         args.jitter_frames,
         !args.no_auto_jitter,
     )?;
+    session.set_local_click(local_click, click_offset_ms);
+    session.set_mono_mix(mono_mix);
     if let Some(i) = session.stream_info() {
         println!(
             "Audio: {} | in '{}' @ {} Hz | out '{}' @ {} Hz{}",
@@ -274,7 +313,7 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             bail!("{e}. Session closed; reconnect to restart the audio.");
         }
         println!(
-            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} recovered {} dropped {}",
+            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} recovered {} dropped {}{}",
             s.rtt_ms.unwrap_or(0.0),
             if s.stereo { "stereo" } else { "mono" },
             s.up_codec,
@@ -287,8 +326,24 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             s.jitter.late,
             s.jitter.underruns,
             s.jitter.recovered,
-            s.jitter.dropped
+            s.jitter.dropped,
+            match s.local_click {
+                LocalClickState::Off => String::new(),
+                LocalClickState::Waiting => " | local click: waiting for the server".into(),
+                LocalClickState::MetronomeOff => " | local click: metronome off".into(),
+                LocalClickState::Playing { lead_ms } =>
+                    format!(" | local click {lead_ms:.1} ms ahead"),
+            }
         );
+        if let Some((info, _)) = s
+            .soundcheck
+            .filter(|(_, age)| *age < Duration::from_secs(2))
+        {
+            println!(
+                "Soundcheck: {}",
+                session::soundcheck_text(&info).join(" | ")
+            );
+        }
     }
     // Dropping the session stops audio, sends Bye and joins the network threads.
     drop(session);

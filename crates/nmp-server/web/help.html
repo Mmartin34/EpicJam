@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EpicJam · help</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <h1>Epic<span>Jam</span></h1>
+  <span class="pill">Help</span>
+  <span class="spacer"></span>
+  <div class="actions"><a href="/"><button>← Control room</button></a></div>
+</header>
+<main class="bento help">
+  <nav class="card s3 toc">
+    <div class="label">Contents</div>
+    <a href="#start">Getting started</a>
+    <a href="#client">The client: inputs and levels</a>
+    <a href="#mixer">Mixer, GAIN and soundcheck</a>
+    <a href="#click">Metronome and clicks</a>
+    <a href="#local-click">Local click (ahead of time)</a>
+    <a href="#sequences">Sequences and recordings</a>
+    <a href="#video">Video wall and chat</a>
+    <a href="#latency">Latency: what to check</a>
+    <a href="#admin">Administration</a>
+  </nav>
+
+  <div class="s9 help-body">
+  <section class="card" id="start">
+    <div class="label">Getting started</div>
+    <ol>
+      <li><b>Join the jam</b> (top right) gives the server address and the client for your computer.</li>
+      <li>In the client: server address, your user name and password (the same as here), <b>Connect</b>.</li>
+      <li>Wear headphones. Hear yourself with your audio interface's direct monitoring (no delay) or the
+        client's <b>Local monitor</b>; the server never sends you your own sound (unless <b>S</b> is on).</li>
+    </ol>
+    <p>The audio goes through the client only. This page (mixer, video, chat) never carries the band's
+      audio, so it cannot slow it down.</p>
+  </section>
+
+  <section class="card" id="client">
+    <div class="label">The client: inputs and levels</div>
+    <table>
+      <tr><th>Channels</th><td><b>Mono</b>: one input channel. <b>Stereo</b>: two channels as one stereo
+        source (keyboard, stereo effects), left and right chosen freely. <b>2 tracks</b>: two channels sent
+        as separate tracks (e.g. voice + guitar): each gets its own strip here, with its own fader, pan and
+        mute. Stereo and 2 tracks double your upload, nothing else changes.</td></tr>
+      <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). It is also
+        the <b>GAIN</b> knob of your strip in the console: an admin or a soundcheck may set it for you, and
+        your slider follows (saved with your settings). Aim for peaks around −12 dB on the "Sent" meter,
+        never red.</td></tr>
+      <tr><th>Return mix</th><td><b>Stereo</b> (~1.6 Mbit/s download) or off: the mono fold-down, half the
+        download (slow or shared connection). Your choice; the console shows it in the <b>Mix</b> column.</td></tr>
+      <tr><th>Jitter buffer</th><td>Absorbs irregular packet arrival. <b>Auto</b> grows it after a dropout
+        and shrinks it after 30 s of clean audio. Raise the minimum only if you hear frequent crackles.</td></tr>
+      <tr><th>Local click</th><td>See <a href="#local-click">below</a>.</td></tr>
+      <tr><th>Diagnose latency</th><td>Measures for 5 s, while you keep playing, where the milliseconds go;
+        the result also appears at the bottom of the control room.</td></tr>
+    </table>
+  </section>
+
+  <section class="card" id="mixer">
+    <div class="label">Mixer, GAIN and soundcheck</div>
+    <p>One strip per musician (and a second one, <code>#id · 2</code>, for a musician sending 2 tracks),
+      then the sequence, its click, the metronome and the master.</p>
+    <table>
+      <tr><th>GAIN</th><td>The knob at the top: the musician's <b>input gain</b>, like the trim of a
+        mixing desk. It is applied by their client before sending, so their meters and local monitor
+        follow, and it is saved on their computer: their setup stays calibrated from one session to the
+        next. Admins: drag up/down, wheel = fine, double-click = 0 dB (−40..+24 dB).</td></tr>
+      <tr><th>Fader</th><td>The balance in the band's mix, after the GAIN. Drag; double-click = 0 dB;
+        mouse wheel = fine steps.</td></tr>
+      <tr><th>M / S / R</th><td>Mute · hear yourself from the server · include this source in the
+        recording.</td></tr>
+      <tr><th>Pan, JB</th><td>Position in the band's stereo mix (double-click = centre); a 2-track musician
+        has one pan per track, so voice and guitar can be placed anywhere · the server's jitter
+        buffer for this musician (it adapts by itself).</td></tr>
+      <tr><th>Soundcheck</th><td>(admins) Evens out the musicians' levels, which differ with every
+        instrument, interface and setting. Everyone plays <b>normally, as in a song</b>, for 8 s; the
+        return mixes are muted meanwhile (nobody gets blasted). Each track's loudness is measured (weighted
+        like the ear, silences ignored) and its GAIN set so all tracks arrive at the same level (about
+        −20 dB RMS, peaks near −8 dB). Then it does not move: one shot, nothing pumps while you play.
+        Each strip shows the result (<code>check +6.5 dB ✓</code>) and what a gain cannot fix:
+        <b>clipped</b> (lower the interface's gain if it still distorts), <b>very quiet</b> (raise the
+        interface's gain: digital gain also raises the noise), <b>no signal</b> (wrong input or channel).
+        Musicians see the same in their client. No added latency.</td></tr>
+    </table>
+  </section>
+
+  <section class="card" id="click">
+    <div class="label">Metronome and clicks</div>
+    <p>The <b>server metronome</b> is mixed into everyone's return mix, sample-aligned with the band.
+      Its level is the CLICK strip; <b>M</b> on that strip (or Off on the Metronome card) silences it.</p>
+    <p>A <b>sequence</b> has its own click track (SEQ CLICK strip). Tick <b>Detect tempo</b> before
+      <b>Load</b> to analyse it: tempo and bar are then shown under the sequence ("assumed" when the bar
+      could not be told from accented clicks). <b>Sync seq.</b> locks the metronome on it: same tempo, same bar, each beat starting
+      exactly on a sequence click, tempo changes included. The server click itself may stay off: the beat
+      display then simply follows the sequence.</p>
+  </section>
+
+  <section class="card" id="local-click">
+    <div class="label">Local click (ahead of time)</div>
+    <p><b>The problem.</b> With a server click, you hear each beat late (the way down to you), and what you
+      play reaches the band late again (the way up). The band hears you behind the beat by your whole round
+      trip plus buffers, typically 15 to 40 ms, more for distant musicians.</p>
+    <p><b>The fix.</b> Tick <b>Local click → Ahead of time</b> in the client. Your client plays the click
+      itself, early by exactly the time your sound needs to reach the server's mix: sound card input, one
+      network frame, the way up, and the server's buffer. You play with that click, and your notes arrive at
+      the server <b>on the beat</b>. The server stops sending you its own click, and sends your client the
+      beat grid instead (tempo, bar, next beat, a few times per second).</p>
+    <ul>
+      <li><b>No added latency</b>: nothing is buffered; the click is computed in the audio callback from the
+        grid and the server clock (measured with the regular pings).</li>
+      <li>It follows the metronome settings (tempo, bar, level, on/off) and the <b>Sync seq.</b> mode.</li>
+      <li>The client shows how far ahead it plays (e.g. "23.4 ms ahead"); the strip shows <code>local click</code>.</li>
+      <li><b>Fine tuning</b> (ms, + = later): usually 0. Use it if your interface reports its latency badly.</li>
+      <li>The band benefits most when <b>every</b> musician uses it: each is then on time at the server,
+        whatever their distance.</li>
+      <li>The sequence and its click are still played by the server (they are part of the music you hear).</li>
+    </ul>
+  </section>
+
+  <section class="card" id="sequences">
+    <div class="label">Sequences and recordings</div>
+    <p><b>Sequences</b>: admins upload one or several files at once (AC3, WAV, FLAC, MP3, OGG, M4A). Load,
+      then Play. Music on channels 1+2 and click on channels 4+5 by default; a plain stereo file plays as
+      music only.</p>
+    <p><b>Recording</b>: <b>REC</b> records the mix (MP3 320 or FLAC 24-bit, stereo or mono) with the sources
+      marked <b>R</b>. <b>▶</b> plays a take to the whole band through the SEQ strip. Admins can tick several
+      takes (or <b>All</b>) and <b>Delete selected</b>.</p>
+  </section>
+
+  <section class="card" id="video">
+    <div class="label">Video wall and chat</div>
+    <ul>
+      <li><b>Camera</b> and <b>Mic</b> go browser to browser, never through the server or the audio. Choose
+        the devices in the two lists (names appear once the browser was allowed to use them).</li>
+      <li>Your video pauses by itself while your audio link is degraded, to leave it the bandwidth.
+        <b>Keep camera on</b> prevents it. A camera stopped by the system (unplugged, used by another
+        program, sleep) is reopened automatically while Camera is on.</li>
+      <li>The chat microphone is off by default: wear headphones, or it picks up your instrument.</li>
+    </ul>
+  </section>
+
+  <section class="card" id="latency">
+    <div class="label">Latency: what to check</div>
+    <ul>
+      <li>Wired Ethernet rather than Wi-Fi; close uploads and streaming.</li>
+      <li>Windows: an <b>ASIO</b> driver (WASAPI works in 10 ms blocks). Linux: PipeWire.</li>
+      <li>Small device buffer (128 samples or less) if it does not crackle.</li>
+      <li><b>Late ticks</b> must stay at 0: otherwise the server machine is overloaded.</li>
+      <li>Run <b>Diagnose latency</b> in the client: the result, stage by stage, appears at the bottom of
+        the control room.</li>
+    </ul>
+  </section>
+
+  <section class="card" id="admin">
+    <div class="label">Administration</div>
+    <p>On the <b>Users</b> page, admins create accounts, set passwords and roles, and can:</p>
+    <ul>
+      <li><b>Disconnect</b> someone: ends their audio session and logs them out here; they may come back.</li>
+      <li><b>Block</b> them for 15 min, 1 hour, 1 day, 7 days or until unblocked: no audio and no control
+        room meanwhile (kept across restarts). <b>Unblock</b> lifts it.</li>
+      <li><b>Stop the server</b> (Server card): stops the audio and this control room for everyone. A
+        recording in progress is finished first. It does not start again by itself:</li>
+    </ul>
+    <table>
+      <tr><th>Windows</th><td>Task Scheduler, task "EpicJam Server" → Run, or in an admin PowerShell:
+        <code>Start-ScheduledTask "EpicJam Server"</code>. It also starts at the next boot.</td></tr>
+      <tr><th>Linux</th><td><code>sudo systemctl start epicjam</code> (stop: <code>stop</code>; not at boot:
+        <code>disable</code>).</td></tr>
+      <tr><th>Docker</th><td>The container restarts by itself (<code>restart: unless-stopped</code>); to keep
+        it stopped, use <code>docker compose stop</code> on the host.</td></tr>
+    </table>
+  </section>
+  </div>
+</main>
+</body>
+</html>

@@ -18,7 +18,10 @@
 //! | GET    | `/api/ws`                         | WebSocket: state push            |
 //! | GET    | `/api/chat`                       | WebSocket: chat + WebRTC signaling (see `chat`) |
 //! | PUT    | `/api/metronome`                  | `MetronomeSettings`              |
+//! | PUT    | `/api/metronome/sync`             | `{ enabled }`: follow the sequence click |
 //! | PUT    | `/api/master`                     | `{ gain }`                       |
+//! | PUT    | `/api/clients/{id}/gain`          | admin: `{ track, db }` GAIN knob (the client's input gain) |
+//! | POST   | `/api/soundcheck`                 | admin: `{ start }` start / cancel a soundcheck |
 //! | PUT    | `/api/clients/{id}`               | `ClientUpdate` (partial)         |
 //! | DELETE | `/api/clients/{id}`               | kick                             |
 //! | GET    | `/api/downloads`                  | -> `DownloadsInfo`               |
@@ -26,7 +29,7 @@
 //! | GET    | `/api/sequences`                  | -> library + ffmpeg availability |
 //! | PUT    | `/api/sequences/{name}`           | raw file upload                  |
 //! | DELETE | `/api/sequences/{name}`           |                                  |
-//! | POST   | `/api/sequences/{name}/load`      | decode + load into the engine    |
+//! | POST   | `/api/sequences/{name}/load`      | decode + load into the engine (`?tempo=true`: detect the click's tempo) |
 //! | POST   | `/api/sequence/unload`            |                                  |
 //! | POST   | `/api/sequence/transport`         | `{ play?, seek_s? }`             |
 //! | PUT    | `/api/sequence/mix`               | `SequenceMixUpdate`              |
@@ -41,6 +44,11 @@
 //! | POST   | `/api/users`                      | admin: `{ username, password, admin }` |
 //! | PUT    | `/api/users/{name}`               | admin: `{ password?, admin? }`   |
 //! | DELETE | `/api/users/{name}`               | admin                            |
+//! | POST   | `/api/users/{name}/disconnect`    | admin: end its audio and web sessions |
+//! | POST   | `/api/users/{name}/block`         | admin: `{ minutes? }` (none = until unblocked) |
+//! | POST   | `/api/users/{name}/unblock`       | admin                            |
+//! | POST   | `/api/server/stop`                | admin: stop the server (audio + panel) |
+//! | GET    | `/help`                           | help page                        |
 
 use crate::chat::{ChatHub, IceConfig};
 use crate::control::{
@@ -54,7 +62,7 @@ use crate::users::{UserInfo, UserStore, WebSessions};
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::ConnectInfo;
-use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -69,12 +77,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::MissedTickBehavior;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const LOGIN_HTML: &str = include_str!("../web/login.html");
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
+const HELP_HTML: &str = include_str!("../web/help.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const INDEX_JS: &str = include_str!("../web/index.js");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
@@ -132,6 +141,8 @@ pub struct WebContext {
     pub secure_cookies: bool,
     /// STUN server announced to the browsers' video chat.
     pub ice: IceConfig,
+    /// Notified when an admin stops the server from the control room.
+    pub stop: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -147,6 +158,7 @@ struct AppState {
     login_failures: Arc<Mutex<LoginFailures>>,
     secure_cookies: bool,
     chat: Arc<ChatHub>,
+    stop: Arc<Notify>,
 }
 
 /// Failed web logins per key (`ip:...` and `user:...`) in the current window.
@@ -227,6 +239,7 @@ pub fn router(ctx: WebContext) -> Router {
         login_failures: Arc::default(),
         secure_cookies: ctx.secure_cookies,
         chat: Arc::new(ChatHub::new(ctx.ice)),
+        stop: ctx.stop,
     };
     let protected = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -238,8 +251,11 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/ws", any(state_socket))
         .route("/api/chat", any(chat_socket))
         .route("/api/metronome", put(put_metronome))
+        .route("/api/metronome/sync", put(put_metronome_sync))
         .route("/api/master", put(put_master))
+        .route("/api/soundcheck", post(soundcheck))
         .route("/api/clients/{id}", put(put_client).delete(delete_client))
+        .route("/api/clients/{id}/gain", put(put_input_gain))
         .route("/api/downloads", get(get_downloads))
         .route("/download/{file}", get(download))
         .route("/api/sequences", get(list_sequences))
@@ -263,7 +279,16 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/recordings/{file}/load", post(load_recording))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{name}", put(update_user).delete(delete_user))
+        .route("/api/users/{name}/disconnect", post(disconnect_user))
+        .route("/api/users/{name}/block", post(block_user))
+        .route("/api/users/{name}/unblock", post(unblock_user))
+        .route("/api/server/stop", post(stop_server))
+        .route("/help", get(|| async { Html(HELP_HTML) }))
         .layer(middleware::from_fn_with_state(state.clone(), require_login));
+    // Lifts expired blocks (needs the tokio runtime; absent in some unit tests).
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(expire_blocks(state.clone()));
+    }
     Router::new()
         .route("/login", get(|| async { Html(LOGIN_HTML) }))
         .route("/api/login", post(login))
@@ -298,8 +323,13 @@ async fn asset(kind: &'static str, body: &'static str) -> Response {
 /// Defense in depth on every response: no MIME sniffing, no framing (clickjacking),
 /// no referrer leak, and a CSP that only allows our own scripts.
 async fn security_headers(req: Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
+    if api {
+        // Live state (users, blocks, sessions) must never come back stale from a cache.
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
@@ -316,13 +346,30 @@ async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Serves the panel (HTTPS when `tls` is given) until `shutdown` resolves.
+/// Serves the panel (HTTPS when `tls` is given) until `shutdown` resolves or an admin
+/// stops the server from the panel (`ctx.stop`).
 pub async fn serve(
     addr: SocketAddr,
     ctx: WebContext,
     tls: Option<(PathBuf, PathBuf)>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let panel_stop = ctx.stop.clone();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown => {}
+            _ = panel_stop.notified() => tracing::info!("stop requested from the control room"),
+        }
+        let _ = stop_tx.send(true);
+    });
+    let stopping = |extra: Duration| {
+        let mut rx = stop_rx.clone();
+        async move {
+            let _ = rx.wait_for(|stop| *stop).await;
+            tokio::time::sleep(extra).await;
+        }
+    };
     let app = router(ctx);
     match tls {
         Some((cert, key)) => {
@@ -333,12 +380,17 @@ pub async fn serve(
             let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
             let handle = axum_server::Handle::<SocketAddr>::new();
             let h = handle.clone();
+            let stopped = stopping(Duration::ZERO);
             tokio::spawn(async move {
-                shutdown.await;
-                h.graceful_shutdown(Some(Duration::from_secs(3)));
+                stopped.await;
+                h.graceful_shutdown(Some(GRACEFUL_SHUTDOWN));
             });
-            tracing::info!(%addr, "web control panel listening (https)");
-            axum_server::bind_rustls(addr, config)
+            tracing::info!(%addr, "web control panel listening (https; plain http redirected)");
+            // Plain HTTP on this port is answered with a redirect to HTTPS.
+            let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
+                .acceptor(crate::https_redirect::RedirectPlainHttp);
+            axum_server::bind(addr)
+                .acceptor(acceptor)
                 .handle(handle)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
@@ -346,15 +398,22 @@ pub async fn serve(
         None => {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!(%addr, "web control panel listening (http, TLS disabled)");
-            axum::serve(
+            let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(shutdown)
-            .await
+            .with_graceful_shutdown(stopping(Duration::ZERO));
+            // Open WebSockets (state push, chat) would hold a graceful shutdown forever.
+            tokio::select! {
+                r = async { server.await } => r,
+                _ = stopping(GRACEFUL_SHUTDOWN) => Ok(()),
+            }
         }
     }
 }
+
+/// Time left to open connections when the server stops.
+const GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(3);
 
 // ---------- Authentication ----------
 
@@ -374,7 +433,7 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
 async fn require_login(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     let user = session_token(req.headers()).and_then(|t| {
         let name = lock(&s.sessions).user(&t)?.to_owned();
-        lock(&s.users).get(&name)
+        lock(&s.users).get(&name).filter(|u| !u.blocked())
     });
     match user {
         Some(u) => {
@@ -445,6 +504,13 @@ async fn login(
             .ok()
             .flatten();
     match verified {
+        Some(user) if user.blocked() => {
+            tracing::warn!(ip = %peer.ip(), user = %user.username, "web login refused: account blocked");
+            error(
+                StatusCode::FORBIDDEN,
+                "this account is temporarily blocked by an admin",
+            )
+        }
         Some(user) => {
             lock(&s.login_failures).clear(&user_key);
             let token = lock(&s.sessions).create(&user.username);
@@ -480,8 +546,13 @@ async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
-async fn get_me(Extension(u): Extension<CurrentUser>) -> Json<UserInfo> {
-    Json(u.0)
+async fn get_me(Extension(u): Extension<CurrentUser>) -> Response {
+    Json(json!({
+        "username": u.0.username,
+        "admin": u.0.admin,
+        "version": nmp_core::VERSION,
+    }))
+    .into_response()
 }
 
 async fn admin_page(Extension(u): Extension<CurrentUser>) -> Response {
@@ -636,6 +707,124 @@ async fn delete_user(
         tracing::info!(by = %u.0.username, user = %name, "user deleted");
     }
     resp
+}
+
+/// Ends a user's live audio session (looked up in the latest snapshot) and logs
+/// them out of every browser. They may log in again (see [`block_user`]).
+fn end_user_sessions(s: &AppState, name: &str) {
+    lock(&s.sessions).remove_user(name);
+    for c in s
+        .control
+        .snapshot()
+        .clients
+        .iter()
+        .filter(|c| c.name == name)
+    {
+        let _ = s.control.send(ControlCommand::Kick { id: c.id });
+    }
+}
+
+async fn disconnect_user(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    if lock(&s.users).get(&name).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    end_user_sessions(&s, &name);
+    tracing::info!(by = %u.0.username, user = %name, "user disconnected");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct BlockBody {
+    /// Block length; `None` (or 0) = until unblocked.
+    minutes: Option<u64>,
+}
+
+/// Longest timed block: a year (beyond that, block until unblocked).
+const MAX_BLOCK_MINUTES: u64 = 365 * 24 * 60;
+
+async fn block_user(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Path(name): Path<String>,
+    Json(b): Json<BlockBody>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    if name == u.0.username {
+        return error(StatusCode::BAD_REQUEST, "you cannot block yourself");
+    }
+    let until = b
+        .minutes
+        .filter(|&m| m > 0)
+        .map(|m| crate::users::unix_now() + m.min(MAX_BLOCK_MINUTES) * 60);
+    let target = name.clone();
+    // The new keys exclude the user: the engine drops their session.
+    let resp = mutate_users(&s, move |st| st.block(&target, until)).await;
+    if resp.status().is_success() {
+        end_user_sessions(&s, &name);
+        tracing::info!(by = %u.0.username, user = %name, minutes = ?b.minutes, "user blocked");
+    }
+    resp
+}
+
+async fn unblock_user(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    let target = name.clone();
+    let resp = mutate_users(&s, move |st| st.unblock(&target)).await;
+    if resp.status().is_success() {
+        tracing::info!(by = %u.0.username, user = %name, "user unblocked");
+    }
+    resp
+}
+
+/// `POST /api/server/stop` (admin): stops the whole server (audio engine and panel),
+/// like Ctrl+C or a service stop. A recording in progress is finished first. It does
+/// not come back by itself: start it again from the OS (service, scheduled task).
+async fn stop_server(State(s): State<AppState>, Extension(u): Extension<CurrentUser>) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    tracing::warn!(by = %u.0.username, "server stop requested from the control room");
+    let _ = s.control.send(ControlCommand::StopRecording);
+    let active = lock(&s.recording).take();
+    if let Some(rec) = active {
+        let _ = tokio::task::spawn_blocking(move || rec.finish()).await;
+    }
+    s.stop.notify_one();
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Lifts expired blocks and gives the engine the credentials back.
+async fn expire_blocks(s: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let keys = {
+            let mut users = lock(&s.users);
+            users
+                .expire_blocks(crate::users::unix_now())
+                .then(|| users.audio_keys())
+        };
+        if let Some(keys) = keys {
+            tracing::info!("user block expired");
+            let _ = s.control.send(ControlCommand::SetUsers(keys));
+        }
+    }
 }
 
 // ---------- Mixer ----------
@@ -819,6 +1008,64 @@ async fn put_master(State(c): State<ControlHandle>, Json(m): Json<MasterGain>) -
     dispatch(&c, ControlCommand::SetMasterGain(m.gain))
 }
 
+#[derive(Deserialize)]
+struct Toggle {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct InputGain {
+    /// 0 = track 1 (or the only one), 1 = track 2.
+    track: u8,
+    db: f32,
+}
+
+/// GAIN knob (admin): the musician's input gain, applied and saved by their client.
+async fn put_input_gain(
+    State(c): State<ControlHandle>,
+    Extension(u): Extension<CurrentUser>,
+    Path(id): Path<u16>,
+    Json(g): Json<InputGain>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    if g.track > 1 || !g.db.is_finite() {
+        return error(StatusCode::BAD_REQUEST, "track must be 0 or 1, db a number");
+    }
+    dispatch(
+        &c,
+        ControlCommand::SetInputGain {
+            id,
+            track: g.track,
+            db: g.db,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct SoundcheckBody {
+    start: bool,
+}
+
+/// Starts (or cancels) a soundcheck (admin): return mixes muted for a few seconds,
+/// every track measured, then every GAIN set.
+async fn soundcheck(
+    State(c): State<ControlHandle>,
+    Extension(u): Extension<CurrentUser>,
+    Json(b): Json<SoundcheckBody>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    tracing::info!(by = %u.0.username, start = b.start, "soundcheck requested");
+    dispatch(&c, ControlCommand::Soundcheck(b.start))
+}
+
+async fn put_metronome_sync(State(c): State<ControlHandle>, Json(t): Json<Toggle>) -> Response {
+    dispatch(&c, ControlCommand::SetMetronomeSync(t.enabled))
+}
+
 async fn put_client(
     State(c): State<ControlHandle>,
     Path(id): Path<u16>,
@@ -999,7 +1246,18 @@ async fn delete_sequence(
     }
 }
 
-async fn load_sequence(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct LoadOptions {
+    /// Analyse the click track (tempo, bar) for the metronome sync.
+    #[serde(default)]
+    tempo: bool,
+}
+
+async fn load_sequence(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(opts): Query<LoadOptions>,
+) -> Response {
     let ffmpeg = match ffmpeg(&s) {
         Ok(f) => f,
         Err(r) => return r,
@@ -1008,8 +1266,10 @@ async fn load_sequence(State(s): State<AppState>, Path(name): Path<String>) -> R
         return StatusCode::NOT_FOUND.into_response();
     };
     let map = s.media.channel_map;
-    let decoded =
-        tokio::task::spawn_blocking(move || sequence::decode(&ffmpeg, &path, &name, map)).await;
+    let decoded = tokio::task::spawn_blocking(move || {
+        sequence::decode(&ffmpeg, &path, &name, map, opts.tempo)
+    })
+    .await;
     match decoded {
         Ok(Ok(seq)) => {
             tracing::info!(name = %seq.name, seconds = seq.duration_s(), "sequence loaded");

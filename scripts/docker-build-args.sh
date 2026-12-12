@@ -10,3 +10,7 @@ fi
 if [ -n "${EXTRA_CA_CERT:-}" ]; then
   docker_build_args+=(--secret id=extra_ca_cert,env=EXTRA_CA_CERT)
 fi
+# Release version compiled into the binaries (shown by both UIs).
+if [ -n "${EPICJAM_VERSION:-}" ]; then
+  docker_build_args+=(--build-arg "EPICJAM_VERSION=$EPICJAM_VERSION")
+fi

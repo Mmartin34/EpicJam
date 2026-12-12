@@ -35,6 +35,8 @@
 //!   the server's figures (`DiagReport`); `DiagResult` hands the complete report
 //!   to the server for its web panel. `DiagRequest` is padded so the report is never
 //!   larger than the request.
+//! - Local click: a client setting [`PING_LOCAL_CLICK`] gets [`ClickInfo`] (the beat
+//!   grid on the server clock) a few times per second, only at its session address.
 //!
 //! [`auth::TAG_LEN`]: crate::auth::TAG_LEN
 //! [`auth::packet_tag`]: crate::auth::packet_tag
@@ -47,8 +49,9 @@ use std::fmt;
 pub const MAGIC: [u8; 2] = *b"NM";
 /// Protocol version; bump on any incompatible change (v3: stereo return mix,
 /// v4: stereo uplink, stateless authenticated handshake, tagged client packets,
-/// v5: adaptive ADPCM link modes, server clock in Pong, latency diagnosis).
-pub const VERSION: u8 = 5;
+/// v5: adaptive ADPCM link modes, server clock in Pong, latency diagnosis,
+/// v6: Ping flags (local click, return mix chosen by the client), ClickInfo).
+pub const VERSION: u8 = 6;
 /// Upper bound for a datagram, kept below a typical 1500-byte MTU to avoid IP fragmentation.
 pub const MAX_PACKET_SIZE: usize = 1400;
 /// Maximum length of a client display name, in bytes.
@@ -78,6 +81,14 @@ pub fn with_default_port(addr: &str) -> String {
 
 /// Hello flag: the client wants its own signal in its return mix (used for latency probes).
 pub const FLAG_SELF_MONITOR: u8 = 0b0000_0001;
+/// Hello/Auth flag: the stereo uplink carries two independent mono tracks (e.g. voice
+/// on the left channel, guitar on the right), each mixed with its own gain and pan.
+/// Same bandwidth as a stereo uplink.
+pub const FLAG_SPLIT_TRACKS: u8 = 0b0000_0010;
+/// Hello/Auth flag: send this client the mono fold-down of its return mix (half the
+/// downlink) instead of stereo. The client's choice; it can change it later in its
+/// pings ([`PING_MONO_MIX`]).
+pub const FLAG_MONO_MIX: u8 = 0b0000_0100;
 /// Minimum `Hello` size (zero-padded): at least as large as the `Challenge` reply,
 /// so the server cannot be used to amplify a spoofed request.
 pub const HELLO_MIN_LEN: usize = 64;
@@ -103,6 +114,9 @@ enum Kind {
     DiagRequest = 10,
     DiagReport = 11,
     DiagResult = 12,
+    ClickInfo = 13,
+    GainSet = 14,
+    Soundcheck = 15,
 }
 
 impl Kind {
@@ -120,6 +134,9 @@ impl Kind {
             10 => Self::DiagRequest,
             11 => Self::DiagReport,
             12 => Self::DiagResult,
+            13 => Self::ClickInfo,
+            14 => Self::GainSet,
+            15 => Self::Soundcheck,
             _ => return None,
         })
     }
@@ -176,6 +193,13 @@ pub enum Packet<'a> {
         client_time_us: u64,
         last_rtt_us: u32,
         down_mode: u8,
+        /// [`PING_LOCAL_CLICK`], [`PING_MONO_MIX`]: live client choices.
+        flags: u8,
+        /// The client's input gain of each track (see [`gain_to_wire`]): what the
+        /// console's GAIN knobs show.
+        input_gains: [i16; 2],
+        /// Sequence number of the last [`Packet::GainSet`] applied (acknowledgement).
+        gain_ack: u8,
     },
     /// Server -> client: echo of a ping, with the server clock (µs since its start)
     /// and the uplink mode the server wants.
@@ -193,6 +217,75 @@ pub enum Packet<'a> {
     DiagReport { report: &'a [u8] },
     /// Client -> server: encoded [`crate::diag::LatencyReport`], shown in the web panel.
     DiagResult { token: u32, report: &'a [u8] },
+    /// Server -> client, only to clients asking for a local click ([`PING_LOCAL_CLICK`]):
+    /// the metronome's beat grid on the server clock (see [`ClickInfo`]).
+    ClickInfo(ClickInfo),
+    /// Server -> client, sealed: set the input gain of each track ([`GAIN_UNCHANGED`]
+    /// = leave it), from the console's GAIN knob or a soundcheck. Resent until the
+    /// client acknowledges `seq` in its pings.
+    GainSet { seq: u8, gains: [i16; 2] },
+    /// Server -> client, sealed: soundcheck progress and results.
+    Soundcheck(SoundcheckInfo),
+}
+
+/// Input gain on the wire: tenths of a dB.
+pub fn gain_to_wire(db: f32) -> i16 {
+    if db.is_finite() {
+        (db * 10.0).round().clamp(-32_000.0, 32_000.0) as i16
+    } else {
+        -32_000
+    }
+}
+
+pub fn gain_from_wire(v: i16) -> f32 {
+    v as f32 / 10.0
+}
+
+/// [`Packet::GainSet`] value of a track whose gain must not change.
+pub const GAIN_UNCHANGED: i16 = i16::MIN;
+
+/// Soundcheck state sent to each client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundcheckInfo {
+    /// [`SOUNDCHECK_RUNNING`], [`SOUNDCHECK_DONE`] or [`SOUNDCHECK_CANCELLED`].
+    pub phase: u8,
+    pub remaining_s: u8,
+    /// Per track: gain change applied (wire units, [`GAIN_UNCHANGED`] = none).
+    pub change: [i16; 2],
+    /// Per track: `nmp_core::loudness::WARN_*` flags.
+    pub warnings: [u8; 2],
+}
+
+pub const SOUNDCHECK_RUNNING: u8 = 1;
+pub const SOUNDCHECK_DONE: u8 = 2;
+pub const SOUNDCHECK_CANCELLED: u8 = 3;
+
+/// Ping flag: the client plays the metronome click itself, ahead of time (see
+/// [`ClickInfo`]); the server then leaves its click out of this client's mix.
+pub const PING_LOCAL_CLICK: u8 = 0b0000_0001;
+/// Ping flag: the client wants the mono fold-down of its return mix (else stereo).
+pub const PING_MONO_MIX: u8 = 0b0000_0010;
+
+/// Metronome beat grid sent to a client playing a latency-compensated local click.
+///
+/// Times are on the server clock (µs since its start, the clock of `Pong`): a beat is
+/// "on time" when it lines up, in the server's mix, with the musicians' audio.
+/// Sent only to an authenticated session's address, a few times per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClickInfo {
+    /// The click is audible (metronome on); else only the grid is sent.
+    pub enabled: bool,
+    /// Server time at which beat `beat_in_bar` starts in the mix.
+    pub beat_server_us: u64,
+    /// Beat period in nanoseconds (20 BPM = 3e9 fits a u32).
+    pub period_ns: u32,
+    pub beat_in_bar: u8,
+    pub beats_per_bar: u8,
+    /// Click level, 0..=255 for 0.0..=1.0.
+    pub volume: u8,
+    /// How long this client's audio waits on the server before being mixed (jitter
+    /// buffer + tick alignment), µs: part of the compensation.
+    pub server_wait_us: u32,
 }
 
 /// Errors returned by [`Packet::decode`].
@@ -270,12 +363,46 @@ impl<'a> Packet<'a> {
                 client_time_us,
                 last_rtt_us,
                 down_mode,
+                flags,
+                input_gains,
+                gain_ack,
             } => {
                 out.push(Kind::Ping as u8);
                 out.extend_from_slice(&token.to_le_bytes());
                 out.extend_from_slice(&client_time_us.to_le_bytes());
                 out.extend_from_slice(&last_rtt_us.to_le_bytes());
                 out.push(*down_mode);
+                out.push(*flags);
+                for g in input_gains {
+                    out.extend_from_slice(&g.to_le_bytes());
+                }
+                out.push(*gain_ack);
+            }
+            Packet::GainSet { seq, gains } => {
+                out.push(Kind::GainSet as u8);
+                out.push(*seq);
+                for g in gains {
+                    out.extend_from_slice(&g.to_le_bytes());
+                }
+            }
+            Packet::Soundcheck(s) => {
+                out.push(Kind::Soundcheck as u8);
+                out.push(s.phase);
+                out.push(s.remaining_s);
+                for c in s.change {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+                out.extend_from_slice(&s.warnings);
+            }
+            Packet::ClickInfo(c) => {
+                out.push(Kind::ClickInfo as u8);
+                out.push(u8::from(c.enabled));
+                out.push(c.beat_in_bar);
+                out.push(c.beats_per_bar);
+                out.push(c.volume);
+                out.extend_from_slice(&c.beat_server_us.to_le_bytes());
+                out.extend_from_slice(&c.period_ns.to_le_bytes());
+                out.extend_from_slice(&c.server_wait_us.to_le_bytes());
             }
             Packet::Pong {
                 client_time_us,
@@ -378,6 +505,9 @@ impl<'a> Packet<'a> {
                 client_time_us: r.u64()?,
                 last_rtt_us: r.u32()?,
                 down_mode: r.u8()?,
+                flags: r.u8()?,
+                input_gains: [r.i16()?, r.i16()?],
+                gain_ack: r.u8()?,
             },
             Kind::Pong => Packet::Pong {
                 client_time_us: r.u64()?,
@@ -399,6 +529,29 @@ impl<'a> Packet<'a> {
                 token: r.u32()?,
                 report: r.rest(),
             },
+            Kind::ClickInfo => {
+                let (enabled, beat_in_bar, beats_per_bar, volume) =
+                    (r.u8()? != 0, r.u8()?, r.u8()?, r.u8()?);
+                Packet::ClickInfo(ClickInfo {
+                    enabled,
+                    beat_in_bar,
+                    beats_per_bar,
+                    volume,
+                    beat_server_us: r.u64()?,
+                    period_ns: r.u32()?,
+                    server_wait_us: r.u32()?,
+                })
+            }
+            Kind::GainSet => Packet::GainSet {
+                seq: r.u8()?,
+                gains: [r.i16()?, r.i16()?],
+            },
+            Kind::Soundcheck => Packet::Soundcheck(SoundcheckInfo {
+                phase: r.u8()?,
+                remaining_s: r.u8()?,
+                change: [r.i16()?, r.i16()?],
+                warnings: r.array()?,
+            }),
             Kind::Challenge => Packet::Challenge {
                 salt: r.array()?,
                 nonce: r.array()?,
@@ -428,6 +581,14 @@ pub fn is_session_packet(datagram: &[u8]) -> bool {
         .iter()
         .any(|kind| *kind as u8 == k)
     })
+}
+
+/// True for the server packet kinds that carry a session tag (`GainSet`, `Soundcheck`):
+/// they change what a musician sends, so a spoofed one must not be accepted.
+pub fn is_sealed_server_packet(datagram: &[u8]) -> bool {
+    datagram
+        .get(3)
+        .is_some_and(|&k| k == Kind::GainSet as u8 || k == Kind::Soundcheck as u8)
 }
 
 /// Session token of a client -> server session packet.
@@ -499,6 +660,9 @@ impl<'a> Reader<'a> {
     fn u16(&mut self) -> Result<u16, ProtocolError> {
         Ok(u16::from_le_bytes(self.array()?))
     }
+    fn i16(&mut self) -> Result<i16, ProtocolError> {
+        Ok(i16::from_le_bytes(self.array()?))
+    }
     fn u32(&mut self) -> Result<u32, ProtocolError> {
         Ok(u32::from_le_bytes(self.array()?))
     }
@@ -557,7 +721,29 @@ mod tests {
             client_time_us: 123_456_789,
             last_rtt_us: 15_000,
             down_mode: 3,
+            flags: PING_LOCAL_CLICK,
+            input_gains: [gain_to_wire(6.5), gain_to_wire(-12.0)],
+            gain_ack: 7,
         });
+        roundtrip(Packet::GainSet {
+            seq: 8,
+            gains: [gain_to_wire(3.0), GAIN_UNCHANGED],
+        });
+        roundtrip(Packet::Soundcheck(SoundcheckInfo {
+            phase: SOUNDCHECK_DONE,
+            remaining_s: 0,
+            change: [gain_to_wire(-4.2), GAIN_UNCHANGED],
+            warnings: [0, 4],
+        }));
+        roundtrip(Packet::ClickInfo(ClickInfo {
+            enabled: true,
+            beat_server_us: 12_345_678,
+            period_ns: 500_000_000,
+            beat_in_bar: 3,
+            beats_per_bar: 4,
+            volume: 128,
+            server_wait_us: 6_000,
+        }));
         roundtrip(Packet::Pong {
             client_time_us: 99,
             server_time_us: 1_000_001,
@@ -649,6 +835,9 @@ mod tests {
             client_time_us: 0,
             last_rtt_us: 0,
             down_mode: 0,
+            flags: 0,
+            input_gains: [0; 2],
+            gain_ack: 0,
         }
         .encode(&mut ping)
         .unwrap();
@@ -662,6 +851,21 @@ mod tests {
         .unwrap();
         assert!(pong.len() <= ping.len());
         assert!(is_session_packet(&req) && !is_session_packet(&reply));
+    }
+
+    #[test]
+    fn gains_on_the_wire_and_sealed_server_packets() {
+        assert_eq!(gain_to_wire(-3.04), -30);
+        assert_eq!(gain_from_wire(gain_to_wire(24.0)), 24.0);
+        assert_ne!(gain_to_wire(f32::NEG_INFINITY), GAIN_UNCHANGED);
+        let mut buf = Vec::new();
+        Packet::GainSet {
+            seq: 1,
+            gains: [0, 0],
+        }
+        .encode(&mut buf)
+        .unwrap();
+        assert!(is_sealed_server_packet(&buf) && !is_session_packet(&buf));
     }
 
     #[test]
