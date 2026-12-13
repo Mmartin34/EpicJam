@@ -86,6 +86,8 @@ a server exposed to the internet and handling live audio needs.
   on **Soundcheck** measures every track for 8 s (return mixes muted) and sets every
   GAIN so all musicians arrive at the same level, flagging clipping and too-quiet
   inputs. Gain only: no added latency.
+* **Instrument** per track, chosen in the client (voice, guitars, bass, drums, keys,
+  brass, strings...): shown with a picture on the musician's strip in the console.
 * Adaptive jitter buffers on both sides, with automatic latency trimming after bursts.
 * High-quality sample-rate conversion for devices stuck at 44.1 kHz (~0.5 ms).
 * Click-free loss concealment, NAT rebinding, real-time thread priority, DSCP EF marking.
@@ -129,7 +131,8 @@ a server exposed to the internet and handling live audio needs.
   (non-root, read-only, no capabilities) and systemd unit.
 
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the design, the latency budget
-and the trade-offs.
+and the trade-offs, and **[docs/SEQUENCES.md](docs/SEQUENCES.md)** for sequence
+diagrams of the protocols (join, audio path, control, video wall, STUN/ICE).
 
 ## Quick start
 
@@ -205,13 +208,23 @@ built on Ubuntu; the runtime image is `scratch` (~47 MB, it was 232 MB on Alpine
 ### Windows server
 
 The release installer (or `bash scripts/package-server-windows.sh`, which needs Inno
-Setup 6 and Docker) installs the server in `Program Files\EpicJam Server` with a
+Setup 7 (`winget install --id JRSoftware.InnoSetup.7 -e`; 6.6+ also works) for its
+dark wizard, and Docker) installs the server in `Program Files\EpicJam Server` with a
 minimal ffmpeg and the clients, keeps the data in `C:\ProgramData\EpicJam` (readable
-by administrators only, kept on uninstall) and runs it as a background scheduled task
+by administrators only; the uninstaller asks whether to delete it, kept by default)
+and runs it as a background scheduled task
 at boot (as SYSTEM, high priority). Logs: `C:\ProgramData\EpicJam\logs\server.log`
-(Start menu > EpicJam server log). The setup asks for the `admin` password on the first
+(Start menu > EpicJam server log). When it finds data from a previous installation,
+the setup asks for an **Update** (keeps accounts, passwords, recordings and settings;
+default, and what a silent install does) or a **Clean install** (deletes that data
+after a confirmation). The `admin` password page only appears on a first or clean
 install (leave it empty to generate one: it is then shown at the end of the setup and
-kept in `initial-admin-password.txt` until an admin changes it).
+kept in `initial-admin-password.txt` until an admin changes it). Lost admin password:
+in an administrator console, `nmp-server --data-dir C:\ProgramData\EpicJam --init
+--reset-admin --admin-password-file <file>` (first line = new password) gives the
+`admin` account that password back (recreated if deleted) and changes nothing else. It also sets
+`NMP_DATA_DIR` machine-wide, so `nmp-server.exe` started by hand uses the same data
+(and accounts) as the background task instead of a new `data` folder.
 
 ### Starting and stopping the server
 
@@ -220,12 +233,15 @@ both.
 
 | Platform | Stop / start now | Do not start at boot / start at boot again |
 |---|---|---|
-| **Windows** (admin PowerShell) | `Stop-ScheduledTask "EpicJam Server"` / `Start-ScheduledTask "EpicJam Server"` | `Disable-ScheduledTask "EpicJam Server"` / `Enable-ScheduledTask "EpicJam Server"` |
+| **Windows** (PowerShell *run as administrator*) | `Stop-ScheduledTask "EpicJam Server"` / `Start-ScheduledTask "EpicJam Server"` | `Disable-ScheduledTask "EpicJam Server"` / `Enable-ScheduledTask "EpicJam Server"` |
 | **Linux** (systemd) | `sudo systemctl stop epicjam` / `sudo systemctl start epicjam` | `sudo systemctl disable epicjam` / `sudo systemctl enable epicjam` |
 | **Docker** | `docker compose stop` / `docker compose start` | `restart: "no"` instead of `unless-stopped` in `docker-compose.yml` |
 
-On Windows the same is available in the Task Scheduler (task "EpicJam Server": End,
-Run, Disable). Admins can also stop it from the control room (**Users** page, Server
+On Windows the task runs as SYSTEM, so it is only visible to an **elevated**
+administrator: a normal PowerShell or Task Scheduler window answers "Access denied"
+(open them with *Run as administrator*; in the Task Scheduler: task "EpicJam Server",
+End, Run, Disable). Start menu > EpicJam > **Start EpicJam server** does it with one
+click (Windows asks for administrator approval). Admins can also stop it from the control room (**Users** page, Server
 card: **Stop the server**); start it again with the commands above (Docker restarts
 the container by itself: use `docker compose stop` to keep it down). To refuse
 musicians without stopping the server, block their accounts on the Users page.
@@ -252,6 +268,9 @@ git tag v0.1.0 && git push origin v0.1.0
   the one the browser shows before accepting it.
 * Use strong passwords (10 characters minimum is enforced). Failed logins are
   throttled and logged (`web login failed`, `audio login failed`), ready for fail2ban.
+* **Video wall**: nothing more to forward; browsers use a public STUN server
+  (`NMP_STUN_URLS`). To keep the musicians' IPs away from it, set
+  `NMP_STUN_URLS=none` and forward UDP 3478 (own STUN server) instead.
 
 ### Configuration
 
@@ -266,7 +285,8 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 2.67 ms) |
 | `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of adaptive |
 | `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
-| `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | STUN server for the browsers' video wall (open/forward this UDP port), or disable it |
+| `NMP_STUN_URLS` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | public STUN for the browsers' video wall, queried by the browsers themselves (no port to forward; the providers see the musicians' public IPs, never media; two ports because some networks block UDP 3478). Comma-separated `stun:host[:port]` (max 4, no `turn:`), or `none` |
+| `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | own STUN server, or disable it. Only useful from the internet if this UDP port is forwarded: with `NMP_STUN_URLS=none` it keeps the musicians' IPs in-house |
 | `NMP_MAX_CLIENTS` / `NMP_CLIENT_TIMEOUT_SECS` | `16` / `5` | capacity, silence before a musician is dropped |
 | `NMP_PUBLIC_AUDIO_ADDR` | page host + port | address shown to musicians (NAT, proxy, port remap) |
 | `NMP_TLS_CERT` / `NMP_TLS_KEY` / `NMP_TLS_HOSTNAMES` | self-signed | your certificate, or extra names in the self-signed one |
@@ -294,7 +314,8 @@ password in the client.
 </p>
 
 **Mixer.** One strip per musician: **GAIN** knob (their input gain, see below), dB
-fader (double-click = 0 dB, wheel = fine), peak
+fader (double-click = 0 dB, click then wheel = fine: an unclicked control never takes the
+wheel, so scrolling the page cannot change a level), peak
 meter with hold, **M** mute, **S** hear yourself from the server, pan (double-click =
 centre), jitter buffer, kick. A musician sending **two
 tracks** gets a second strip (`#id · 2`: its own GAIN, fader, mute and pan): each track
@@ -306,7 +327,7 @@ return mix is their choice in the client, shown in the **Mix** column of Link qu
 **GAIN and soundcheck.** The GAIN knob is the musician's **input gain**, like the trim
 of a mixing desk: their client applies it before sending (their meters and local
 monitor follow) and saves it, so their setup stays calibrated from one session to the
-next. Admins turn it from the console (drag, wheel, double-click = 0 dB; −40..+24 dB)
+next. Admins turn it from the console (drag, click then wheel, double-click = 0 dB; −40..+24 dB)
 and the client's slider follows; a change made in the client moves the knob. The
 **Soundcheck** button (admins) evens out the levels, which differ with every
 instrument, interface and setting: everyone plays normally for 8 s with the return
@@ -366,8 +387,10 @@ the browser was allowed to use a camera or microphone). Video pauses by itself w
 your audio link is degraded, to leave it the bandwidth: tick **Keep camera on** to
 prevent it. A camera stopped by the system (unplugged, taken by another application,
 laptop sleep) is reopened automatically while Camera is on. Camera and
-microphone need HTTPS (or `localhost`), and the STUN port (3478/udp) must be open
-for browsers on different networks to see each other; a mesh works well up to ~5
+microphone need HTTPS (or `localhost`). Browsers on different networks find each
+other through public STUN servers (`NMP_STUN_URLS`, Cloudflare and Google by default): no
+extra port to forward. Strict NATs (some 4G and corporate networks) cannot connect
+peer to peer; a mesh works well up to ~5
 cameras. Chat history is kept in memory (last 200 messages).
 
 ### Behind a corporate proxy / TLS inspection (e.g. Zscaler)
@@ -398,7 +421,9 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
 In the window, enter the server, your user name and password (never saved; the eye
-button shows it while typing), then **Connect**. Main controls: **Input gain** (one per
+button shows it while typing), then **Connect**. Main controls: **Instrument** (one
+per track in "2 tracks" mode, shown with a picture on your strip in the console),
+**Input gain** (one per
 track in "2 tracks" mode; it is also your strip's GAIN knob in the console, which an
 admin or a soundcheck may set: the slider follows), **Return mix** (stereo, or mono
 for half the download), local monitor (prefer your interface's
@@ -433,7 +458,9 @@ Useful `run` options: `--host ASIO|WASAPI|PipeWire|ALSA`, `--stereo-input` (send
 `--input-channel` and `--input-channel-2`, default the next one, as a stereo pair),
 `--split-tracks` (the same two channels as two separate tracks), `--local-click`
 (latency-compensated metronome, fine tuning `--click-offset-ms`), `--input-gain-db 6`
-(and `--input-gain-db-2`), `--mono-mix`, `--test-tone`, `--local-monitor 0.8`,
+(and `--input-gain-db-2`), `--instrument voice` (with `--split-tracks`:
+`--instrument voice,acoustic-guitar`; `nmp-client run --help` lists the keys),
+`--mono-mix`, `--test-tone`, `--local-monitor 0.8`,
 `--self-monitor`, `--output-gain 0.8`, `--jitter-frames 2`, `--no-auto-jitter`.
 Without a port, the server's default audio port 7400 is used.
 

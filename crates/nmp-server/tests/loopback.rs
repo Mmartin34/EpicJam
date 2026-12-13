@@ -8,6 +8,7 @@ use nmp_core::audio::{frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioEncoder, CodecId, Pcm16};
 use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
+use nmp_core::instrument::Instrument;
 use nmp_core::link::{LinkEncoder, LinkMode};
 use nmp_core::metronome::MetronomeSettings;
 use nmp_core::protocol::{seal, Packet, RejectReason};
@@ -156,6 +157,30 @@ impl FakeClient {
             }
         }
         panic!("expected datagram never came");
+    }
+
+    /// Like `recv_until`, for sealed server packets: checked with the session key like
+    /// the real client does.
+    fn recv_sealed_until<T>(&self, mut pick: impl FnMut(Packet<'_>) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rx = [0u8; 2048];
+        while Instant::now() < deadline {
+            let Ok(n) = self.socket.recv(&mut rx) else {
+                continue;
+            };
+            if !nmp_core::protocol::is_sealed_server_packet(&rx[..n]) {
+                continue;
+            }
+            let (body, tag) = nmp_core::protocol::split_tag(&rx[..n]).unwrap();
+            assert!(
+                auth::verify_tag(&self.session_key, body, tag),
+                "bad server tag"
+            );
+            if let Some(v) = Packet::decode(body).ok().and_then(&mut pick) {
+                return v;
+            }
+        }
+        panic!("expected sealed packet never came");
     }
 }
 
@@ -314,6 +339,7 @@ fn local_click_gets_the_beat_grid_instead_of_the_server_click() {
         flags,
         input_gains: [0; 2],
         gain_ack: 0,
+        instruments: [0; 2],
     };
     // Loudest sample of the mix over `secs` (the click peaks near 1.0).
     let mix_peak = |secs: f32| {
@@ -364,6 +390,48 @@ fn local_click_gets_the_beat_grid_instead_of_the_server_click() {
 }
 
 #[test]
+fn ended_sessions_are_told_why_with_a_sealed_notice() {
+    use nmp_core::protocol::{CLOSED_KICKED, CLOSED_REPLACED};
+    let engine = engine::spawn(config()).unwrap();
+    let closed = |c: &FakeClient| {
+        c.recv_sealed_until(|p| match p {
+            Packet::Closed { reason } => Some(reason),
+            _ => None,
+        })
+    };
+
+    // Kick from the console: the client learns it at once instead of playing on.
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let id = wait_for_client(&engine, "alice");
+    engine.control.send(ControlCommand::Kick { id }).unwrap();
+    assert_eq!(closed(&alice), CLOSED_KICKED);
+
+    // The same user joining elsewhere replaces (and notifies) the old session.
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    let _bob_again = FakeClient::join(engine.local_addr, "bob");
+    assert_eq!(closed(&bob), CLOSED_REPLACED);
+    engine.stop();
+}
+
+/// Id of `name`'s session once the engine has published it.
+fn wait_for_client(engine: &engine::RunningEngine, name: &str) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(c) = engine
+            .control
+            .snapshot()
+            .clients
+            .iter()
+            .find(|c| c.name == name)
+        {
+            return c.id;
+        }
+        assert!(Instant::now() < deadline, "{name} never appeared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn the_client_chooses_its_return_mix_at_join_and_while_playing() {
     let engine = engine::spawn(config()).unwrap();
     let alice = FakeClient::try_join_with(
@@ -388,6 +456,7 @@ fn the_client_chooses_its_return_mix_at_join_and_while_playing() {
         flags: 0,
         input_gains: [0; 2],
         gain_ack: 0,
+        instruments: [Instrument::Voice.to_wire(), 0],
     });
     let deadline = Instant::now() + Duration::from_secs(1);
     while codec_channels(&alice) != 2 {
@@ -396,16 +465,20 @@ fn the_client_chooses_its_return_mix_at_join_and_while_playing() {
             "stereo never came after the ping"
         );
     }
-    // The web snapshot follows within its publication period.
+    // The web snapshot follows within its publication period, with the instrument
+    // chosen in the same ping.
     let deadline = Instant::now() + Duration::from_secs(1);
     while !engine
         .control
         .snapshot()
         .clients
         .first()
-        .is_some_and(|c| c.stereo)
+        .is_some_and(|c| c.stereo && c.instruments == ["voice", ""])
     {
-        assert!(Instant::now() < deadline, "snapshot never showed stereo");
+        assert!(
+            Instant::now() < deadline,
+            "snapshot never showed stereo and the instrument"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     engine.stop();
@@ -808,6 +881,7 @@ fn adpcm_link_recovers_losses_and_diagnosis_reaches_the_panel() {
         flags: 0,
         input_gains: [0; 2],
         gain_ack: 0,
+        instruments: [0; 2],
     });
     let server_time = alice.recv_until(|p| match p {
         Packet::Pong {

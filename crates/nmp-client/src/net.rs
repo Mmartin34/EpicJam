@@ -85,6 +85,8 @@ pub struct NetStats {
     pub local_click: AtomicBool,
     /// The user wants the mono fold-down of the return mix (sent in the pings).
     pub mono_mix: AtomicBool,
+    /// Instrument of each track (`Instrument` wire values, sent in the pings).
+    pub instruments: [AtomicU8; 2],
     /// User fine tuning of the local click (µs, positive = later).
     pub click_offset_us: AtomicI32,
     /// min(server receive time - client send time) of recent pings, µs: clock offset
@@ -102,6 +104,8 @@ pub struct NetStats {
     /// Last soundcheck state from the server, and when (`now_us`).
     pub soundcheck: Mutex<Option<SoundcheckInfo>>,
     pub soundcheck_rx_us: AtomicU64,
+    /// Reason of the server's sealed `Closed` notice (0 = still open).
+    pub closed: AtomicU8,
 }
 
 impl NetStats {
@@ -123,6 +127,10 @@ impl NetStats {
             flags |= PING_MONO_MIX;
         }
         flags
+    }
+
+    pub fn instruments(&self) -> [u8; 2] {
+        [0, 1].map(|t| self.instruments[t].load(Ordering::Relaxed))
     }
 
     /// Server clock offset known (at least one pong received).
@@ -484,6 +492,10 @@ pub fn spawn_receiver<S: FrameSink>(
                         }
                         stats.soundcheck_rx_us.store(now, Ordering::Relaxed);
                     }
+                    // Only reached with our session's tag (checked above).
+                    Ok(Packet::Closed { reason }) => {
+                        stats.closed.store(reason.max(1), Ordering::Relaxed);
+                    }
                     Ok(Packet::Audio {
                         token: t,
                         seq,
@@ -599,6 +611,7 @@ pub fn spawn_pinger(
                     flags: stats.ping_flags(),
                     input_gains: gains(),
                     gain_ack: stats.gain_ack.load(Ordering::Relaxed),
+                    instruments: stats.instruments(),
                 };
                 sender.send(&ping);
                 std::thread::sleep(PING_INTERVAL);

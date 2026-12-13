@@ -4,6 +4,9 @@ EpicJam is a **Networked Music Performance (NMP)** system: musicians play togeth
 real time, each from home, over their regular ISP connection. The number-one
 constraint is **latency**; every design choice below is a trade-off against it.
 
+Step-by-step sequence diagrams (handshake, the path of one audio frame, control on
+the audio link, video wall signaling, STUN/ICE) are in [SEQUENCES.md](SEQUENCES.md).
+
 ## 1. The problem in numbers
 
 Research on networked ensembles (Chafe et al., Stanford CCRMA) shows that tempo stays
@@ -116,7 +119,9 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
-Protocol version 6.
+Protocol version 6. Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
+[one audio frame](SEQUENCES.md#2-one-audio-frame-mouth-to-ear-no-added-latency),
+[pings, link adaptation and GAIN](SEQUENCES.md#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick).
 
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
@@ -126,15 +131,21 @@ Protocol version 6.
 | Welcome   | S -> C  | session token, client id, audio format check         |
 | Reject    | S -> C  | server full / bad credentials                        |
 | Audio   | both      | token, sequence number, codec id, payload (+ tag C -> S) |
-| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + flags (local click, mono mix) + input gain of each track + GainSet acknowledgement + tag |
+| Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + flags (local click, mono mix) + input gain of each track + GainSet acknowledgement + instrument of each track (optional trailing bytes, see below) + tag |
 | Pong    | S -> C    | ping echo + server clock + uplink mode wanted        |
 | ClickInfo | S -> C  | metronome beat grid on the server clock, only to clients asking for a local click (§9) |
 | GainSet | S -> C    | new input gain of each track (console GAIN knob, soundcheck), resent until acknowledged + tag |
 | Soundcheck | S -> C | soundcheck progress, then each track's gain change and findings + tag |
+| Closed  | S -> C    | the server ended the session: kicked, account blocked or deleted, same user joined elsewhere, server stopped, timed out + tag |
 | Bye     | C -> S    | graceful leave + tag                                 |
 | DiagRequest | C -> S | start a latency diagnosis / fetch the server figures, padded + tag |
 | DiagReport  | S -> C | server figures of the diagnosis (`ServerDiag`)      |
 | DiagResult  | C -> S | complete report, shown in the web panel + tag       |
+
+Decoders ignore trailing bytes and a missing optional trailing field reads as its
+default, so an optional field appended at the end of a packet needs no version bump:
+the `Ping`'s two instrument bytes (`nmp_core::instrument`, shown as a picture on the
+console strips) read as "not set" from 0.5 clients, and 0.5 servers ignore them.
 
 Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest` and `DiagResult` ends
 with an 8-byte **tag**:
@@ -142,7 +153,10 @@ with an 8-byte **tag**:
 nonce)` is known only to the client (from the password) and the server. The token
 only routes packets; the tag proves the sender (cost: 0.4 µs per packet, 8 bytes).
 The server's `GainSet` and `Soundcheck` carry the same tag the other way: they change
-what a musician sends, so the client rejects a spoofed one.
+what a musician sends, so the client rejects a spoofed one. So does `Closed` (sent
+twice), so nobody can end a musician's session by spoofing it; a 0.5 client ignores
+this unknown kind. The client also ends a session after 10 s without any mix (the
+server dropped it after 5 s): an older server, a crash or a network cut.
 
 **Why raw UDP**: TCP (and anything built on it, like WebSockets) retransmits and
 blocks on loss (head-of-line blocking): a lost packet would delay every following
@@ -392,19 +406,33 @@ never drifts. The beat display follows even with the server click switched off.
 Camera feedback helps playing together, but video is heavy, bursty and has much
 higher latency anyway (encoding alone > 30 ms). The control room has a **video wall
 and text chat** (`web/chat.js`, `chat.rs`, `stun.rs`) built so that it cannot touch
-the audio:
+the audio (sequence diagrams: [signaling](SEQUENCES.md#4-video-wall-signaling-through-the-server-media-peer-to-peer),
+[STUN and ICE](SEQUENCES.md#5-stun-and-ice-how-two-browsers-behind-nat-find-each-other)):
 
 1. **Browser only**: the native client is unchanged. Musicians open the control room
    next to it; musicians playing without a browser appear as "audio only" tiles.
 2. **Peer-to-peer WebRTC mesh**: video and the optional chat microphone go browser
    to browser. The server only relays small signaling messages (SDP, ICE) and the
    chat over a WebSocket (`/api/chat`) on the tokio side: **no media in the server
-   process, nothing on the engine thread or the audio port**.
-3. **Own STUN server** (`NMP_STUN_BIND`, default `3478/udp`) on its own socket and
-   thread, so browsers behind NAT find their public address without revealing the
-   musicians' IPs to a third party. Binding-only, rate-limited per IP and globally
-   (a 32-byte answer to a 20-byte request is a small amplification). Strict
-   (symmetric) NATs would need a TURN server: not provided.
+   process, nothing on the engine thread or the audio port**. A page leaving for
+   another one (Users, Help) closes its sockets on `pagehide` and reconnects on
+   `pageshow`: a page frozen in the browser's back/forward cache would otherwise keep
+   its socket open and stay listed as a ghost peer.
+3. **STUN without an extra port.** Browsers behind NAT need their public address to
+   reach each other. By default they ask a **public STUN server** themselves
+   (`NMP_STUN_URLS`, default Cloudflare on 3478 and Google on 19302: some networks
+   block outbound UDP 3478, the browser uses whichever answers): the server only
+   forwards the audio and web ports. The providers see the musicians' public IP
+   addresses (which peers see anyway), never media. The list is validated at
+   startup and again in the browser: plain `stun:host:port` only, at most 4, never
+   `turn:` (a relay would need credentials visible to every logged-in browser, and
+   would bring video through the server). A STUN port is never shared with the
+   audio port: a Binding answer (32 bytes) is larger than its request (20 bytes),
+   and it would run on the engine thread. The **own STUN server**
+   (`NMP_STUN_BIND`, default `3478/udp`, own socket and thread) keeps the musicians'
+   IPs in-house when that port is forwarded and `NMP_STUN_URLS=none`; it is
+   Binding-only and rate-limited per IP and globally. Strict (symmetric) NATs would
+   need a TURN server: not provided.
 4. **Bounded upload**: video is opt-in, 240x180 at 15 fps, ≤ 150 kbit/s per viewer
    and ≤ 600 kbit/s in total (the per-viewer cap shrinks as viewers join; a mesh
    sends one copy per viewer, so beyond ~5 cameras it gets heavy). Audio packets are

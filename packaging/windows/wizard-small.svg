@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Installer top-right logo (Inno Setup WizardSmallImageFile, square). Rendered to
+       wizard-small-100.bmp (64x64) and wizard-small-200.bmp (128x128), 24-bit. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f1a45"/>
+      <stop offset="1" stop-color="#14171c"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" fill="#0b0d10"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#bg)" stroke="#3a2f55" stroke-width="1.5"/>
+  <!-- three faders: the console -->
+  <g fill="#3a404b">
+    <rect x="18" y="15" width="3" height="34" rx="1.5"/>
+    <rect x="30.5" y="15" width="3" height="34" rx="1.5"/>
+    <rect x="43" y="15" width="3" height="34" rx="1.5"/>
+  </g>
+  <rect x="14" y="34" width="11" height="7" rx="2" fill="#e8eaed"/>
+  <rect x="26.5" y="21" width="11" height="7" rx="2" fill="#8b7cff"/>
+  <rect x="39" y="29" width="11" height="7" rx="2" fill="#3ecf8e"/>
+</svg>

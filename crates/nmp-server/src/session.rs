@@ -8,6 +8,7 @@ use nmp_core::auth::Key;
 use nmp_core::codec::{CodecError, CodecId};
 use nmp_core::diag::{LatencyReport, ServerDiag, NA};
 use nmp_core::dsp::{peak, to_dbfs};
+use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::loudness::{self, LoudnessMeter};
@@ -26,6 +27,16 @@ const DIAG_SMOOTHING: f32 = 0.005;
 /// Minimum spacing of uplink adapter reports: the client pings faster during a
 /// diagnosis, which must not speed up the adaptation.
 const ADAPT_EVERY: Duration = Duration::from_millis(REPORT_INTERVAL_MS - 50);
+
+/// What a client reports in each `Ping` (see `nmp_core::protocol::Packet::Ping`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PingFields {
+    pub down_mode: u8,
+    pub flags: u8,
+    pub input_gains: [i16; 2],
+    pub gain_ack: u8,
+    pub instruments: [u8; 2],
+}
 
 pub struct ClientSession {
     pub id: u16,
@@ -62,6 +73,8 @@ pub struct ClientSession {
     /// The client plays a latency-compensated local click (`PING_LOCAL_CLICK`): the
     /// server leaves its metronome out of this mix and sends it `ClickInfo`.
     pub local_click: bool,
+    /// Instrument of each track, chosen in the client (sent in its pings).
+    pub instruments: [Instrument; 2],
     /// Last RTT reported by the client.
     pub rtt_us: Option<u32>,
     /// Sequence number of the next mix packet sent to this client.
@@ -127,6 +140,7 @@ impl ClientSession {
             meters: [LoudnessMeter::default(); 2],
             soundcheck: None,
             local_click: false,
+            instruments: [Instrument::None; 2],
             rtt_us: None,
             tx_seq: 0,
             frame: vec![0.0; 2 * FRAME_SIZE],
@@ -234,7 +248,21 @@ impl ClientSession {
         };
         let mut gains = [GAIN_UNCHANGED; 2];
         for (t, gain) in gains.iter_mut().enumerate().take(tracks) {
-            let c = loudness::correction(self.meters[t].measurement(), self.input_gain_db[t]);
+            let m = self.meters[t].measurement();
+            let c = loudness::correction(m, self.input_gain_db[t]);
+            // Once per soundcheck: what was measured, to explain a surprising result.
+            tracing::info!(
+                client = self.id,
+                user = %self.name,
+                track = t + 1,
+                loudness_db = ?m.loudness_db,
+                peak_db = m.peak_db,
+                active_s = m.active_s,
+                gain_before_db = self.input_gain_db[t],
+                gain_after_db = ?c.gain_db,
+                warnings = c.warnings,
+                "soundcheck measure"
+            );
             info.warnings[t] = c.warnings;
             if let Some(g) = c.gain_db {
                 *gain = gain_to_wire(g);
@@ -270,21 +298,22 @@ impl ClientSession {
             .map(|(seq, gains)| Packet::GainSet { seq, gains })
     }
 
-    /// Handles a ping: records the client's choices and input gains, the
-    /// acknowledgement of a GAIN change, the downlink mode it wants and, at most once
-    /// per report interval, updates the uplink decision. Returns the uplink mode to
-    /// request in the pong.
-    pub fn on_ping(
-        &mut self,
-        down_mode: u8,
-        flags: u8,
-        input_gains: [i16; 2],
-        gain_ack: u8,
-        now: Instant,
-    ) -> LinkMode {
+    /// Handles a ping: records the client's choices (local click, return mix,
+    /// instruments) and input gains, the acknowledgement of a GAIN change, the
+    /// downlink mode it wants and, at most once per report interval, updates the
+    /// uplink decision. Returns the uplink mode to request in the pong.
+    pub fn on_ping(&mut self, ping: PingFields, now: Instant) -> LinkMode {
+        let PingFields {
+            down_mode,
+            flags,
+            input_gains,
+            gain_ack,
+            instruments,
+        } = ping;
         self.local_click = flags & PING_LOCAL_CLICK != 0;
         self.stereo = flags & PING_MONO_MIX == 0;
         self.input_gain_db = input_gains.map(gain_from_wire);
+        self.instruments = instruments.map(Instrument::from_wire);
         if self.gain_cmd.is_some_and(|(seq, _)| seq == gain_ack) {
             self.gain_cmd = None;
         }
@@ -424,6 +453,7 @@ impl ClientSession {
             }),
             soundcheck_warnings: self.soundcheck.map_or([0; 2], |s| s.warnings),
             local_click: self.local_click,
+            instruments: self.instruments.map(Instrument::key),
             rtt_ms: self.rtt_us.map(|us| us as f64 / 1000.0),
             jitter_ms: self.jitter_est.jitter_us() / 1000.0,
             jb_depth: self.jitter.depth(),

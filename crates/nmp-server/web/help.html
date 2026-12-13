@@ -47,6 +47,8 @@
         source (keyboard, stereo effects), left and right chosen freely. <b>2 tracks</b>: two channels sent
         as separate tracks (e.g. voice + guitar): each gets its own strip here, with its own fader, pan and
         mute. Stereo and 2 tracks double your upload, nothing else changes.</td></tr>
+      <tr><th>Instrument</th><td>What you play (one per track in "2 tracks"): shown with a picture on your
+        strip in the console, so the band and the admin see who is who at a glance.</td></tr>
       <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). It is also
         the <b>GAIN</b> knob of your strip in the console: an admin or a soundcheck may set it for you, and
         your slider follows (saved with your settings). Aim for peaks around −12 dB on the "Sent" meter,
@@ -64,14 +66,17 @@
   <section class="card" id="mixer">
     <div class="label">Mixer, GAIN and soundcheck</div>
     <p>One strip per musician (and a second one, <code>#id · 2</code>, for a musician sending 2 tracks),
-      then the sequence, its click, the metronome and the master.</p>
+      then the sequence, its click, the metronome and the master. Under the strip number: a picture of
+      what the strip carries (for a musician, the instrument chosen in their client, or "Not set").</p>
     <table>
       <tr><th>GAIN</th><td>The knob at the top: the musician's <b>input gain</b>, like the trim of a
         mixing desk. It is applied by their client before sending, so their meters and local monitor
         follow, and it is saved on their computer: their setup stays calibrated from one session to the
-        next. Admins: drag up/down, wheel = fine, double-click = 0 dB (−40..+24 dB).</td></tr>
+        next. Admins: drag up/down, double-click = 0 dB (−40..+24 dB), or click it then use the mouse
+        wheel for fine steps (the wheel never moves a knob or fader that was not clicked first, so
+        scrolling the page cannot change a level).</td></tr>
       <tr><th>Fader</th><td>The balance in the band's mix, after the GAIN. Drag; double-click = 0 dB;
-        mouse wheel = fine steps.</td></tr>
+        click then mouse wheel = fine steps.</td></tr>
       <tr><th>M / S / R</th><td>Mute · hear yourself from the server · include this source in the
         recording.</td></tr>
       <tr><th>Pan, JB</th><td>Position in the band's stereo mix (double-click = centre); a 2-track musician
@@ -160,15 +165,19 @@
     <div class="label">Administration</div>
     <p>On the <b>Users</b> page, admins create accounts, set passwords and roles, and can:</p>
     <ul>
-      <li><b>Disconnect</b> someone: ends their audio session and logs them out here; they may come back.</li>
+      <li><b>Disconnect</b> someone (here, or the ✕ on their strip in the console): ends their audio
+        session and logs them out here; their client shows why and stops. They may come back.</li>
       <li><b>Block</b> them for 15 min, 1 hour, 1 day, 7 days or until unblocked: no audio and no control
         room meanwhile (kept across restarts). <b>Unblock</b> lifts it.</li>
       <li><b>Stop the server</b> (Server card): stops the audio and this control room for everyone. A
         recording in progress is finished first. It does not start again by itself:</li>
     </ul>
     <table>
-      <tr><th>Windows</th><td>Task Scheduler, task "EpicJam Server" → Run, or in an admin PowerShell:
-        <code>Start-ScheduledTask "EpicJam Server"</code>. It also starts at the next boot.</td></tr>
+      <tr><th>Windows</th><td>Start menu → EpicJam → <b>Start EpicJam server</b> (installers after 0.5.0;
+        Windows asks for administrator approval). Otherwise, as an <b>administrator</b> (right-click →
+        <i>Run as administrator</i>, else Windows answers "Access denied"): Task Scheduler, task
+        "EpicJam Server" → Run, or PowerShell <code>Start-ScheduledTask "EpicJam Server"</code>.
+        It also starts at the next boot.</td></tr>
       <tr><th>Linux</th><td><code>sudo systemctl start epicjam</code> (stop: <code>stop</code>; not at boot:
         <code>disable</code>).</td></tr>
       <tr><th>Docker</th><td>The container restarts by itself (<code>restart: unless-stopped</code>); to keep

@@ -15,6 +15,7 @@
 //! - [`stats`]: network quality estimators (RFC 3550 inter-arrival jitter).
 //! - [`loudness`]: K-weighted loudness of each track for the soundcheck.
 //! - [`tempo`]: tempo and beat detection of a sequence's click track.
+//! - [`instrument`]: instrument chosen per track, shown on the server console.
 //!
 //! Everything here is deterministic and allocation-free on the hot path so it can be
 //! unit-tested in isolation and called from real-time audio callbacks.
@@ -31,6 +32,7 @@ pub mod codec;
 pub mod diag;
 pub mod dsp;
 pub mod fingerprint;
+pub mod instrument;
 pub mod jitter;
 pub mod link;
 pub mod loudness;

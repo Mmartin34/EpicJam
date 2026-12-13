@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="202" height="386" viewBox="0 0 202 386">
+  <!-- Installer welcome image (Inno Setup WizardImageFile, aspect 164:314).
+       Dark bento palette of web/style.css. Rendered to wizard-100.bmp (202x386) and
+       wizard-200.bmp (404x772), 24-bit. -->
+  <defs>
+    <radialGradient id="glow" cx="0.1" cy="-0.05" r="0.9">
+      <stop offset="0" stop-color="#2a2260"/>
+      <stop offset="0.55" stop-color="#151230" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#0b0d10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5d6472"/>
+      <stop offset="0.45" stop-color="#3a404b"/>
+      <stop offset="0.55" stop-color="#2a2f38"/>
+      <stop offset="1" stop-color="#444b57"/>
+    </linearGradient>
+    <linearGradient id="meter" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#3ecf8e"/>
+      <stop offset="0.72" stop-color="#3ecf8e"/>
+      <stop offset="0.86" stop-color="#f5a623"/>
+      <stop offset="1" stop-color="#ff5c5c"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8b7cff" stop-opacity="0.35"/>
+      <stop offset="0.5" stop-color="#8b7cff"/>
+      <stop offset="1" stop-color="#8b7cff" stop-opacity="0.35"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="202" height="386" fill="#0b0d10"/>
+  <rect width="202" height="386" fill="url(#glow)"/>
+
+  <!-- Wordmark, as in the panel header -->
+  <text x="18" y="52" font-family="Segoe UI, Inter, sans-serif" font-weight="700" font-size="30"
+        letter-spacing="0.3" fill="#e8eaed">Epic<tspan fill="#8b7cff">Jam</tspan></text>
+  <text x="19" y="72" font-family="Segoe UI, Inter, sans-serif" font-size="10.5" fill="#8b93a1"
+        letter-spacing="1.6">SERVER</text>
+
+  <!-- Card: mini mixer -->
+  <rect x="14" y="92" width="174" height="150" rx="14" fill="#14171c" stroke="#23272f"/>
+  <text x="26" y="111" font-family="Segoe UI, Inter, sans-serif" font-size="7.5" fill="#8b93a1"
+        letter-spacing="1.2">MIXER</text>
+  <g font-family="Segoe UI, Inter, sans-serif" font-size="6.5" font-weight="600" text-anchor="middle">
+    <!-- strip 1 -->
+    <rect x="24" y="118" width="36" height="114" rx="7" fill="#191d23" stroke="#23272f"/>
+    <rect x="37" y="126" width="2" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="31" y="150" width="14" height="10" rx="2.5" fill="url(#cap)" stroke="#626a78" stroke-width="0.6"/>
+    <rect x="49" y="126" width="4" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="49" y="146" width="4" height="62" rx="1" fill="url(#meter)"/>
+    <rect x="28" y="214" width="28" height="11" rx="3" fill="hsl(67 70% 62%)"/>
+    <text x="42" y="222" fill="#0b0d10">VOX</text>
+    <!-- strip 2 -->
+    <rect x="66" y="118" width="36" height="114" rx="7" fill="#191d23" stroke="#23272f"/>
+    <rect x="79" y="126" width="2" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="73" y="140" width="14" height="10" rx="2.5" fill="url(#cap)" stroke="#626a78" stroke-width="0.6"/>
+    <rect x="91" y="126" width="4" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="91" y="134" width="4" height="74" rx="1" fill="url(#meter)"/>
+    <rect x="70" y="214" width="28" height="11" rx="3" fill="hsl(134 70% 62%)"/>
+    <text x="84" y="222" fill="#0b0d10">GTR</text>
+    <!-- strip 3 -->
+    <rect x="108" y="118" width="36" height="114" rx="7" fill="#191d23" stroke="#23272f"/>
+    <rect x="121" y="126" width="2" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="115" y="162" width="14" height="10" rx="2.5" fill="url(#cap)" stroke="#626a78" stroke-width="0.6"/>
+    <rect x="133" y="126" width="4" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="133" y="166" width="4" height="42" rx="1" fill="url(#meter)"/>
+    <rect x="112" y="214" width="28" height="11" rx="3" fill="hsl(201 70% 62%)"/>
+    <text x="126" y="222" fill="#0b0d10">BASS</text>
+    <!-- master -->
+    <rect x="150" y="118" width="30" height="114" rx="7" fill="#221c2e" stroke="#3a2f55"/>
+    <rect x="160" y="126" width="2" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="154" y="146" width="14" height="10" rx="2.5" fill="url(#cap)" stroke="#626a78" stroke-width="0.6"/>
+    <rect x="171" y="126" width="4" height="82" rx="1" fill="#0c0e12"/>
+    <rect x="171" y="140" width="4" height="68" rx="1" fill="url(#meter)"/>
+    <rect x="153" y="214" width="24" height="11" rx="3" fill="#e8eaed"/>
+    <text x="165" y="222" fill="#0b0d10">MIX</text>
+  </g>
+
+  <!-- Card: latency tile -->
+  <rect x="14" y="252" width="84" height="64" rx="14" fill="#14171c" stroke="#23272f"/>
+  <text x="25" y="270" font-family="Segoe UI, Inter, sans-serif" font-size="7.5" fill="#8b93a1"
+        letter-spacing="1.2">FRAME</text>
+  <text x="24" y="299" font-family="Segoe UI, Inter, sans-serif" font-weight="700" font-size="22"
+        fill="#e8eaed">2.7<tspan font-size="10" font-weight="400" fill="#8b93a1"> ms</tspan></text>
+
+  <!-- Card: live pill + waveform -->
+  <rect x="104" y="252" width="84" height="64" rx="14" fill="#14171c" stroke="#23272f"/>
+  <rect x="114" y="262" width="40" height="14" rx="7" fill="#123526"/>
+  <circle cx="122" cy="269" r="3" fill="#3ecf8e"/>
+  <text x="128" y="272" font-family="Segoe UI, Inter, sans-serif" font-size="7.5" font-weight="700"
+        fill="#3ecf8e">LIVE</text>
+  <path d="M112 298 L118 298 L121 290 L124 306 L128 284 L132 310 L136 288 L140 302 L144 293
+           L148 300 L152 286 L156 308 L160 292 L164 300 L168 296 L172 299 L180 298"
+        fill="none" stroke="url(#wave)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Tagline -->
+  <text x="18" y="346" font-family="Segoe UI, Inter, sans-serif" font-size="10.5" fill="#e8eaed">Low-latency</text>
+  <text x="18" y="361" font-family="Segoe UI, Inter, sans-serif" font-size="10.5" fill="#8b93a1">jam sessions online</text>
+</svg>

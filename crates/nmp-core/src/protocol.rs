@@ -37,6 +37,9 @@
 //!   larger than the request.
 //! - Local click: a client setting [`PING_LOCAL_CLICK`] gets [`ClickInfo`] (the beat
 //!   grid on the server clock) a few times per second, only at its session address.
+//! - Fields may be appended at the end of a packet without a version bump when they
+//!   are optional (decoders ignore trailing bytes and default missing ones): e.g. the
+//!   instruments of `Ping`.
 //!
 //! [`auth::TAG_LEN`]: crate::auth::TAG_LEN
 //! [`auth::packet_tag`]: crate::auth::packet_tag
@@ -117,6 +120,7 @@ enum Kind {
     ClickInfo = 13,
     GainSet = 14,
     Soundcheck = 15,
+    Closed = 16,
 }
 
 impl Kind {
@@ -137,6 +141,7 @@ impl Kind {
             13 => Self::ClickInfo,
             14 => Self::GainSet,
             15 => Self::Soundcheck,
+            16 => Self::Closed,
             _ => return None,
         })
     }
@@ -200,6 +205,10 @@ pub enum Packet<'a> {
         input_gains: [i16; 2],
         /// Sequence number of the last [`Packet::GainSet`] applied (acknowledgement).
         gain_ack: u8,
+        /// Instrument of each track ([`crate::instrument::Instrument`] wire values).
+        /// Optional at the end of the packet: a ping from an older client (without
+        /// it) decodes as `[0; 2]`, and older servers ignore it, so no version bump.
+        instruments: [u8; 2],
     },
     /// Server -> client: echo of a ping, with the server clock (µs since its start)
     /// and the uplink mode the server wants.
@@ -226,6 +235,32 @@ pub enum Packet<'a> {
     GainSet { seq: u8, gains: [i16; 2] },
     /// Server -> client, sealed: soundcheck progress and results.
     Soundcheck(SoundcheckInfo),
+    /// Server -> client, sealed: the server ended this session ([`CLOSED_KICKED`]...).
+    /// Sealed so nobody can end a musician's session by spoofing it. Unknown to 0.5
+    /// clients, which ignore it (no version bump).
+    Closed { reason: u8 },
+}
+
+/// [`Packet::Closed`] reasons.
+pub const CLOSED_KICKED: u8 = 1;
+/// The account was blocked or deleted.
+pub const CLOSED_ACCOUNT: u8 = 2;
+/// The same user joined from somewhere else.
+pub const CLOSED_REPLACED: u8 = 3;
+pub const CLOSED_SERVER_STOPPED: u8 = 4;
+/// Nothing received from the client for too long.
+pub const CLOSED_TIMEOUT: u8 = 5;
+
+/// Text shown to the musician for a [`Packet::Closed`] reason.
+pub fn closed_reason_text(reason: u8) -> &'static str {
+    match reason {
+        CLOSED_KICKED => "Disconnected by an admin",
+        CLOSED_ACCOUNT => "Your account was blocked or removed by an admin",
+        CLOSED_REPLACED => "You joined from another place with the same user",
+        CLOSED_SERVER_STOPPED => "The server was stopped",
+        CLOSED_TIMEOUT => "The server lost contact with this client",
+        _ => "The server closed the session",
+    }
 }
 
 /// Input gain on the wire: tenths of a dB.
@@ -366,6 +401,7 @@ impl<'a> Packet<'a> {
                 flags,
                 input_gains,
                 gain_ack,
+                instruments,
             } => {
                 out.push(Kind::Ping as u8);
                 out.extend_from_slice(&token.to_le_bytes());
@@ -377,6 +413,7 @@ impl<'a> Packet<'a> {
                     out.extend_from_slice(&g.to_le_bytes());
                 }
                 out.push(*gain_ack);
+                out.extend_from_slice(instruments);
             }
             Packet::GainSet { seq, gains } => {
                 out.push(Kind::GainSet as u8);
@@ -393,6 +430,10 @@ impl<'a> Packet<'a> {
                     out.extend_from_slice(&c.to_le_bytes());
                 }
                 out.extend_from_slice(&s.warnings);
+            }
+            Packet::Closed { reason } => {
+                out.push(Kind::Closed as u8);
+                out.push(*reason);
             }
             Packet::ClickInfo(c) => {
                 out.push(Kind::ClickInfo as u8);
@@ -508,6 +549,8 @@ impl<'a> Packet<'a> {
                 flags: r.u8()?,
                 input_gains: [r.i16()?, r.i16()?],
                 gain_ack: r.u8()?,
+                // Absent in pings of clients older than the instrument choice.
+                instruments: r.array().unwrap_or_default(),
             },
             Kind::Pong => Packet::Pong {
                 client_time_us: r.u64()?,
@@ -552,6 +595,7 @@ impl<'a> Packet<'a> {
                 change: [r.i16()?, r.i16()?],
                 warnings: r.array()?,
             }),
+            Kind::Closed => Packet::Closed { reason: r.u8()? },
             Kind::Challenge => Packet::Challenge {
                 salt: r.array()?,
                 nonce: r.array()?,
@@ -586,9 +630,9 @@ pub fn is_session_packet(datagram: &[u8]) -> bool {
 /// True for the server packet kinds that carry a session tag (`GainSet`, `Soundcheck`):
 /// they change what a musician sends, so a spoofed one must not be accepted.
 pub fn is_sealed_server_packet(datagram: &[u8]) -> bool {
-    datagram
-        .get(3)
-        .is_some_and(|&k| k == Kind::GainSet as u8 || k == Kind::Soundcheck as u8)
+    datagram.get(3).is_some_and(|&k| {
+        k == Kind::GainSet as u8 || k == Kind::Soundcheck as u8 || k == Kind::Closed as u8
+    })
 }
 
 /// Session token of a client -> server session packet.
@@ -724,6 +768,7 @@ mod tests {
             flags: PING_LOCAL_CLICK,
             input_gains: [gain_to_wire(6.5), gain_to_wire(-12.0)],
             gain_ack: 7,
+            instruments: [1, 5],
         });
         roundtrip(Packet::GainSet {
             seq: 8,
@@ -838,6 +883,7 @@ mod tests {
             flags: 0,
             input_gains: [0; 2],
             gain_ack: 0,
+            instruments: [0; 2],
         }
         .encode(&mut ping)
         .unwrap();
@@ -854,6 +900,33 @@ mod tests {
     }
 
     #[test]
+    fn pings_without_instruments_still_decode() {
+        let mut ping = Vec::new();
+        Packet::Ping {
+            token: 3,
+            client_time_us: 1,
+            last_rtt_us: 2,
+            down_mode: 0,
+            flags: 0,
+            input_gains: [0; 2],
+            gain_ack: 4,
+            instruments: [6, 0],
+        }
+        .encode(&mut ping)
+        .unwrap();
+        // A 0.5 client's ping: everything but the trailing instruments.
+        let old = &ping[..ping.len() - 2];
+        assert!(matches!(
+            Packet::decode(old),
+            Ok(Packet::Ping {
+                gain_ack: 4,
+                instruments: [0, 0],
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn gains_on_the_wire_and_sealed_server_packets() {
         assert_eq!(gain_to_wire(-3.04), -30);
         assert_eq!(gain_from_wire(gain_to_wire(24.0)), 24.0);
@@ -866,6 +939,18 @@ mod tests {
         .encode(&mut buf)
         .unwrap();
         assert!(is_sealed_server_packet(&buf) && !is_session_packet(&buf));
+        Packet::Closed {
+            reason: CLOSED_KICKED,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        assert!(is_sealed_server_packet(&buf) && !is_session_packet(&buf));
+        assert_eq!(
+            Packet::decode(&buf),
+            Ok(Packet::Closed {
+                reason: CLOSED_KICKED
+            })
+        );
     }
 
     #[test]

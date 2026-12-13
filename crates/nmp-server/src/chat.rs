@@ -9,7 +9,7 @@
 //!
 //! | Direction | `type`    | Fields                                         |
 //! |-----------|-----------|------------------------------------------------|
-//! | S -> B    | `welcome` | `id`, `user`, `ice` (STUN), `peers`, `history` |
+//! | S -> B    | `welcome` | `id`, `user`, `ice` (own STUN port/host, public STUN `urls`), `peers`, `history` |
 //! | S -> B    | `join` / `leave` | `id`, `user`                            |
 //! | B -> S    | `say`     | `text`                                         |
 //! | S -> B    | `say`     | `user`, `text`, `ts` (Unix ms)                 |
@@ -41,13 +41,88 @@ const QUEUE: usize = 256;
 /// Minimum spacing of chat messages from one browser.
 const SAY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Where browsers find the STUN server (see `stun`).
+/// Where browsers find STUN servers (see `stun`).
 #[derive(Debug, Clone, Default)]
 pub struct IceConfig {
-    /// `None` = STUN disabled (peers then only connect on the same network).
+    /// `None` = own STUN disabled.
     pub stun_port: Option<u16>,
     /// Host to use instead of the page's (host of `NMP_PUBLIC_AUDIO_ADDR`).
     pub stun_host: Option<String>,
+    /// Public STUN servers (`NMP_STUN_URLS`, checked by [`parse_stun_urls`]): browsers
+    /// query them themselves, so the server needs no extra port forwarded.
+    pub public_urls: Vec<String>,
+}
+
+/// Public STUN servers announced to browsers at most.
+pub const MAX_STUN_URLS: usize = 4;
+
+/// Parses `NMP_STUN_URLS`: comma-separated `stun:host[:port]`, or `none`.
+///
+/// Strict on purpose: the list is sent to every browser and handed to WebRTC, so only
+/// plain `stun:` URLs with a hostname or IP and a port are accepted. No `turn:` (it
+/// would need credentials, which every logged-in browser would then see), no query,
+/// user info, path or whitespace.
+pub fn parse_stun_urls(list: &str) -> Result<Vec<String>, String> {
+    let list = list.trim();
+    if list.is_empty() || list.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let urls = list
+        .split(',')
+        .map(|u| parse_stun_url(u.trim()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if urls.len() > MAX_STUN_URLS {
+        return Err(format!("at most {MAX_STUN_URLS} STUN URLs"));
+    }
+    Ok(urls)
+}
+
+fn parse_stun_url(url: &str) -> Result<String, String> {
+    let bad = |why: &str| Err(format!("invalid STUN URL '{url}': {why}"));
+    let Some(rest) = url.strip_prefix("stun:") else {
+        return bad("only stun:host[:port] is accepted (no turn:, no credentials)");
+    };
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let Some((addr, tail)) = v6.split_once(']') else {
+            return bad("unclosed [");
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return bad("bad IPv6 address");
+        }
+        (format!("[{addr}]"), tail.strip_prefix(':').unwrap_or(tail))
+    } else {
+        match rest.split_once(':') {
+            Some((h, p)) => (h.to_owned(), p),
+            None => (rest.to_owned(), ""),
+        }
+    };
+    if !host.starts_with('[') && !valid_hostname(&host) {
+        return bad("bad host name");
+    }
+    let port: u16 = match port {
+        "" => 3478,
+        p if p.bytes().all(|b| b.is_ascii_digit()) => match p.parse() {
+            Ok(n) if n > 0 => n,
+            _ => return bad("bad port"),
+        },
+        _ => return bad("bad port"),
+    };
+    Ok(format!("stun:{host}:{port}"))
+}
+
+/// DNS name or IPv4 address: letters, digits, `-` and `.` only (no `?`, `@`, `/`...).
+fn valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 #[derive(Deserialize)]
@@ -127,7 +202,11 @@ impl ChatHub {
             "type": "welcome",
             "id": id,
             "user": user,
-            "ice": { "stun_port": self.ice.stun_port, "stun_host": self.ice.stun_host },
+            "ice": {
+                "stun_port": self.ice.stun_port,
+                "stun_host": self.ice.stun_host,
+                "urls": self.ice.public_urls,
+            },
             "peers": peers,
             "history": inner.history,
         });
@@ -233,16 +312,49 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_stun_urls_are_announced() {
+        assert_eq!(
+            parse_stun_urls(" stun:stun.cloudflare.com:3478 , stun:1.2.3.4,stun:[::1]:19302"),
+            Ok(vec![
+                "stun:stun.cloudflare.com:3478".to_owned(),
+                "stun:1.2.3.4:3478".to_owned(),
+                "stun:[::1]:19302".to_owned(),
+            ])
+        );
+        assert_eq!(parse_stun_urls("none"), Ok(vec![]));
+        assert_eq!(parse_stun_urls(""), Ok(vec![]));
+        for bad in [
+            "turn:relay.example.com:3478",
+            "turns:relay.example.com",
+            "stun:user:pw@host:3478",
+            "stun:host:3478?transport=tcp",
+            "stun:host/path",
+            "stun:ho st",
+            "stun:host:0",
+            "stun:host:70000",
+            "stun:-host",
+            "stun:[nope]:3478",
+            "stun:",
+            "http://host",
+            "stun:a,stun:b,stun:c,stun:d,stun:e",
+        ] {
+            assert!(parse_stun_urls(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn welcome_join_say_and_leave_reach_the_right_browsers() {
         let hub = ChatHub::new(IceConfig {
             stun_port: Some(3478),
             stun_host: None,
+            public_urls: vec!["stun:stun.example.net:3478".into()],
         });
         let (a, mut ra) = hub.join("alice").unwrap();
         assert_eq!(next(&mut ra)["type"], "welcome");
         let (b, mut rb) = hub.join("bob").unwrap();
         let w = next(&mut rb);
         assert_eq!(w["ice"]["stun_port"], 3478);
+        assert_eq!(w["ice"]["urls"][0], "stun:stun.example.net:3478");
         assert_eq!(w["peers"][0]["user"], "alice");
         assert_eq!(next(&mut ra)["type"], "join");
 

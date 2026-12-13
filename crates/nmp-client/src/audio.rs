@@ -839,8 +839,9 @@ impl CaptureSink {
     #[inline]
     fn emit(&mut self, s: [f32; 2], block: &BlockSettings, peak: &mut [f32; 2]) {
         let [l, r] = if block.tone {
+            // Scaled like the input it replaces, so GAIN and the soundcheck act on it.
             let t = self.tone.next();
-            [t, t]
+            [t * block.gain[0], t * block.gain[1]]
         } else {
             s
         };

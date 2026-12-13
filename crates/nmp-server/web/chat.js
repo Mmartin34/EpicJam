@@ -55,6 +55,8 @@
 
   // ---------- Peers (perfect negotiation: either side may add tracks at any time) ----------
   function addPeer(id, user, state) {
+    // No relay (TURN) is ever configured: media goes browser to browser, never
+    // through the server.
     const pc = new RTCPeerConnection({ iceServers });
     const p = {
       id, user, pc, polite: me.id > id, makingOffer: false, ignoreOffer: false,
@@ -323,11 +325,24 @@
     return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
   }
 
+  // Own STUN (if running) and the public ones configured on the server
+  // (NMP_STUN_URLS, already validated there). Checked again here so that only plain
+  // stun: URLs ever reach RTCPeerConnection: never a TURN relay or credentials.
+  const STUN_URL = /^stun:(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):\d{1,5}$/;
+  function iceFrom(ice) {
+    const urls = [];
+    if (ice && ice.stun_port) urls.push(`stun:${stunHost(ice.stun_host)}:${ice.stun_port}`);
+    for (const u of (ice && Array.isArray(ice.urls) ? ice.urls : []).slice(0, 4)) {
+      if (typeof u === 'string' && STUN_URL.test(u)) urls.push(u);
+    }
+    return urls.length ? [{ urls }] : [];
+  }
+
   function handle(m) {
     switch (m.type) {
       case 'welcome':
         me = { id: m.id, user: m.user };
-        iceServers = m.ice && m.ice.stun_port ? [{ urls: `stun:${stunHost(m.ice.stun_host)}:${m.ice.stun_port}` }] : [];
+        iceServers = iceFrom(m.ice);
         $('chat-log').replaceChildren();
         for (const h of m.history) addLine(h, true);
         for (const p of m.peers) addPeer(p.id, p.user, p);
@@ -356,17 +371,41 @@
     }
   }
 
+  function leaveWall() {
+    for (const id of [...peers.keys()]) removePeer(id);
+    me = null;
+    renderWall();
+  }
+
   function connect() {
-    ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/chat`);
-    ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); };
-    ws.onclose = (e) => {
-      for (const id of [...peers.keys()]) removePeer(id);
-      me = null;
-      renderWall();
+    if (ws) return;
+    const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/chat`);
+    ws = sock;
+    sock.onmessage = (e) => {
+      if (ws !== sock) return;
+      let m; try { m = JSON.parse(e.data); } catch { return; } handle(m);
+    };
+    sock.onclose = (e) => {
+      if (ws !== sock) return; // already left (page hidden)
+      ws = null;
+      leaveWall();
       if (e.code === 4401) return; // logged out: index.js goes back to the login page
       setTimeout(connect, RECONNECT_MS);
     };
   }
+
+  // A page kept in the back/forward cache (e.g. after opening Users) stays frozen with
+  // its socket open: the server would still list it as a peer and every return to the
+  // control room would add a ghost tile. Leave the wall when the page is hidden and
+  // join again if it is restored.
+  window.addEventListener('pagehide', () => {
+    const sock = ws;
+    if (!sock) return;
+    ws = null;
+    sock.close(1000, 'page hidden');
+    leaveWall();
+  });
+  window.addEventListener('pageshow', (e) => { if (e.persisted) connect(); });
 
   // Auto-pause and audio-only tiles follow the engine state pushed to index.js.
   document.addEventListener('epicjam:state', (e) => {

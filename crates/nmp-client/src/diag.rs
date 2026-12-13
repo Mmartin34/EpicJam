@@ -131,6 +131,7 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
             flags: h.stats.ping_flags(),
             input_gains: [0, 1].map(|t| gain_to_wire(h.controls.input_gain_db(t))),
             gain_ack: h.stats.gain_ack.load(Ordering::Relaxed),
+            instruments: h.stats.instruments(),
         });
         if let Ok(jb) = h.jitter.lock() {
             depth_sum += jb.depth() as u64;

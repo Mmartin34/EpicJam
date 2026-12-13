@@ -39,9 +39,21 @@ async fn main() -> anyhow::Result<()> {
     }
     let data = args.data_dir.clone();
     tracing::info!("EpicJam server {}", nmp_core::VERSION);
+    // A relative default ("data") depends on the working directory: show where the
+    // accounts really live, so a server started from elsewhere is easy to spot.
+    tracing::info!(data = %std::path::absolute(&data).unwrap_or_else(|_| data.clone()).display(), "data directory");
     let admin_password = args.initial_admin_password()?;
-    let (users, generated) =
+    let (mut users, generated) =
         UserStore::open(&data, admin_password.as_deref()).context("cannot open the users store")?;
+    if args.reset_admin {
+        let pw = admin_password
+            .as_deref()
+            .context("--reset-admin needs --admin-password or --admin-password-file")?;
+        users
+            .reset_admin(pw)
+            .context("cannot reset the admin password")?;
+        tracing::warn!("password of the 'admin' account reset from the command line");
+    }
     if let Some(pw) = generated {
         tracing::warn!(
             "first start: created user 'admin' with password '{pw}' (change it on the Users page)"
@@ -51,6 +63,11 @@ async fn main() -> anyhow::Result<()> {
         nmp_server::users::write_initial_password(&data, &pw)?;
     }
     let channel_map = ChannelMap::parse(&args.seq_channels).context("invalid NMP_SEQ_CHANNELS")?;
+    let public_stun = nmp_server::chat::parse_stun_urls(&args.stun_urls)
+        .map_err(|e| anyhow::anyhow!("invalid NMP_STUN_URLS: {e}"))?;
+    if !public_stun.is_empty() {
+        tracing::info!(urls = ?public_stun, "public STUN for the video wall (browsers query it directly)");
+    }
     let ffmpeg_path = args.resolved_ffmpeg();
     let ffmpeg = sequence::ffmpeg_available(&ffmpeg_path).then(|| ffmpeg_path.clone());
     if ffmpeg.is_none() {
@@ -96,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
     let ice = IceConfig {
         stun_port,
         stun_host: args.public_audio_addr.as_deref().map(host_of),
+        public_urls: public_stun,
     };
 
     let join = web::JoinInfo {

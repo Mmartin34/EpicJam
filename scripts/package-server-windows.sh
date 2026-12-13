@@ -5,8 +5,9 @@
 # as a background task started at boot, opens the firewall and shows the first admin
 # password. See packaging/windows/epicjam-server.iss.
 #
-# Run from Git Bash on Windows. Needs Rust (MSVC), Inno Setup 6, and Docker to build
-# ffmpeg.exe, unless FFMPEG_EXE points to one (CI builds it on Linux).
+# Run from Git Bash on Windows. Needs Rust (MSVC), Inno Setup 7 (or 6.6+, for the dark
+# wizard), and Docker to build ffmpeg.exe, unless FFMPEG_EXE points to one (CI builds
+# it on Linux). ISCC from the PATH wins over the standard install folders.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/docker-build-args.sh
@@ -37,16 +38,21 @@ if [ -z "$(ls -A "$stage/clients")" ]; then
 fi
 
 iscc=$(command -v iscc || true)
-for candidate in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+# Newest first: the dark wizard needs Inno Setup 6.6+ (Inno Setup 7 recommended).
+for candidate in "/c/Program Files/Inno Setup 7/ISCC.exe" \
+  "/c/Program Files (x86)/Inno Setup 7/ISCC.exe" \
+  "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+  "${LOCALAPPDATA:+$(cygpath -u "$LOCALAPPDATA")/Programs/Inno Setup 7/ISCC.exe}" \
   "${LOCALAPPDATA:+$(cygpath -u "$LOCALAPPDATA")/Programs/Inno Setup 6/ISCC.exe}"; do
   if [ -z "$iscc" ] && [ -n "$candidate" ] && [ -f "$candidate" ]; then
     iscc=$candidate
   fi
 done
 if [ -z "$iscc" ]; then
-  echo "Inno Setup 6 not found (winget install --id JRSoftware.InnoSetup -e)" >&2
+  echo "Inno Setup not found (winget install --id JRSoftware.InnoSetup.7 -e)" >&2
   exit 1
 fi
+echo "Using $iscc"
 # Keep MSYS from turning /Q and /D... into paths.
 MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DAppVersion=$version" packaging/windows/epicjam-server.iss
 rm -rf "$stage"

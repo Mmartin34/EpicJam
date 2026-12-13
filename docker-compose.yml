@@ -28,7 +28,10 @@ services:
       # Address shown to musicians on the web panel, if the page host name is not it.
       # Its host is also the video chat's STUN host.
       # NMP_PUBLIC_AUDIO_ADDR: "jam.example.com:7400"
-      # STUN for the browsers' video wall (own port, never the audio one).
+      # Video wall: browsers use public STUN servers (Cloudflare and Google), so no
+      # extra port has to be forwarded. "none" = own STUN only (forward 3478/udp).
+      # NMP_STUN_URLS: "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302"
+      # Own STUN (own port, never the audio one).
       NMP_STUN_BIND: "0.0.0.0:3478"
     volumes:
       # Users, secrets, TLS certificate, sequences and recordings survive rebuilds.
@@ -37,8 +40,8 @@ services:
       # - ./dist/clients:/clients:ro
     ports:
       - "7400:7400/udp"
-      # STUN for the video wall: browsers learn their public address to connect
-      # peer to peer (video never goes through the server).
+      # Own STUN for the video wall, only needed with NMP_STUN_URLS=none (and then
+      # forwarded on the router). Video never goes through the server.
       - "3478:3478/udp"
       # HTTPS panel. Bound to localhost by default. To reach it from the Internet,
       # prefer docker-compose.proxy.yml (real Let's Encrypt certificate); otherwise

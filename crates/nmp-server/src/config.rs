@@ -53,6 +53,18 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_NO_STUN")]
     pub no_stun: bool,
 
+    /// Public STUN servers the browsers use for the video wall, comma-separated
+    /// `stun:host[:port]`, or `none`. Browsers query them directly, so no extra port
+    /// has to be forwarded to this server; the providers see the musicians' public IP
+    /// addresses (never any media). `none` + a forwarded STUN port keeps it in-house.
+    /// Two providers on different ports by default: some networks block UDP 3478.
+    #[arg(
+        long,
+        env = "NMP_STUN_URLS",
+        default_value = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302"
+    )]
+    pub stun_urls: String,
+
     /// Maximum number of simultaneous musicians.
     #[arg(long, env = "NMP_MAX_CLIENTS", default_value_t = 16)]
     pub max_clients: usize,
@@ -130,6 +142,13 @@ pub struct ServerArgs {
     /// `<data>/initial-admin-password.txt`.
     #[arg(long)]
     pub init: bool,
+
+    /// With `--init`: when accounts already exist, give the `admin` account the
+    /// password of `--admin-password(-file)` (recreated if deleted, admin role, not
+    /// blocked). Recovery for the machine's administrator (installers). No env
+    /// variable on purpose: it must never stay set for normal starts.
+    #[arg(long, requires = "init")]
+    pub reset_admin: bool,
 
     /// Sequence channel mapping, 1-based: `music_left,music_right:click_left,click_right`.
     #[arg(long, env = "NMP_SEQ_CHANNELS", default_value = "1,2:4,5")]

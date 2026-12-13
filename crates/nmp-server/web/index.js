@@ -35,8 +35,47 @@ const TRIM_MIN = -40;
 const TRIM_MAX = 24;
 const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 
+// ---------- Instruments (chosen in the musician's client, see nmp_core::instrument) ----------
+// Emoji as pictures: no image files to serve, and they render in every browser.
+const INSTRUMENTS = {
+  voice: ['🎤', 'Voice'],
+  'electric-guitar': ['🎸', 'Electric guitar'],
+  'acoustic-guitar': ['🎸', 'Acoustic guitar'],
+  bass: ['🎸', 'Bass'],
+  'guitar-voice': ['🎸🎤', 'Guitar + voice'],
+  drums: ['🥁', 'Drums'],
+  percussion: ['🥁', 'Percussion'],
+  piano: ['🎹', 'Piano'],
+  keyboard: ['🎛️', 'Keyboard / synth'],
+  saxophone: ['🎷', 'Saxophone'],
+  brass: ['🎺', 'Trumpet / brass'],
+  strings: ['🎻', 'Violin / strings'],
+  winds: ['🎶', 'Flute / winds'],
+  electronics: ['🎧', 'DJ / electronics'],
+  other: ['🎵', 'Other'],
+};
+const NO_INSTRUMENT = ['👤', 'Not set'];
+
 // ---------- Reusable fader + meter strip ----------
-function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, onRec, onPan, onJb, onKick, onTrim }) {
+// The mouse wheel moves a knob or fader only after a click on that control: scrolling
+// the page over the console must never change a gain by accident.
+let wheelArmed = null;
+function armWheel(ctl) {
+  if (wheelArmed && wheelArmed !== ctl) wheelArmed.classList.remove('armed');
+  wheelArmed = ctl;
+  ctl.classList.add('armed');
+}
+document.addEventListener('pointerdown', (e) => {
+  if (wheelArmed && !wheelArmed.contains(e.target)) {
+    wheelArmed.classList.remove('armed');
+    wheelArmed = null;
+  }
+}, true);
+
+// `icon`: fixed [picture, label] of a non-musician strip; `instrument`: true for a
+// musician's strip, whose picture follows the instrument chosen in their client. Every
+// strip has the row, so choosing an instrument never shifts the console's layout.
+function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain, onMute, onSelf, onRec, onPan, onJb, onKick, onTrim }) {
   const el = document.createElement('div');
   el.className = 'strip' + (kind ? ' ' + kind : '');
   const extra = [
@@ -47,7 +86,8 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
     (extra.length ? extra.join('') : '<span></span>');
   el.innerHTML = `
     <div class="top"><span class="title"></span>${onKick ? '<button class="kick admin-only" title="Kick">✕</button>' : ''}</div>
-    <div class="trim"${onTrim ? '' : ' style="visibility:hidden"'} title="GAIN: this musician's input gain, applied by their client before sending (their Input gain slider follows). Admins: drag up/down, wheel = fine, double-click = 0 dB. A soundcheck sets it.">
+    <div class="inst"><span class="pic"></span><span class="lbl"></span></div>
+    <div class="trim"${onTrim ? '' : ' style="visibility:hidden"'} title="GAIN: this musician's input gain, applied by their client before sending (their Input gain slider follows).     Admins: drag up/down, click then wheel = fine, double-click = 0 dB. A soundcheck sets it.">
       <div class="knob"><i></i></div><b class="num">0.0</b></div>
     <div class="info num"></div>
     <div class="btns${extra.length > 1 ? ' three' : ''}">${btns}</div>
@@ -102,6 +142,7 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
     let drag = null; // { y, db }
     knob.addEventListener('pointerdown', (e) => {
       if (!canEdit()) return;
+      armWheel(knob);
       drag = { y: e.clientY, db: st.trim };
       knob.setPointerCapture(e.pointerId);
     });
@@ -109,7 +150,7 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
     knob.addEventListener('pointerup', () => { if (drag) { drag = null; setTrim(st.trim, true); } });
     knob.addEventListener('dblclick', () => { if (canEdit()) setTrim(0, true); });
     knob.addEventListener('wheel', (e) => {
-      if (!canEdit()) return;
+      if (!canEdit() || wheelArmed !== knob) return; // not clicked first: the page scrolls
       e.preventDefault();
       setTrim(st.trim - Math.sign(e.deltaY) * 0.5, true);
     }, { passive: false });
@@ -126,11 +167,12 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
     const r = fader.getBoundingClientRect();
     return posToGain(1 - Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)), maxGain);
   };
-  fader.addEventListener('pointerdown', (e) => { st.dragging = true; fader.setPointerCapture(e.pointerId); setLocal(fromPointer(e)); });
+  fader.addEventListener('pointerdown', (e) => { armWheel(fader); st.dragging = true; fader.setPointerCapture(e.pointerId); setLocal(fromPointer(e)); });
   fader.addEventListener('pointermove', (e) => { if (st.dragging) setLocal(fromPointer(e)); });
   fader.addEventListener('pointerup', (e) => { st.dragging = false; setLocal(fromPointer(e), true); });
   fader.addEventListener('dblclick', () => setLocal(Math.min(1, maxGain), true));
   fader.addEventListener('wheel', (e) => {
+    if (wheelArmed !== fader) return; // not clicked first: the page scrolls
     e.preventDefault();
     const pos = gainToPos(st.gain, maxGain) - Math.sign(e.deltaY) * 0.01;
     setLocal(posToGain(Math.max(0, Math.min(1, pos)), maxGain), true);
@@ -159,13 +201,28 @@ function makeStrip({ title, name, color, maxGain, kind, onGain, onMute, onSelf, 
     onJb(v);
   }));
   if (onKick) el.querySelector('.kick').addEventListener('click', onKick);
+  const inst = el.querySelector('.inst');
+  const setIcon = ([pic, label], unset) => {
+    inst.querySelector('.pic').textContent = pic;
+    inst.querySelector('.lbl').textContent = label;
+    inst.title = label;
+    inst.classList.toggle('unset', !!unset);
+  };
+  setIcon(icon || NO_INSTRUMENT, !icon);
+  let instKey = '';
+  const showInstrument = (key) => {
+    if (!instrument || key === instKey) return;
+    instKey = key;
+    setIcon(key ? INSTRUMENTS[key] || ['🎵', key] : NO_INSTRUMENT, !key);
+  };
 
   return {
     el,
     // Server -> UI. Skipped while the user is touching this strip. `trim`: GAIN (dB)
-    // as applied by the musician's client.
-    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, info, trim }) {
+    // as applied by the musician's client. `instrument`: key chosen in that client.
+    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, info, trim, instrument: key }) {
       const now = performance.now();
+      if (key !== undefined) showInstrument(key);
       // The client confirms within a ping (≤ 0.5 s): hold the local value meanwhile.
       if (trim !== undefined && now - st.trimEditedAt > 1500 && trim !== st.trim) { st.trim = trim; renderTrim(); }
       if (!st.dragging && now - st.editedAt > HOLD_MS) {
@@ -194,23 +251,23 @@ const seqMix = (body) => quiet(api('PUT', '/api/sequence/mix', body));
 const recSrc = (body) => quiet(api('PUT', '/api/record/sources', body));
 
 const seqStrip = makeStrip({
-  title: 'SEQ', name: 'Sequence', color: '#56c2ff', maxGain: 2, kind: 'special',
+  title: 'SEQ', name: 'Sequence', color: '#56c2ff', maxGain: 2, kind: 'special', icon: ['💿', 'Backing track'],
   onGain: (g) => seqMix({ music_gain: g }), onMute: (m) => seqMix({ music_muted: m }),
   onRec: (v) => recSrc({ sequence: v }),
 });
 const seqClickStrip = makeStrip({
-  title: 'SEQ CLICK', name: 'Seq. click', color: '#f5a623', maxGain: 2, kind: 'special',
+  title: 'SEQ CLICK', name: 'Seq. click', color: '#f5a623', maxGain: 2, kind: 'special', icon: ['🎧', 'Click track'],
   onGain: (g) => seqMix({ click_gain: g }), onMute: (m) => seqMix({ click_muted: m }),
   onRec: (v) => recSrc({ sequence_click: v }),
 });
 const clickStrip = makeStrip({
-  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special',
+  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special', icon: ['⏱️', 'Metronome'],
   onGain: (g) => { metro.volume = g; sendMetro(); },
   onMute: (m) => { metro.enabled = !m; sendMetro(); },
   onRec: (v) => recSrc({ click: v }),
 });
 const masterStrip = makeStrip({
-  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master',
+  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master', icon: ['🎚️', 'Band mix'],
   onGain: (g) => quiet(api('PUT', '/api/master', { gain: g })),
 });
 
@@ -223,7 +280,7 @@ function clientStrip(c) {
   if (s) return s;
   const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
   s = makeStrip({
-    title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2,
+    title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2, instrument: true,
     onGain: (g) => put({ gain: g }), onMute: (m) => put({ muted: m }),
     onSelf: (v) => put({ self_monitor: v }),
     onPan: (v) => put({ pan: v }), onJb: (v) => put({ jitter_target: v }),
@@ -242,7 +299,7 @@ function trackStrip(c) {
   if (s) return s;
   const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
   s = makeStrip({
-    title: `#${c.id} · 2`, name: `${c.name} · 2`, color: hue(c.id), maxGain: 2,
+    title: `#${c.id} · 2`, name: `${c.name} · 2`, color: hue(c.id), maxGain: 2, instrument: true,
     onGain: (g) => put({ gain_2: g }), onMute: (m) => put({ muted_2: m }),
     onPan: (v) => put({ pan_2: v }),
     onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 1, db })),
@@ -669,13 +726,13 @@ function render(state) {
     const click = c.local_click ? '\nlocal click' : '';
     clientStrip(c).update({
       gain: c.gain, muted: c.muted, selfOn: c.self_monitor, pan: c.pan,
-      jb: c.jb_target, levelDb: c.level_dbfs, trim: c.input_gain_db[0],
+      jb: c.jb_target, levelDb: c.level_dbfs, trim: c.input_gain_db[0], instrument: c.instruments[0],
       info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${input}${click}${soundcheckLine(c.soundcheck_change_db[0], c.soundcheck_warnings[0])}`,
     });
     if (c.split) {
       trackStrip(c).update({
         gain: c.gain_2, muted: c.muted_2, pan: c.pan_2, levelDb: c.level_dbfs_2,
-        trim: c.input_gain_db[1],
+        trim: c.input_gain_db[1], instrument: c.instruments[1],
         info: `track 2\nsame link as #${c.id}${soundcheckLine(c.soundcheck_change_db[1], c.soundcheck_warnings[1])}`,
       });
     }
@@ -688,10 +745,15 @@ function render(state) {
 }
 
 // Server push instead of polling: one long-lived connection, no request per update.
+let stateWs = null;
 function connectState() {
+  if (stateWs) return;
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
+  stateWs = ws;
   ws.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (err) { console.warn(err); } };
   ws.onclose = (e) => {
+    if (stateWs !== ws) return; // closed on purpose (page hidden)
+    stateWs = null;
     $('engine-dot').className = 'dot bad';
     $('engine-text').textContent = 'server unreachable';
     if (e.code === 4401) { location.href = '/login'; return; }
@@ -700,6 +762,13 @@ function connectState() {
     setTimeout(connectState, RECONNECT_MS);
   };
 }
+// A page frozen in the back/forward cache must not keep a state push running.
+window.addEventListener('pagehide', () => {
+  const ws = stateWs;
+  stateWs = null;
+  if (ws) ws.close(1000, 'page hidden');
+});
+window.addEventListener('pageshow', (e) => { if (e.persisted) connectState(); });
 
 api('GET', '/api/me').then((me) => {
   $('who').textContent = me.username;

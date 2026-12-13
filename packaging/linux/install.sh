@@ -70,5 +70,5 @@ else
   echo "First admin password (if not set in /etc/epicjam/epicjam.env):"
   echo "  journalctl -u epicjam | grep admin"
 fi
-echo "Open/forward 7400/udp and 3478/udp (video wall STUN), and 8080/tcp, or put a reverse proxy in front."
+echo "Open/forward 7400/udp and 8080/tcp, or put a reverse proxy in front (3478/udp only with NMP_STUN_URLS=none)."
 echo "Stop / start the server: sudo systemctl stop epicjam / sudo systemctl start epicjam"

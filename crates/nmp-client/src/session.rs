@@ -8,17 +8,23 @@ use crate::diag::DiagHandle;
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
+use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
-use nmp_core::protocol::{gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED};
+use nmp_core::protocol::{
+    closed_reason_text, gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Client jitter buffer capacity (frames): max reorder window.
 const JITTER_CAPACITY: usize = 64;
 /// Upper bound of the automatic jitter buffer (frames, ~21 ms).
 pub const AUTO_JITTER_MAX: u32 = 8;
+/// No mix for this long ends the session (the server drops a silent client after 5 s
+/// by default, so it is gone by then).
+const LINK_LOST_AFTER: Duration = Duration::from_secs(10);
 
 /// Snapshot of the session state for display.
 #[derive(Debug, Clone)]
@@ -42,6 +48,9 @@ pub struct SessionStatus {
     /// Fatal audio driver error: the caller must drop the session (see
     /// `AudioControls::stream_error`).
     pub audio_error: Option<String>,
+    /// The server ended the session (kick, blocked account, server stopped...) or
+    /// stopped answering: the caller must drop the session and show this.
+    pub closed: Option<String>,
     pub local_click: LocalClickState,
     /// Last soundcheck news from the server and its age.
     pub soundcheck: Option<(SoundcheckInfo, Duration)>,
@@ -75,6 +84,7 @@ pub struct Session {
     threads: Vec<JoinHandle<()>>,
     streams: Option<AudioStreams>,
     controls: Arc<AudioControls>,
+    started: Instant,
 }
 
 impl Session {
@@ -101,6 +111,7 @@ impl Session {
             threads: Vec::new(),
             streams: None,
             controls: controls.clone(),
+            started: Instant::now(),
         };
         // From here on, any error drops `session`, which cleans up what was started.
         session.threads.push(spawn_receiver(
@@ -208,6 +219,7 @@ impl Session {
             up_codec: self.stats.up_mode().label(),
             down_codec: self.stats.down_mode().label(),
             audio_error: self.controls.stream_error(),
+            closed: self.closed(since_last_rx),
             local_click: self.local_click_state(),
             soundcheck: self
                 .stats
@@ -222,10 +234,34 @@ impl Session {
         }
     }
 
+    /// Why the session is over, if it is: the server's sealed `Closed` notice, or no
+    /// mix for [`LINK_LOST_AFTER`] (the server has long dropped the session then: an
+    /// older server, a crash or a network cut).
+    fn closed(&self, since_last_rx: Option<Duration>) -> Option<String> {
+        let reason = self.stats.closed.load(Ordering::Relaxed);
+        if reason != 0 {
+            return Some(closed_reason_text(reason).to_owned());
+        }
+        let silent = since_last_rx.unwrap_or_else(|| self.started.elapsed());
+        (silent > LINK_LOST_AFTER).then(|| {
+            format!(
+                "No audio from the server for {} s: connection lost",
+                LINK_LOST_AFTER.as_secs()
+            )
+        })
+    }
+
     /// Return mix: stereo, or its mono fold-down (half the download). Applied by the
     /// server at the next ping (≤ 0.5 s).
     pub fn set_mono_mix(&self, mono: bool) {
         self.stats.mono_mix.store(mono, Ordering::Relaxed);
+    }
+
+    /// Instrument of each track, shown on the server console. Sent at the next ping.
+    pub fn set_instruments(&self, instruments: [Instrument; 2]) {
+        for (slot, i) in self.stats.instruments.iter().zip(instruments) {
+            slot.store(i.to_wire(), Ordering::Relaxed);
+        }
     }
 
     /// Latency-compensated local click on/off, with a fine tuning (ms, + = later).

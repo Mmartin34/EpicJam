@@ -141,9 +141,22 @@ jobs:
         with:
           name: ffmpeg-windows
           path: dist/windows
-      - name: Inno Setup
-        shell: bash
-        run: command -v iscc || [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+      - name: Inno Setup 7 (dark wizard; pinned and verified)
+        shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+          INNO_SHA256: 8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP innosetup.exe
+          Invoke-WebRequest $env:INNO_URL -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw "Inno Setup download: SHA-256 mismatch" }
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Pyrsys B\.V\.') { throw "Inno Setup download: bad signature" }
+          Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/ALLUSERS' -Wait
+          $iscc = 'C:\Program Files\Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC not found after install" }
+          # Put it first so the packaging script never picks an older preinstalled one.
+          Split-Path $iscc | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - run: bash scripts/package-server-windows.sh
         shell: bash
         env:

@@ -148,6 +148,13 @@ tr:last-child td { border-bottom: 0; }
 .strip .top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); min-height: 22px; }
 .strip .kick { padding: 0 6px; border-radius: 6px; font-size: 12px; line-height: 18px; color: var(--muted); }
 .strip .kick:hover { color: var(--bad); border-color: var(--bad); }
+/* Picture row on every strip (instrument, or what the strip is): fixed height, so the
+   console layout never shifts when a musician picks an instrument. */
+.strip .inst { display: flex; align-items: center; gap: 6px; height: 28px; font-size: 10.5px; color: var(--fg); }
+.strip .inst.unset { color: var(--dim); }
+.strip .inst.unset .pic { opacity: .45; filter: grayscale(1); }
+.strip .inst .pic { font-size: 22px; line-height: 1; flex: none; }
+.strip .inst .lbl { min-width: 0; line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: calc(5 * 1.35em); white-space: pre-line; }
 .strip .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .strip .btns button { padding: 3px 0; font-size: 11px; font-weight: 700; border-radius: 6px; }
@@ -177,6 +184,8 @@ tr:last-child td { border-bottom: 0; }
 .strip .trim .knob i { position: absolute; left: 50%; top: 3px; width: 2px; height: 9px; margin-left: -1px;
                        border-radius: 1px; background: var(--accent); }
 body.is-admin .strip .trim .knob { cursor: ns-resize; }
+/* Clicked: the mouse wheel now adjusts this control (see armWheel in index.js). */
+.strip .armed { outline: 1px solid var(--accent); outline-offset: 2px; }
 .strip .trim b { color: var(--fg); font-weight: 600; min-width: 34px; text-align: left; }
 .meter { position: relative; width: 10px; border-radius: 3px; background: #0c0e12; overflow: hidden;
          box-shadow: inset 0 0 0 1px #2a2f38; }

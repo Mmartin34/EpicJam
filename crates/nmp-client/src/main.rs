@@ -27,6 +27,7 @@ mod session;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use net::Connection;
+use nmp_core::instrument::Instrument;
 use nmp_core::protocol::{FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use session::{LocalClickState, Session};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,6 +134,16 @@ struct RunArgs {
     /// download: ~0.8 instead of ~1.6 Mbit/s).
     #[arg(long)]
     mono_mix: bool,
+    /// Instrument shown on your strip(s) of the server console, e.g. `voice` or, with
+    /// `--split-tracks`, `voice,acoustic-guitar`. Keys: voice, electric-guitar,
+    /// acoustic-guitar, bass, guitar-voice, drums, percussion, piano, keyboard,
+    /// saxophone, brass, strings, winds, electronics, other.
+    #[arg(long, value_delimiter = ',', num_args = 1..=2, value_parser = parse_instrument)]
+    instrument: Vec<Instrument>,
+}
+
+fn parse_instrument(key: &str) -> Result<Instrument, String> {
+    Instrument::from_key(key).ok_or_else(|| format!("unknown instrument '{key}'"))
 }
 
 /// Account created by the server admin (Users page).
@@ -272,6 +283,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
     controls.set_output_gain(args.output_gain);
     let (local_click, click_offset_ms, mono_mix) =
         (args.local_click, args.click_offset_ms, args.mono_mix);
+    let instruments = [0, 1].map(|t| args.instrument.get(t).copied().unwrap_or_default());
     let session = Session::start(
         conn,
         &opts,
@@ -281,6 +293,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
     )?;
     session.set_local_click(local_click, click_offset_ms);
     session.set_mono_mix(mono_mix);
+    session.set_instruments(instruments);
     if let Some(i) = session.stream_info() {
         println!(
             "Audio: {} | in '{}' @ {} Hz | out '{}' @ {} Hz{}",
@@ -311,6 +324,10 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             // Close the driver cleanly right away (drop) instead of streaming on.
             drop(session);
             bail!("{e}. Session closed; reconnect to restart the audio.");
+        }
+        if let Some(why) = s.closed {
+            drop(session);
+            bail!("{why}. Session closed.");
         }
         println!(
             "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} recovered {} dropped {}{}",

@@ -17,6 +17,7 @@ use eframe::egui::{
 use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
 use nmp_core::diag::{Analysis, LatencyReport, Path};
 use nmp_core::dsp::to_dbfs;
+use nmp_core::instrument::Instrument;
 use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
@@ -93,6 +94,15 @@ struct Settings {
     click_offset_ms: f32,
     /// Receive the band's mix in stereo (else its mono fold-down, half the download).
     stereo_mix: bool,
+    /// Instrument of tracks 1 and 2 (`Instrument::key`, "" = not set), shown on the
+    /// server console.
+    instruments: [String; 2],
+}
+
+impl Settings {
+    fn instruments(&self) -> [Instrument; 2] {
+        [0, 1].map(|t| Instrument::from_key(&self.instruments[t]).unwrap_or_default())
+    }
 }
 
 impl Default for Settings {
@@ -116,6 +126,7 @@ impl Default for Settings {
             local_click: false,
             click_offset_ms: 0.0,
             stereo_mix: true,
+            instruments: Default::default(),
         }
     }
 }
@@ -348,6 +359,11 @@ impl ClientApp {
             self.error = Some(format!("{e}. Session closed: connect again."));
             return;
         }
+        if let Some(why) = self.session().and_then(|s| s.status().closed) {
+            self.state = State::Idle;
+            self.error = Some(format!("{why}. Session closed."));
+            return;
+        }
         let State::Connecting(rx) = &self.state else {
             return;
         };
@@ -368,6 +384,7 @@ impl ClientApp {
             Ok(session) => {
                 session.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
                 session.set_mono_mix(!self.settings.stereo_mix);
+                session.set_instruments(self.settings.instruments());
                 State::Connected(Box::new(session))
             }
             Err(e) => {
@@ -731,6 +748,7 @@ impl ClientApp {
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
                 let two = self.settings.input_mode == InputMode::Split;
+                self.instrument_rows(ui, two);
                 for t in 0..if two { 2 } else { 1 } {
                     let name = if two {
                         format!("Gain track {}", t + 1)
@@ -872,6 +890,42 @@ impl ClientApp {
                 self.local_click_row(ui);
                 ui.end_row();
             });
+    }
+
+    /// Instrument of each track: a picture on the musician's strip in the server console.
+    /// Live: sent with the next ping.
+    fn instrument_rows(&mut self, ui: &mut Ui, two: bool) {
+        let mut changed = false;
+        for t in 0..if two { 2 } else { 1 } {
+            let name = if two {
+                format!("Instrument {}", t + 1)
+            } else {
+                "Instrument".to_owned()
+            };
+            ui.label(RichText::new(name).color(MUTED));
+            let mut current = self.settings.instruments()[t];
+            let mut picked = false;
+            egui::ComboBox::from_id_salt(("instrument", t))
+                .width(180.0)
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    for i in Instrument::ALL {
+                        picked |= ui.selectable_value(&mut current, i, i.label()).changed();
+                    }
+                })
+                .response
+                .on_hover_text("Shown with a picture on your strip in the server's console.");
+            if picked {
+                self.settings.instruments[t] = current.key().to_owned();
+                changed = true;
+            }
+            ui.end_row();
+        }
+        if changed {
+            if let State::Connected(s) = &self.state {
+                s.set_instruments(self.settings.instruments());
+            }
+        }
     }
 
     /// Latency-compensated metronome: toggle, fine tuning and what it is doing.
@@ -1111,9 +1165,14 @@ impl eframe::App for ClientApp {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.header(ui);
-                    bento_row(ui, &[1.0, 1.0], 250.0, |i, ui| match i {
-                        0 => self.session_card(ui),
-                        _ => self.levels_card(ui),
+                    // Session over Audio interface, next to the taller Levels card: no
+                    // hole under a short card.
+                    bento_columns(ui, &[1.0, 1.0], |col, ui, width| match col {
+                        0 => {
+                            column_card(ui, width, |ui| self.session_card(ui));
+                            column_card(ui, width, |ui| self.audio_card(ui));
+                        }
+                        _ => column_card(ui, width, |ui| self.levels_card(ui)),
                     });
                     let status = self.session().map(Session::status);
                     // Running: while news keep coming; results: for a minute.
@@ -1141,7 +1200,6 @@ impl eframe::App for ClientApp {
                     if self.diagnosis.is_some() {
                         bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
                     }
-                    bento_row(ui, &[1.0], 0.0, |_, ui| self.audio_card(ui));
                     ui.label(
                         RichText::new(
                             "Tips: wired Ethernet · headphones · ASIO driver · close other uploads",
@@ -1211,6 +1269,38 @@ fn bento_row_with(
                 },
             );
         }
+    });
+    ui.add_space(GAP);
+}
+
+/// Side-by-side columns, each a stack of cards drawn by `column(index, ui, width)`
+/// with [`column_card`]. On a narrow window the columns follow each other.
+fn bento_columns(ui: &mut Ui, weights: &[f32], mut column: impl FnMut(usize, &mut Ui, f32)) {
+    let total: f32 = weights.iter().sum();
+    let avail = ui.available_width() - GAP * (weights.len() as f32 - 1.0);
+    if avail / (weights.len() as f32) < MIN_CARD_WIDTH {
+        let width = ui.available_width();
+        for i in 0..weights.len() {
+            column(i, ui, width);
+        }
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (i, w) in weights.iter().enumerate() {
+            let width = avail * w / total;
+            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                column(i, ui, width)
+            });
+        }
+    });
+}
+
+/// One card of a [`bento_columns`] column, `width` wide, followed by the usual gap.
+fn column_card(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(width - 2.0 * PAD as f32 - 2.0);
+        content(ui);
     });
     ui.add_space(GAP);
 }

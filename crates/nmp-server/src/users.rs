@@ -277,6 +277,21 @@ impl UserStore {
         self.save()
     }
 
+    /// Recovery from the machine (installer, `--init --reset-admin`): gives the `admin`
+    /// account this password, the admin role and no block, or recreates it if it was
+    /// deleted. Other accounts are untouched.
+    pub fn reset_admin(&mut self, password: &str) -> Result<()> {
+        validate_password(password)?;
+        if !self.users.iter().any(|u| u.username == "admin") {
+            return self.create("admin", password, true);
+        }
+        if let Some(u) = self.users.iter_mut().find(|u| u.username == "admin") {
+            u.admin = true;
+            u.blocked_until = None;
+        }
+        self.update("admin", Some(password), None)
+    }
+
     pub fn delete(&mut self, username: &str) -> Result<()> {
         if self.is_last_admin(username) {
             bail!("cannot delete the last admin");
@@ -454,6 +469,32 @@ mod tests {
         assert_eq!(s.get("bob").unwrap().blocked_until, Some(u64::MAX));
         s.unblock("bob").unwrap();
         assert!(!s.get("bob").unwrap().blocked());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reset_admin_restores_or_recreates_the_admin_account() {
+        let dir = temp_dir("r");
+        let (mut s, _) = UserStore::open(&dir, Some("first-password")).unwrap();
+        s.create("michel", "michel-password", true).unwrap();
+        s.update("admin", None, Some(false)).unwrap();
+        s.block("admin", None).unwrap();
+        s.reset_admin("second-password").unwrap();
+        let u = s.verify("admin", "second-password").expect("new password");
+        assert!(u.admin && !u.blocked());
+        assert!(
+            s.verify("michel", "michel-password").is_some(),
+            "others untouched"
+        );
+
+        s.delete("admin").unwrap();
+        s.reset_admin("third-password").unwrap();
+        let (mut s, _) = UserStore::open(&dir, None).unwrap();
+        assert!(s.verify("admin", "third-password").is_some_and(|u| u.admin));
+        assert!(
+            s.reset_admin("short").is_err(),
+            "password rules still apply"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

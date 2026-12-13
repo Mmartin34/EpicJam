@@ -13,7 +13,8 @@ adds buffering, copying or a hop on the audio path.
   `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
-  `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map). Global
+  `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
+  `instrument` (per-track instrument, wire value + key shown by the panel). Global
   audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink and return mix each mono or stereo;
   a split uplink carries two mono tracks in its stereo frame). `nmp_core::VERSION` is the
   release version (`EPICJAM_VERSION` at build time) shown by both UIs.
@@ -26,7 +27,8 @@ adds buffering, copying or a hop on the audio path.
   `lanprobe` (server first-hop probe thread, atomics only toward the engine),
   `chat` (text chat + WebRTC signaling relay for the browsers' video wall; media is
   peer-to-peer and never reaches the server), `stun` (own STUN thread and port, never
-  the engine's),
+  the engine's; browsers also get the public STUN URLs of `NMP_STUN_URLS`, validated by
+  `chat::parse_stun_urls`: plain `stun:` only, never TURN or credentials),
   `users` (accounts, web sessions, server secret), `tls` (self-signed cert), `rt`
   (real-time thread priority, DSCP), `web` (axum routes + auth middleware; pages in
   `web/*.html`, scripts in `web/*.js`, shared `web/style.css`, embedded with
@@ -111,7 +113,8 @@ Applies to the server engine tick, cpal callbacks, and anything they call:
 - Validate and clamp every value coming from the network or the web API
   (see `MetronomeSettings::sanitized`, `ClientSession::apply`).
 - Errors: `anyhow` in binaries, typed errors in `nmp-core`.
-- Keep `docs/ARCHITECTURE.md` and `README.md` in sync with behaviour changes.
+- Keep `docs/ARCHITECTURE.md`, `docs/SEQUENCES.md` (PlantUML sequence diagrams of the
+  protocols) and `README.md` in sync with behaviour changes.
 
 ## Validation
 

@@ -182,6 +182,8 @@ pub struct ClientSnapshot {
     pub level_dbfs_2: f32,
     /// Plays the metronome locally, ahead of time (latency-compensated click).
     pub local_click: bool,
+    /// Instrument of each track (`nmp_core::instrument::Instrument::key`, "" = not set).
+    pub instruments: [&'static str; 2],
     /// The client's input gain of each track (dB): the GAIN knobs.
     pub input_gain_db: [f32; 2],
     /// Last soundcheck: gain change applied to each track (dB; `None` = unchanged)

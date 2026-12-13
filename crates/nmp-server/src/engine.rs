@@ -30,7 +30,7 @@ use crate::lanprobe::LanProbe;
 use crate::mixer::Mixer;
 use crate::recorder::RecordTap;
 use crate::sequence::SequencePlayer;
-use crate::session::ClientSession;
+use crate::session::{ClientSession, PingFields};
 use crate::users::AudioKeys;
 use nmp_core::audio::{frames_to_duration, FRAME_DURATION_MS, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth::{self, NONCE_LEN};
@@ -298,6 +298,10 @@ impl Engine {
         if let Some(r) = self.recording.take() {
             let _ = self.garbage.send(Box::new(r.tap));
         }
+        // Musicians learn the server is gone instead of waiting for silence.
+        while !self.sessions.is_empty() {
+            self.close_session(self.sessions.len() - 1, protocol::CLOSED_SERVER_STOPPED);
+        }
         info!("audio engine stopped");
     }
 
@@ -395,14 +399,20 @@ impl Engine {
                 flags,
                 input_gains,
                 gain_ack,
+                instruments,
                 ..
             } => {
                 if last_rtt_us > 0 {
                     s.rtt_us = Some(last_rtt_us);
                 }
-                let up_mode = s
-                    .on_ping(down_mode, flags, input_gains, gain_ack, now)
-                    .to_wire();
+                let ping = PingFields {
+                    down_mode,
+                    flags,
+                    input_gains,
+                    gain_ack,
+                    instruments,
+                };
+                let up_mode = s.on_ping(ping, now).to_wire();
                 let pong = Packet::Pong {
                     client_time_us,
                     server_time_us: arrival_us,
@@ -429,6 +439,7 @@ impl Engine {
             Packet::Bye { .. } => {
                 let s = self.sessions.remove(pos);
                 info!(client = s.id, name = %s.name, "client left");
+                let _ = self.garbage.send(Box::new(s));
             }
             _ => {}
         }
@@ -494,7 +505,9 @@ impl Engine {
             return;
         }
         // One session per user: a reconnect replaces the previous one.
-        self.sessions.retain(|s| s.name != name);
+        while let Some(i) = self.sessions.iter().position(|s| s.name == name) {
+            self.close_session(i, protocol::CLOSED_REPLACED);
+        }
         let id = self.allocate_id();
         let token = u32::from_le_bytes(crate::users::random_bytes::<4>());
         let session = ClientSession::new(
@@ -583,15 +596,22 @@ impl Engine {
                         s.apply(update);
                     }
                 }
-                ControlCommand::Kick { id } => self.sessions.retain(|s| s.id != id),
+                ControlCommand::Kick { id } => {
+                    if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                        info!(client = id, user = %self.sessions[i].name, "client kicked");
+                        self.close_session(i, protocol::CLOSED_KICKED);
+                    }
+                }
                 ControlCommand::SetUsers(users) => {
-                    self.sessions.retain(|s| {
-                        let keep = users.contains_key(&s.name);
-                        if !keep {
-                            info!(client = s.id, user = %s.name, "user removed or blocked: disconnecting");
-                        }
-                        keep
-                    });
+                    while let Some(i) = self
+                        .sessions
+                        .iter()
+                        .position(|s| !users.contains_key(&s.name))
+                    {
+                        let s = &self.sessions[i];
+                        info!(client = s.id, user = %s.name, "user removed or blocked: disconnecting");
+                        self.close_session(i, protocol::CLOSED_ACCOUNT);
+                    }
                     let old = std::mem::replace(&mut self.users, users);
                     let _ = self.garbage.send(Box::new(old));
                 }
@@ -860,6 +880,17 @@ impl Engine {
         }
     }
 
+    /// Ends session `i`: tells the client why (sealed, sent twice since UDP may lose
+    /// one), then hands the session's buffers to the garbage thread so they are never
+    /// freed on the audio thread.
+    fn close_session(&mut self, i: usize, reason: u8) {
+        for _ in 0..2 {
+            self.send_sealed_to(i, &Packet::Closed { reason });
+        }
+        let s = self.sessions.remove(i);
+        let _ = self.garbage.send(Box::new(s));
+    }
+
     fn housekeeping(&mut self) {
         self.housekeeping_count += 1;
         if self.housekeeping_count.is_multiple_of(CLICK_INFO_EVERY) {
@@ -880,13 +911,14 @@ impl Engine {
             }
         }
         let timeout = self.cfg.client_timeout;
-        self.sessions.retain(|s| {
-            let alive = s.last_seen.elapsed() < timeout;
-            if !alive {
-                info!(client = s.id, name = %s.name, "client timed out");
-            }
-            alive
-        });
+        while let Some(i) = self
+            .sessions
+            .iter()
+            .position(|s| s.last_seen.elapsed() >= timeout)
+        {
+            info!(client = self.sessions[i].id, name = %self.sessions[i].name, "client timed out");
+            self.close_session(i, protocol::CLOSED_TIMEOUT);
+        }
         // The recorder died (e.g. ffmpeg crashed): stop feeding it.
         if self
             .recording
