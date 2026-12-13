@@ -8,11 +8,12 @@ IntelliJ, or `java -jar plantuml.jar docs/SEQUENCES.md`).
 Notation: solid arrows are calls or datagrams, dashed arrows are replies, `->>`
 marks UDP datagrams (no retransmission), activation bars show which thread is busy.
 
-1. [Joining a session: stateless authenticated handshake](#1-joining-a-session-stateless-authenticated-handshake)
-2. [One audio frame, mouth to ear: no added latency](#2-one-audio-frame-mouth-to-ear-no-added-latency)
-3. [Control on the same link: pings, link adaptation, GAIN, console, kick](#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick)
-4. [Video wall: signaling through the server, media peer to peer](#4-video-wall-signaling-through-the-server-media-peer-to-peer)
-5. [STUN and ICE: how two browsers behind NAT find each other](#5-stun-and-ice-how-two-browsers-behind-nat-find-each-other)
+- [Sequence diagrams](#sequence-diagrams)
+  - [1. Joining a session: stateless authenticated handshake](#1-joining-a-session-stateless-authenticated-handshake)
+  - [2. One audio frame, mouth to ear: no added latency](#2-one-audio-frame-mouth-to-ear-no-added-latency)
+  - [3. Control on the same link: pings, link adaptation, GAIN, console, kick](#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick)
+  - [4. Video wall: signaling through the server, media peer to peer](#4-video-wall-signaling-through-the-server-media-peer-to-peer)
+  - [5. STUN and ICE: how two browsers behind NAT find each other](#5-stun-and-ice-how-two-browsers-behind-nat-find-each-other)
 
 ## 1. Joining a session: stateless authenticated handshake
 
@@ -186,12 +187,12 @@ P ->> E : next Ping: GAIN ack = seq -> resends stop
 deactivate E
 
 == every 100 ms ==
-activate E
 E -> W : ServerSnapshot (try_lock: skipped if the web side is reading)
-deactivate E
+activate E
 activate W
 W -> B : one JSON push to every open panel\n(WebSocket /api/ws, no polling)
 deactivate W
+deactivate E
 
 == admin kicks the musician (x on the strip) ==
 B -> W : DELETE /api/clients/{id}
