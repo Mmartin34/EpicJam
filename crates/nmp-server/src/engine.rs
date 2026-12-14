@@ -844,6 +844,9 @@ impl Engine {
     fn cancel_soundcheck(&mut self) {
         if self.soundcheck_frames > 0 {
             self.soundcheck_frames = 0;
+            for s in &mut self.sessions {
+                s.cancel_soundcheck();
+            }
             info!("soundcheck cancelled");
             self.send_soundcheck_status(SOUNDCHECK_CANCELLED);
         }
