@@ -197,10 +197,17 @@ pub struct JitterPlayer {
 }
 
 impl JitterPlayer {
-    /// Produces the next frame: applies a pending target change, moves the frames
-    /// received since the last call into the buffer, pops, publishes the view.
-    /// Never blocks, never allocates.
-    pub fn pop(&mut self, out: &mut [f32]) {
+    /// Produces the next frame at `now_us` (`net::now_us` clock, like the arrival
+    /// times): applies a pending target change, moves the frames received since the
+    /// last call into the buffer, pops, publishes the view. Never blocks, never
+    /// allocates.
+    ///
+    /// The time gives the drift loop the fraction of a frame elapsed since the last
+    /// pop at each arrival (`JitterBuffer::pop_at`); without it the arrival times are
+    /// ignored and a -100 ppm drift is measured as about -78 ppm. Callbacks that pop
+    /// several frames at once (WASAPI blocks) are fine: all get the callback's time,
+    /// and the lag of an arrival is then the continuous one plus a constant.
+    pub fn pop_at(&mut self, out: &mut [f32], now_us: u64) {
         let command = self.shared.command.load(Ordering::Acquire);
         if command >> 32 != self.command_version {
             self.command_version = command >> 32;
@@ -229,7 +236,7 @@ impl JitterPlayer {
                 }
             }
         }
-        self.jb.pop(out);
+        self.jb.pop_at(out, now_us);
         if let Ok(mut view) = self.shared.view.try_lock() {
             *view = JitterView::of(&self.jb);
         }
@@ -281,7 +288,7 @@ mod tests {
             feed.on_frame(seq, &frame(seq as f32), 0);
         }
         for seq in 0..3 {
-            player.pop(&mut out);
+            player.pop_at(&mut out, 0);
             assert_eq!(out[FRAME_LEN - 1], seq as f32);
         }
         let v = handle.view();
@@ -300,7 +307,7 @@ mod tests {
         assert!(!feed.needs(11), "asked once");
         let mut out = [0.0; FRAME_LEN];
         for expected in [0.0, 1.0, 2.0] {
-            player.pop(&mut out);
+            player.pop_at(&mut out, 0);
             assert_eq!(out[FRAME_LEN - 1], expected);
         }
         assert_eq!(handle.view().stats.recovered, 1);
@@ -311,11 +318,11 @@ mod tests {
         let (_feed, mut player, handle) = split(JitterBuffer::new(FRAME_LEN, 2, 16, 2), 32);
         let mut out = [0.0; FRAME_LEN];
         handle.set_target(4, Some((4, 8)));
-        player.pop(&mut out);
+        player.pop_at(&mut out, 0);
         let v = handle.view();
         assert_eq!((v.target, v.auto), (4, true));
         handle.set_target(3, None);
-        player.pop(&mut out);
+        player.pop_at(&mut out, 0);
         let v = handle.view();
         assert_eq!((v.target, v.auto), (3, false));
     }
@@ -331,14 +338,14 @@ mod tests {
         assert_eq!(feed.tx.slots(), 0);
         // The callback resumes: the stale backlog (0..4) is dropped, fresh frames play.
         let mut out = [0.0; FRAME_LEN];
-        player.pop(&mut out);
+        player.pop_at(&mut out, 0);
         assert_eq!(feed.tx.slots(), 4);
         for seq in 10..14 {
             feed.on_frame(seq, &frame(1.0), 0);
         }
         assert!(feed.needs(8), "a dropped frame counts as missing");
         for _ in 0..3 {
-            player.pop(&mut out);
+            player.pop_at(&mut out, 0);
             assert!(out.iter().all(|&v| v >= 0.0), "stale frame played");
         }
         assert!(out[FRAME_LEN - 1] > 0.5, "fresh frames played");
@@ -352,7 +359,7 @@ mod tests {
             feed.on_frame(seq, &frame(if seq < 2 { -1.0 } else { 1.0 }), 0);
         }
         let mut out = [0.0; FRAME_LEN];
-        player.pop(&mut out);
+        player.pop_at(&mut out, 0);
         assert!(out.iter().all(|&v| v >= 0.0), "stale frame played");
         assert!(out[FRAME_LEN - 1] > 0.5, "the newest frames played");
     }
@@ -372,5 +379,55 @@ mod tests {
         }
         assert!(feed.needs(3), "copies of the new sequence are wanted again");
         assert!(!feed.needs(4));
+    }
+
+    /// Plays `seconds` of a clean wired link (5 ms + 0.3 ms of jitter) through the
+    /// feed and the player, the sound card popping `block` frames per callback on a
+    /// clock off by `drift_ppm`. Returns the drift the buffer measured (ppm).
+    fn measured_drift(drift_ppm: f64, block: u32, seconds: f64) -> f64 {
+        let frame_ms = 1000.0 * FRAME_SIZE as f64 / nmp_core::audio::SAMPLE_RATE as f64;
+        let mut jb = JitterBuffer::new(FRAME_LEN, 2, 128, 2);
+        jb.set_adaptive(Some((1, 24)));
+        let (mut feed, mut player, handle) = split(jb, 256);
+        let mut out = [0.0; FRAME_LEN];
+        let mut rng: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut arrival = |seq: u32, after: f64| {
+            (seq as f64 * frame_ms + 5.0 - 0.3 * (1.0 - rand()).ln()).max(after)
+        };
+        let callback_ms = f64::from(block) * frame_ms * (1.0 + drift_ppm * 1e-6);
+        let (mut seq, mut t_cb) = (0u32, 0.4);
+        let mut next = arrival(0, 0.0);
+        while t_cb < seconds * 1000.0 {
+            while next <= t_cb {
+                feed.on_frame(seq, &frame(0.25), (next * 1000.0) as u64);
+                seq += 1;
+                next = arrival(seq, next);
+            }
+            for _ in 0..block {
+                player.pop_at(&mut out, (t_cb * 1000.0) as u64);
+            }
+            t_cb += callback_ms;
+        }
+        handle.view().drift_ppm
+    }
+
+    #[test]
+    fn drift_is_measured_with_one_frame_or_block_callbacks() {
+        // block 1: ASIO 64; block 8: WASAPI-like 10.7 ms callbacks.
+        for block in [1, 8] {
+            for drift_ppm in [-100.0, 100.0] {
+                let measured = measured_drift(drift_ppm, block, 240.0);
+                assert!(
+                    (measured - drift_ppm).abs() < 10.0,
+                    "block {block}, {drift_ppm} ppm: measured {measured:.1}"
+                );
+            }
+        }
     }
 }

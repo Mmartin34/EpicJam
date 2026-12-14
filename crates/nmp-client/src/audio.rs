@@ -1009,7 +1009,7 @@ impl MixSource {
     #[inline]
     fn next(&mut self, monitor_gain: f32) -> [f32; 2] {
         if self.pos == FRAME_SIZE {
-            self.jitter.pop(&mut self.frame);
+            self.jitter.pop_at(&mut self.frame, now_us());
             self.pos = 0;
         }
         let mut s = [self.frame[2 * self.pos], self.frame[2 * self.pos + 1]];
