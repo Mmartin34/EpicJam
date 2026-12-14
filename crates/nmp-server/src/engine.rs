@@ -392,7 +392,8 @@ impl Engine {
                 ..
             } => {
                 let tick_wait = self.next_tick_us.saturating_sub(arrival_us);
-                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us, tick_wait) {
+                let soundcheck = self.soundcheck_frames > 0;
+                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us, tick_wait, soundcheck) {
                     debug!(client = s.id, "bad audio payload: {e}");
                 }
             }
@@ -844,9 +845,6 @@ impl Engine {
     fn cancel_soundcheck(&mut self) {
         if self.soundcheck_frames > 0 {
             self.soundcheck_frames = 0;
-            for s in &mut self.sessions {
-                s.cancel_soundcheck();
-            }
             info!("soundcheck cancelled");
             self.send_soundcheck_status(SOUNDCHECK_CANCELLED);
         }

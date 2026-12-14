@@ -70,8 +70,6 @@ pub struct ClientSession {
     gain_seq: u8,
     /// Soundcheck: loudness of each track while it runs, then its results.
     meters: [LoudnessMeter; 2],
-    /// A soundcheck is measuring: received frames feed the meters' peaks.
-    soundcheck_running: bool,
     pub soundcheck: Option<SoundcheckInfo>,
     /// The client plays a latency-compensated local click (`PING_LOCAL_CLICK`): the
     /// server leaves its metronome out of this mix and sends it `ClickInfo`.
@@ -142,7 +140,6 @@ impl ClientSession {
             gain_cmd: None,
             gain_seq: 0,
             meters: [LoudnessMeter::default(); 2],
-            soundcheck_running: false,
             soundcheck: None,
             local_click: false,
             instruments: [Instrument::None; 2],
@@ -177,7 +174,9 @@ impl ClientSession {
 
     /// Handles an incoming audio packet: decode it, and any redundant copy of a frame
     /// still missing, into the jitter buffer. `tick_wait_us`: time until the next mix
-    /// tick consumes frames (diagnosis).
+    /// tick consumes frames (diagnosis). `soundcheck`: a soundcheck is measuring (the
+    /// engine's state, so a session that joins during one is measured too): the
+    /// frames' peaks feed its meters, as sent by the musician.
     pub fn on_audio(
         &mut self,
         seq: u32,
@@ -185,10 +184,11 @@ impl ClientSession {
         payload: &[u8],
         arrival_us: u64,
         tick_wait_us: u64,
+        soundcheck: bool,
     ) -> Result<(), CodecError> {
         let frames = self.decoder.frames(codec, payload)?;
         let frame = self.decoder.decode(payload, 0)?;
-        if self.soundcheck_running {
+        if soundcheck {
             feed_tracks(&mut self.meters, self.split, frame, Measure::Peak);
         }
         self.jitter.push_at(seq, frame, arrival_us);
@@ -196,7 +196,10 @@ impl ClientSession {
             let s = seq.wrapping_sub(age as u32);
             if self.jitter.needs(s) {
                 let frame = self.decoder.decode(payload, age)?;
-                self.jitter.recover(s, frame);
+                // A frame rebuilt from a copy is played: its peak counts too.
+                if self.jitter.recover(s, frame) && soundcheck {
+                    feed_tracks(&mut self.meters, self.split, frame, Measure::Peak);
+                }
             }
         }
         self.jitter_est.update(seq, arrival_us, FRAME_DURATION_US);
@@ -240,17 +243,11 @@ impl ClientSession {
             m.reset();
         }
         self.soundcheck = None;
-        self.soundcheck_running = true;
-    }
-
-    pub fn cancel_soundcheck(&mut self) {
-        self.soundcheck_running = false;
     }
 
     /// End of a soundcheck: computes each track's new input gain, queues it for the
     /// client and keeps the results for the console.
     pub fn finish_soundcheck(&mut self) -> SoundcheckInfo {
-        self.soundcheck_running = false;
         let tracks = if self.split { 2 } else { 1 };
         let mut info = SoundcheckInfo {
             phase: SOUNDCHECK_DONE,
@@ -521,7 +518,7 @@ fn feed_tracks(meters: &mut [LoudnessMeter; 2], split: bool, frame: &[f32], what
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nmp_core::codec::{AudioEncoder, Pcm16};
+    use nmp_core::loudness::WARN_CLIP;
 
     #[test]
     fn peak_decay_matches_the_frame_rate() {
@@ -529,38 +526,82 @@ mod tests {
         assert!((PEAK_DECAY - expected).abs() < 1e-5, "{expected}");
     }
 
-    #[test]
-    fn concealed_frames_are_not_reported_as_clipping() {
-        let cfg = EngineConfig::default();
+    fn session() -> ClientSession {
         let addr = "127.0.0.1:9".parse().unwrap();
-        let mut s = ClientSession::new(1, 1, addr, "bob", 0, [0; 32], &cfg);
-        s.start_soundcheck();
-        // 3 s of a 1 kHz sine at 0.5 (-6 dBFS peak, no clipping), one frame in 25
-        // lost on the way (a late tick on a loaded host does the same).
+        ClientSession::new(1, 1, addr, "bob", 0, [0; 32], &EngineConfig::default())
+    }
+
+    /// Frame `seq` of a 1 kHz sine at `amp`.
+    fn sine(amp: f32, seq: u32) -> Vec<f32> {
+        (0..FRAME_SIZE)
+            .map(|i| {
+                let n = (seq as usize * FRAME_SIZE + i) as f32;
+                amp * (std::f32::consts::TAU * 1000.0 * n / 48_000.0).sin()
+            })
+            .collect()
+    }
+
+    /// 3 s of soundcheck measure, mono uplink in `mode`: frame `seq` is
+    /// `amp(seq)` of a sine, lost on the way if `lost(seq)`. Returns the peak of the
+    /// played stream.
+    fn measure(
+        s: &mut ClientSession,
+        mode: LinkMode,
+        amp: impl Fn(u32) -> f32,
+        lost: impl Fn(u32) -> bool,
+    ) -> f32 {
+        let mut enc = LinkEncoder::new(FRAME_SIZE);
         let mut payload = Vec::new();
         let mut played_peak = 0.0f32;
         for seq in 0..(3 * FRAMES_PER_SECOND) {
             let t = u64::from(seq) * FRAME_DURATION_US;
-            if seq % 25 != 12 {
-                let sine: Vec<f32> = (0..FRAME_SIZE)
-                    .map(|i| {
-                        let n = (seq as usize * FRAME_SIZE + i) as f32;
-                        0.5 * (std::f32::consts::TAU * 1000.0 * n / 48_000.0).sin()
-                    })
-                    .collect();
-                payload.clear();
-                Pcm16.encode(&sine, &mut payload);
-                s.on_audio(seq, CodecId::Pcm16 as u8, &payload, t, 0)
-                    .unwrap();
+            payload.clear();
+            let codec = enc.encode(&sine(amp(seq), seq), 1, mode, &mut payload);
+            if !lost(seq) {
+                s.on_audio(seq, codec as u8, &payload, t, 0, true).unwrap();
             }
             s.pull_frame(t);
             s.measure_soundcheck();
             played_peak = played_peak.max(peak(&s.frame));
         }
+        played_peak
+    }
+
+    #[test]
+    fn concealed_frames_are_not_reported_as_clipping() {
+        let mut s = session();
+        s.start_soundcheck();
+        // A sine at 0.5 (-6 dBFS peak, no clipping), one frame in 25 lost on the
+        // way (a late tick on a loaded host does the same).
+        let played_peak = measure(&mut s, LinkMode::Pcm, |_| 0.5, |seq| seq % 25 == 12);
         // The case of the bug: the played stream overshoots around the concealments.
         assert!(played_peak > 0.95, "no overshoot to test: {played_peak}");
         let info = s.finish_soundcheck();
         assert_eq!(info.warnings, [0, 0], "played peak {played_peak}");
         assert_ne!(info.change[0], GAIN_UNCHANGED, "loudness still measured");
+    }
+
+    #[test]
+    fn a_clipping_frame_rebuilt_from_a_copy_is_reported() {
+        let mut s = session();
+        s.start_soundcheck();
+        // The only clipping frame is lost; the next packet's copy rebuilds it.
+        let clip = 1000;
+        let amp = |seq| if seq == clip { 1.0 } else { 0.25 };
+        measure(&mut s, LinkMode::DEGRADED, amp, |seq| seq == clip);
+        assert_eq!(
+            s.jitter.stats().recovered,
+            1,
+            "rebuilt in time to be played"
+        );
+        assert_eq!(s.finish_soundcheck().warnings[0] & WARN_CLIP, WARN_CLIP);
+    }
+
+    #[test]
+    fn a_session_that_joins_during_a_soundcheck_is_measured_too() {
+        // No `start_soundcheck`: the client joined after it started.
+        let mut s = session();
+        measure(&mut s, LinkMode::Pcm, |_| 1.0, |_| false);
+        assert_eq!(s.finish_soundcheck().warnings[0] & WARN_CLIP, WARN_CLIP);
     }
 }

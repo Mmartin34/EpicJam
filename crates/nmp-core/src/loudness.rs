@@ -108,7 +108,11 @@ impl LoudnessMeter {
     }
 
     /// Feeds one network frame of this track (`FRAME_SIZE` samples): loudness and peak.
-    pub fn feed(&mut self, samples: impl Iterator<Item = f32>) {
+    /// Tests only: the server measures the loudness on the played stream and the peak
+    /// on the received frames ([`feed_loudness`](Self::feed_loudness),
+    /// [`feed_peak`](Self::feed_peak)), since playout can overshoot.
+    #[cfg(test)]
+    fn feed(&mut self, samples: impl Iterator<Item = f32>) {
         let mut peak = self.peak;
         self.feed_loudness(samples.inspect(|x| peak = peak.max(x.abs())));
         self.peak = peak;
