@@ -109,6 +109,14 @@ The engine thread asks for **real-time scheduling** (`rt.rs`: SCHED_FIFO 70 on L
 highest priority on Windows; best effort). In Docker this only needs the `rtprio`
 ulimit (no capability, non-root user), in systemd `LimitRTPRIO`. The client's
 network receive thread does the same, so frames reach its jitter buffer on time.
+On the client the jitter buffer is owned by the audio output callback
+(`nmp-client/src/playback.rs`): the receive thread hands decoded frames over, with
+their arrival time, through a wait-free ring drained before each pop; target changes
+arrive in one atomic word, and the GUI reads a snapshot published with `try_lock`.
+The buffer's statistics are unchanged (an arrival's lag counts the pops taken so far,
+the same before the next pop as on arrival). With the former shared `Mutex`, each
+`try_lock` miss in the callback concealed a frame without consuming one: an audible
+artifact plus one extra frame of latency until the next trim.
 
 Scheduling detail: the engine uses a **non-blocking socket polled with 200 µs sleeps**
 until the tick deadline rather than `recv` with a timeout, because socket timeouts
@@ -205,7 +213,7 @@ buffering, for no gain with a native client and a public server.
   (-6 dB per 2.67 ms), then playout continues. Late packets are discarded; frames
   missing at the head of the stream are counted lost when the next one arrives.
 * **Declicking**: any other discontinuity (resuming after concealment, dropped or
-  trimmed frames, resync, client lock miss) is smoothed by a 64-sample (~1.3 ms)
+  trimmed frames, resync) is smoothed by a 64-sample (~1.3 ms)
   raised-cosine ramp (`dsp::Declicker`), which removes the "poc" heard on loss. It
   adds no latency.
 * **Adaptive link** (`nmp_core::link`): on a congested or lossy link (Wi-Fi,

@@ -13,15 +13,15 @@
 
 use crate::audio::{is_low_latency_host, AudioControls, StreamInfo};
 use crate::net::{now_us, NetStats, PacketSender, PongSample};
+use crate::playback::JitterHandle;
 use anyhow::{bail, Result};
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::diag::{ppm_to_wire, ClientDiag, LatencyReport, Path, NA};
-use nmp_core::jitter::JitterBuffer;
 use nmp_core::protocol::{gain_to_wire, Packet};
 use nmp_netprobe::FirstHop;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Length of the measurement.
@@ -38,7 +38,7 @@ const FETCH_WAIT: Duration = Duration::from_millis(700);
 pub struct DiagHandle {
     pub(crate) sender: PacketSender,
     pub(crate) stats: Arc<NetStats>,
-    pub(crate) jitter: Arc<Mutex<JitterBuffer>>,
+    pub(crate) jitter: JitterHandle,
     pub(crate) controls: Arc<AudioControls>,
     pub(crate) info: Option<StreamInfo>,
     pub(crate) server_ip: Option<IpAddr>,
@@ -122,7 +122,7 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         *s = None;
     }
     collector.active.store(true, Ordering::Relaxed);
-    let base = h.jitter.lock().map(|jb| jb.stats()).unwrap_or_default();
+    let base = h.jitter.view().stats;
     h.sender.send(&Packet::DiagRequest { token, start: true });
 
     let lan = h.server_ip.map(|ip| {
@@ -143,10 +143,8 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
             gain_ack: h.stats.gain_ack.load(Ordering::Relaxed),
             instruments: h.stats.instruments(),
         });
-        if let Ok(jb) = h.jitter.lock() {
-            depth_sum += jb.depth() as u64;
-            depth_n += 1;
-        }
+        depth_sum += h.jitter.view().depth as u64;
+        depth_n += 1;
         std::thread::sleep(PING_EVERY);
     }
     // Let the last pongs come back.
@@ -186,11 +184,8 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         }
         _ => (NA, NA),
     };
-    let (now, drift_ppm) = h
-        .jitter
-        .lock()
-        .map(|jb| (jb.stats(), ppm_to_wire(jb.drift_ppm())))
-        .unwrap_or((Default::default(), NA));
+    let view = h.jitter.view();
+    let (now, drift_ppm) = (view.stats, ppm_to_wire(view.drift_ppm));
     let delta = |a: u64, b: u64| a.saturating_sub(b).min(NA as u64 - 1) as u32;
     let (in_block, out_block) = h.controls.device_blocks();
     let (in_lat, out_lat) = h.controls.device_latencies();

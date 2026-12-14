@@ -114,13 +114,13 @@ E -> E : recording tap: push into lock-free ring\n(after the live mixes, never d
 deactivate E
 
 activate BRX
-BRX -> BJB : push_at(seq, frame, arrival time)\n(or recover a lost one from the copies)
+BRX -> BJB : (seq, frame, arrival time) into a lock-free ring\n(or a lost one rebuilt from the copies)
 activate BJB
 deactivate BJB
 deactivate BRX
 
 activate BOUT
-BOUT -> BJB : every 64 samples: try_lock + pop_at
+BOUT -> BJB : every 64 samples: drain the ring (push_at) + pop\n(the audio thread owns the buffer: no lock)
 activate BJB
 BJB --> BOUT : next frame (statistical depth, drift\ncompensated by a tiny resampling), or concealment
 deactivate BJB

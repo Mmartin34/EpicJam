@@ -17,14 +17,13 @@
 //! shared with the UI through [`AudioControls`] atomics, read once per callback.
 
 use crate::net::{now_us, AudioSender, NetStats};
+use crate::playback::JitterPlayer;
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
 };
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
-use nmp_core::dsp::Declicker;
-use nmp_core::jitter::JitterBuffer;
 use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 use nmp_core::metronome::{ClickSchedule, LocalClick};
 use nmp_core::protocol::ClickInfo;
@@ -427,7 +426,7 @@ pub fn start(
     opts: &AudioOptions,
     controls: Arc<AudioControls>,
     sender: AudioSender,
-    jitter: Arc<Mutex<JitterBuffer>>,
+    jitter: JitterPlayer,
     stats: Arc<NetStats>,
 ) -> Result<AudioStreams> {
     let host = open_host(opts.host.as_deref())?;
@@ -515,8 +514,6 @@ pub fn start(
             frame: vec![0.0; 2 * FRAME_SIZE],
             pos: FRAME_SIZE,
             monitor: monitor_rx,
-            declick: Declicker::new(2, Declicker::DEFAULT_FADE),
-            lock_missed: false,
         },
         resampler: (out_rate != SAMPLE_RATE).then(|| PullResampler::new(SAMPLE_RATE, out_rate)),
         channels: out_open,
@@ -1000,36 +997,19 @@ impl ClickPlayer {
 
 /// 48 kHz playback source: stereo server mix from the jitter buffer + local monitor.
 struct MixSource {
-    jitter: Arc<Mutex<JitterBuffer>>,
+    /// Owned jitter buffer, fed lock-free by the network thread.
+    jitter: JitterPlayer,
     /// One interleaved L/R frame (mono mixes are duplicated on reception).
     frame: Vec<f32>,
     pos: usize,
     monitor: rtrb::Consumer<f32>,
-    /// Smooths the junction after a frame replaced because the lock was busy.
-    declick: Declicker,
-    lock_missed: bool,
 }
 
 impl MixSource {
     #[inline]
     fn next(&mut self, monitor_gain: f32) -> [f32; 2] {
         if self.pos == FRAME_SIZE {
-            // try_lock: if the network thread holds the lock right now, conceal rather
-            // than block the real-time thread.
-            let popped = match self.jitter.try_lock() {
-                Ok(mut jb) => {
-                    jb.pop(&mut self.frame);
-                    true
-                }
-                Err(_) => false,
-            };
-            if popped {
-                self.declick.process(&mut self.frame, self.lock_missed);
-            } else {
-                self.conceal_reversed();
-                self.declick.process(&mut self.frame, false);
-            }
-            self.lock_missed = !popped;
+            self.jitter.pop(&mut self.frame);
             self.pos = 0;
         }
         let mut s = [self.frame[2 * self.pos], self.frame[2 * self.pos + 1]];
@@ -1040,22 +1020,6 @@ impl MixSource {
             }
         }
         s
-    }
-
-    /// Replays the previous frame time-reversed (it starts where that frame ended,
-    /// so no jump) fading to silence, in place: a silent frame would click.
-    fn conceal_reversed(&mut self) {
-        let n = FRAME_SIZE;
-        for i in 0..n / 2 {
-            let j = n - 1 - i;
-            self.frame.swap(2 * i, 2 * j);
-            self.frame.swap(2 * i + 1, 2 * j + 1);
-        }
-        for (i, s) in self.frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let g = 1.0 - i as f32 / n as f32;
-            s[0] *= g;
-            s[1] *= g;
-        }
     }
 
     /// Input and output devices may run on different clocks: never let the

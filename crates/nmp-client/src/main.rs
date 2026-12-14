@@ -20,6 +20,7 @@ mod console;
 mod diag;
 mod gui;
 mod net;
+mod playback;
 mod probe;
 mod rt;
 mod session;

@@ -6,6 +6,7 @@
 use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
 use crate::diag::DiagHandle;
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
+use crate::playback::{self, JitterHandle};
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
 use nmp_core::instrument::Instrument;
@@ -14,7 +15,7 @@ use nmp_core::protocol::{
     closed_reason_text, gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,7 @@ impl SessionStatus {
 pub struct Session {
     conn: Connection,
     stats: Arc<NetStats>,
-    jitter: Arc<Mutex<JitterBuffer>>,
+    jitter: JitterHandle,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     streams: Option<AudioStreams>,
@@ -105,7 +106,8 @@ impl Session {
         // Frames are stored as interleaved stereo (see `net::FrameSink`).
         let mut jb = JitterBuffer::new(2 * FRAME_SIZE, 2, JITTER_CAPACITY, jitter_frames);
         jb.set_adaptive(auto_jitter.then(|| auto_range(jitter_frames)));
-        let jitter = Arc::new(Mutex::new(jb));
+        // The audio callback owns the buffer: no lock on the real-time path.
+        let (feed, player, jitter) = playback::split(jb, 2 * JITTER_CAPACITY);
         let mut session = Self {
             conn,
             stats: Arc::new(NetStats::default()),
@@ -119,7 +121,7 @@ impl Session {
         // From here on, any error drops `session`, which cleans up what was started.
         session.threads.push(spawn_receiver(
             &session.conn,
-            session.jitter.clone(),
+            feed,
             session.stats.clone(),
             session.shutdown.clone(),
             {
@@ -140,7 +142,7 @@ impl Session {
             session.shutdown.clone(),
             {
                 let jitter = session.jitter.clone();
-                move || jitter.lock().map_or(0, |jb| jb.stats().loss_events())
+                move || jitter.view().stats.loss_events()
             },
             {
                 let controls = controls.clone();
@@ -157,7 +159,7 @@ impl Session {
             audio_opts,
             controls,
             sender,
-            session.jitter.clone(),
+            player,
             session.stats.clone(),
         )?);
         Ok(session)
@@ -187,27 +189,14 @@ impl Session {
     /// Changes the local jitter buffer target (frames) while playing; in automatic
     /// mode it becomes the minimum the buffer may shrink back to.
     pub fn set_jitter_target(&self, frames: u32, auto: bool) {
-        if let Ok(mut jb) = self.jitter.lock() {
-            jb.set_target_depth(frames);
-            jb.set_adaptive(auto.then(|| auto_range(frames)));
-        }
+        self.jitter
+            .set_target(frames, auto.then(|| auto_range(frames)));
     }
 
     pub fn status(&self) -> SessionStatus {
-        let (jb_depth, jb_target, jb_auto, jitter, drift_ppm) = self
-            .jitter
-            .lock()
-            .map(|jb| {
-                let auto = jb.adaptive().is_some();
-                (
-                    jb.depth(),
-                    jb.target_depth(),
-                    auto,
-                    jb.stats(),
-                    jb.drift_ppm(),
-                )
-            })
-            .unwrap_or_default();
+        let jb = self.jitter.view();
+        let (jb_depth, jb_target, jb_auto, jitter, drift_ppm) =
+            (jb.depth, jb.target, jb.auto, jb.stats, jb.drift_ppm);
         let rtt_us = self.stats.rtt_us.load(Ordering::Relaxed);
         let rx_packets = self.stats.rx_packets.load(Ordering::Relaxed);
         let since_last_rx = (rx_packets > 0).then(|| {
