@@ -11,6 +11,10 @@
 //!   drains it before each pop. This adds no latency and leaves the buffer's
 //!   statistics unchanged: an arrival's lag is counted in pops taken so far, which is
 //!   the same whether the frame is stored when it arrives or just before the next pop.
+//!   When the callback stops draining (device stalled or still opening), the ring
+//!   fills with stale frames: the feed then flags an overflow and the player drops
+//!   the whole backlog, so playout resumes on fresh frames instead of ~340 ms of old
+//!   audio.
 //! - Control (GUI) -> audio: target changes are packed into one atomic word.
 //! - Audio -> readers (GUI status, pinger, diagnosis): a snapshot published with
 //!   `try_lock` after each pop, skipped if a reader holds it.
@@ -18,11 +22,16 @@
 use crate::net::FrameSink;
 use nmp_core::audio::FRAME_SIZE;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One interleaved stereo frame.
 const FRAME_LEN: usize = 2 * FRAME_SIZE;
+/// Window of [`JitterFeed`]'s received bitmap (frames).
+const RECEIVED_WINDOW: u32 = 64;
+/// Consecutive arrivals older than that window before the feed starts it over at
+/// the new sequence (sender restarted). One stray old packet does not reset it.
+const RESYNC_RUN: u8 = 3;
 
 struct FrameMsg {
     seq: u32,
@@ -59,6 +68,8 @@ struct Shared {
     view: Mutex<JitterView>,
     /// Pending target change: version (high 32 bits) | auto flag | hi | lo | target.
     command: AtomicU64,
+    /// Set by the feed when the ring was full: everything in it is stale.
+    overflow: AtomicBool,
 }
 
 /// Control and monitoring side (GUI, pinger, diagnosis). Cheap to clone.
@@ -89,17 +100,23 @@ impl JitterHandle {
 /// Network side: a [`FrameSink`] feeding the audio thread's jitter buffer.
 pub struct JitterFeed {
     tx: rtrb::Producer<FrameMsg>,
+    shared: Arc<Shared>,
     /// Highest sequence received, and which of the 64 before it (bit i = highest - i).
     highest: Option<u32>,
     received: u64,
+    /// Consecutive arrivals older than the window (see [`RESYNC_RUN`]).
+    stale_run: u8,
 }
 
 impl JitterFeed {
-    fn send(&mut self, seq: u32, arrival_us: Option<u64>, samples: &[f32]) {
-        // Full ring = the audio callback is not running (device stalled or stopping):
-        // the frame would be stale anyway.
+    /// Queues a frame for the audio thread; false if it was dropped.
+    fn send(&mut self, seq: u32, arrival_us: Option<u64>, samples: &[f32]) -> bool {
         if self.tx.is_full() {
-            return;
+            // The audio callback is not draining (device stalled or still opening):
+            // the ring only holds frames older than this one. The producer cannot
+            // drop them, so it asks the player to (`JitterPlayer::pop`).
+            self.shared.overflow.store(true, Ordering::Release);
+            return false;
         }
         let mut msg = FrameMsg {
             seq,
@@ -107,34 +124,49 @@ impl JitterFeed {
             samples: [0.0; FRAME_LEN],
         };
         msg.samples.copy_from_slice(samples);
-        let _ = self.tx.push(msg);
+        self.tx.push(msg).is_ok()
     }
 
+    /// Records a frame handed to the player (only those: a dropped frame is still
+    /// missing, so its redundant copy is still worth decoding).
     fn mark(&mut self, seq: u32) {
-        match self.highest {
-            None => (self.highest, self.received) = (Some(seq), 1),
-            Some(h) => {
-                let ahead = seq.wrapping_sub(h) as i32;
-                if ahead > 0 {
-                    self.received = if ahead < 64 {
-                        self.received << ahead | 1
-                    } else {
-                        1
-                    };
-                    self.highest = Some(seq);
-                } else if ahead.unsigned_abs() < 64 {
-                    // `unsigned_abs`: `-ahead` would overflow for a jump of exactly 2^31.
-                    self.received |= 1 << ahead.unsigned_abs();
-                }
+        let Some(h) = self.highest else {
+            return self.restart(seq);
+        };
+        let ahead = seq.wrapping_sub(h) as i32;
+        if ahead > 0 {
+            self.stale_run = 0;
+            self.received = if (ahead as u32) < RECEIVED_WINDOW {
+                self.received << ahead | 1
+            } else {
+                1
+            };
+            self.highest = Some(seq);
+        } else if ahead.unsigned_abs() < RECEIVED_WINDOW {
+            // `unsigned_abs`: `-ahead` would overflow for a jump of exactly 2^31.
+            self.stale_run = 0;
+            self.received |= 1 << ahead.unsigned_abs();
+        } else {
+            // Older than the window: a stray packet, or the sequence started over
+            // (sender restarted). Without a reset, `needs` would answer false until
+            // the sequence passed the old maximum.
+            self.stale_run += 1;
+            if self.stale_run >= RESYNC_RUN {
+                self.restart(seq);
             }
         }
+    }
+
+    fn restart(&mut self, seq: u32) {
+        (self.highest, self.received, self.stale_run) = (Some(seq), 1, 0);
     }
 }
 
 impl FrameSink for JitterFeed {
     fn on_frame(&mut self, seq: u32, samples: &[f32], arrival_us: u64) {
-        self.mark(seq);
-        self.send(seq, Some(arrival_us), samples);
+        if self.send(seq, Some(arrival_us), samples) {
+            self.mark(seq);
+        }
     }
 
     /// Not received yet and recent: the audio thread still checks that it has not
@@ -144,12 +176,13 @@ impl FrameSink for JitterFeed {
             return false;
         };
         let behind = h.wrapping_sub(seq) as i32;
-        (1..64).contains(&behind) && self.received & (1 << behind) == 0
+        (1..RECEIVED_WINDOW as i32).contains(&behind) && self.received & (1 << behind) == 0
     }
 
     fn on_recovered(&mut self, seq: u32, samples: &[f32]) {
-        self.mark(seq);
-        self.send(seq, None, samples);
+        if self.send(seq, None, samples) {
+            self.mark(seq);
+        }
     }
 }
 
@@ -159,6 +192,8 @@ pub struct JitterPlayer {
     rx: rtrb::Consumer<FrameMsg>,
     shared: Arc<Shared>,
     command_version: u64,
+    /// Largest backlog worth playing (frames): older frames are dropped.
+    keep: usize,
 }
 
 impl JitterPlayer {
@@ -173,6 +208,18 @@ impl JitterPlayer {
             self.jb.set_target_depth(byte(0));
             self.jb
                 .set_adaptive((byte(24) != 0).then(|| (byte(8), byte(16))));
+        }
+        // After an overflow the ring only holds frames older than the ones dropped
+        // (the feed cannot push while it is full, so nothing fresh is discarded here).
+        // Without overflow, a backlog longer than `keep` is just as stale.
+        let backlog = self.rx.slots();
+        let stale = if self.shared.overflow.swap(false, Ordering::Acquire) {
+            backlog
+        } else {
+            backlog.saturating_sub(self.keep)
+        };
+        if let Ok(chunk) = self.rx.read_chunk(stale) {
+            chunk.commit_all();
         }
         while let Ok(msg) = self.rx.pop() {
             match msg.arrival_us {
@@ -190,24 +237,29 @@ impl JitterPlayer {
 }
 
 /// Splits a jitter buffer into its network, audio and control sides. `queue` bounds
-/// the frames in flight between the network and the audio thread.
+/// the frames in flight between the network and the audio thread; the player keeps
+/// at most half of them when it finds a backlog (the rest is stale).
 pub fn split(jb: JitterBuffer, queue: usize) -> (JitterFeed, JitterPlayer, JitterHandle) {
     let (tx, rx) = rtrb::RingBuffer::new(queue);
     let shared = Arc::new(Shared {
         view: Mutex::new(JitterView::of(&jb)),
         command: AtomicU64::new(0),
+        overflow: AtomicBool::new(false),
     });
     (
         JitterFeed {
             tx,
+            shared: shared.clone(),
             highest: None,
             received: 0,
+            stale_run: 0,
         },
         JitterPlayer {
             jb,
             rx,
             shared: shared.clone(),
             command_version: 0,
+            keep: (queue / 2).max(1),
         },
         JitterHandle { shared },
     )
@@ -269,11 +321,56 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_drops_new_frames_without_blocking() {
-        let (mut feed, _player, _handle) = split(JitterBuffer::new(FRAME_LEN, 2, 16, 2), 4);
+    fn after_an_overflow_playout_resumes_on_fresh_frames() {
+        let (mut feed, mut player, _handle) = split(JitterBuffer::new(FRAME_LEN, 2, 16, 1), 4);
+        // The callback is stalled: the ring fills (stale frames are negative), then
+        // frames are dropped without blocking.
         for seq in 0..10 {
-            feed.on_frame(seq, &frame(0.0), 0);
+            feed.on_frame(seq, &frame(-1.0), 0);
         }
         assert_eq!(feed.tx.slots(), 0);
+        // The callback resumes: the stale backlog (0..4) is dropped, fresh frames play.
+        let mut out = [0.0; FRAME_LEN];
+        player.pop(&mut out);
+        assert_eq!(feed.tx.slots(), 4);
+        for seq in 10..14 {
+            feed.on_frame(seq, &frame(1.0), 0);
+        }
+        assert!(feed.needs(8), "a dropped frame counts as missing");
+        for _ in 0..3 {
+            player.pop(&mut out);
+            assert!(out.iter().all(|&v| v >= 0.0), "stale frame played");
+        }
+        assert!(out[FRAME_LEN - 1] > 0.5, "fresh frames played");
+    }
+
+    #[test]
+    fn a_long_backlog_keeps_only_the_newest_frames() {
+        let (mut feed, mut player, _handle) = split(JitterBuffer::new(FRAME_LEN, 2, 16, 1), 8);
+        // 0 and 1 are stale (keep = 4): negative, so any trace of them shows.
+        for seq in 0..6 {
+            feed.on_frame(seq, &frame(if seq < 2 { -1.0 } else { 1.0 }), 0);
+        }
+        let mut out = [0.0; FRAME_LEN];
+        player.pop(&mut out);
+        assert!(out.iter().all(|&v| v >= 0.0), "stale frame played");
+        assert!(out[FRAME_LEN - 1] > 0.5, "the newest frames played");
+    }
+
+    #[test]
+    fn needs_follows_a_sequence_restart() {
+        let (mut feed, _player, _handle) = split(JitterBuffer::new(FRAME_LEN, 2, 16, 2), 64);
+        for seq in 100_000..100_010 {
+            feed.on_frame(seq, &frame(0.0), 0);
+        }
+        feed.on_frame(5, &frame(0.0), 0); // one stray old packet: no reset
+        feed.on_frame(100_010, &frame(0.0), 0);
+        assert_eq!(feed.highest, Some(100_010));
+        // The sender restarted: 0, 1, 2, then 4 (3 lost).
+        for seq in [0, 1, 2, 4] {
+            feed.on_frame(seq, &frame(0.0), 0);
+        }
+        assert!(feed.needs(3), "copies of the new sequence are wanted again");
+        assert!(!feed.needs(4));
     }
 }
