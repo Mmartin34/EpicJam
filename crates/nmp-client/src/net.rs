@@ -387,7 +387,8 @@ impl AudioSender {
 pub trait FrameSink: Send + 'static {
     /// `samples` is one interleaved stereo frame (`2 * FRAME_SIZE`): mono mixes are
     /// duplicated on both sides, so sinks never care what the server sent.
-    fn on_frame(&mut self, seq: u32, samples: &[f32]);
+    /// `arrival_us`: `now_us()` when the packet was received.
+    fn on_frame(&mut self, seq: u32, samples: &[f32], arrival_us: u64);
     /// True if frame `seq` is missing and a redundant copy of it would be used.
     fn needs(&mut self, seq: u32) -> bool {
         let _ = seq;
@@ -403,9 +404,9 @@ pub trait FrameSink: Send + 'static {
 
 /// Normal playback: frames go to the jitter buffer read by the audio output callback.
 impl FrameSink for Arc<Mutex<JitterBuffer>> {
-    fn on_frame(&mut self, seq: u32, samples: &[f32]) {
+    fn on_frame(&mut self, seq: u32, samples: &[f32], arrival_us: u64) {
         if let Ok(mut jb) = self.lock() {
-            jb.push(seq, samples);
+            jb.push_at(seq, samples, arrival_us);
         }
     }
 
@@ -516,7 +517,7 @@ pub fn spawn_receiver<S: FrameSink>(
                             }
                         };
                         match decoder.decode(payload, 0) {
-                            Ok(frame) => sink.on_frame(seq, frame),
+                            Ok(frame) => sink.on_frame(seq, frame, now),
                             Err(e) => {
                                 debug!("{e}");
                                 continue;

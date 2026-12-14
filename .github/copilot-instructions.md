@@ -15,7 +15,7 @@ adds buffering, copying or a hop on the audio path.
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
   `instrument` (per-track instrument, wire value + key shown by the panel). Global
-  audio constants live in `nmp_core::audio` (48 kHz, 128-sample frames; uplink and return mix each mono or stereo;
+  audio constants live in `nmp_core::audio` (48 kHz, 64-sample frames; uplink and return mix each mono or stereo;
   a split uplink carries two mono tracks in its stereo frame). `nmp_core::VERSION` is the
   release version (`EPICJAM_VERSION` at build time) shown by both UIs.
 - `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,

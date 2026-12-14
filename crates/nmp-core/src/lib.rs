@@ -8,7 +8,8 @@
 //! - [`codec`]: audio payload encoders/decoders behind traits (PCM16, IMA ADPCM).
 //! - [`link`]: adaptive link quality (PCM16 or ADPCM + redundancy, decided by the receiver).
 //! - [`diag`]: latency diagnosis report (stages from sound card to sound card, findings).
-//! - [`jitter`]: sequence-indexed jitter buffer with loss concealment and drift control.
+//! - [`jitter`]: sequence-indexed jitter buffer: statistical depth, loss concealment,
+//!   clock drift compensation.
 //! - [`metronome`]: sample-accurate click generator.
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
 //! - [`resample`]: low-latency sample-rate conversion (devices not running at 48 kHz).
@@ -51,17 +52,35 @@ pub mod audio {
     /// Sample rate in Hz. 48 kHz is natively supported by virtually every audio interface.
     pub const SAMPLE_RATE: u32 = 48_000;
 
-    /// Samples per network packet (mono). 128 samples = 2.67 ms at 48 kHz.
+    /// Samples per network packet (mono). 64 samples = 1.33 ms at 48 kHz.
     ///
-    /// Smaller frames lower packetization delay but raise the packet rate
-    /// (and header overhead). 128 is the usual sweet spot for NMP.
-    pub const FRAME_SIZE: usize = 128;
+    /// Smaller frames lower the packetization delay, the wait for the server tick and
+    /// the granularity of the jitter buffers (each is counted in frames), at the cost
+    /// of a higher packet rate: 750 packets/s, ~+15 % of bytes for the headers
+    /// (PCM16: ~1.1 Mbit/s mono, ~1.8 Mbit/s stereo). 64 matches the device buffer of
+    /// a low-latency setup (ASIO 64), like Jamulus' "small network buffers".
+    pub const FRAME_SIZE: usize = 64;
+
+    /// Frames per second (exact: 48 000 / 64 = 750).
+    pub const FRAMES_PER_SECOND: u32 = SAMPLE_RATE / FRAME_SIZE as u32;
 
     /// Duration of one frame in microseconds.
     pub const FRAME_DURATION_US: u64 = FRAME_SIZE as u64 * 1_000_000 / SAMPLE_RATE as u64;
 
     /// Duration of one frame in milliseconds (for display).
     pub const FRAME_DURATION_MS: f64 = FRAME_SIZE as f64 * 1000.0 / SAMPLE_RATE as f64;
+
+    /// Whole frames in `ms` milliseconds (rounded down): keeps time-based constants
+    /// right whatever the frame size.
+    pub const fn frames_for_ms(ms: u64) -> u64 {
+        ms * SAMPLE_RATE as u64 / (1000 * FRAME_SIZE as u64)
+    }
+
+    /// Per-frame factor of an exponential that multiplies by `per_second` each second
+    /// (meter decays, smoothing constants).
+    pub fn per_frame_factor(per_second: f32) -> f32 {
+        per_second.powf(1.0 / FRAMES_PER_SECOND as f32)
+    }
 
     /// Exact duration of `frames` frames. Use this (not `FRAME_DURATION_US * n`) for
     /// scheduling: 2666 µs vs 2666.67 µs would drift by 250 ppm.

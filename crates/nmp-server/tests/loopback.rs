@@ -4,7 +4,7 @@
 //! the real frame rate. Alice (panned hard left) sends a pulse; Bob must hear it on
 //! the left of his stereo mix only (and measure the latency), Alice must not (N-1 mix).
 
-use nmp_core::audio::{frames_to_duration, FRAME_SIZE};
+use nmp_core::audio::{frames_for_ms, frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioEncoder, CodecId, Pcm16};
 use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
@@ -531,8 +531,8 @@ fn soundcheck_mutes_the_mixes_then_sets_each_gain_toward_the_target() {
     };
     let start = Instant::now();
     let mut started_at = None;
-    for seq in 0..1200u32 {
-        if seq == 100 {
+    for seq in 0..frames_for_ms(3200) as u32 {
+        if seq == frames_for_ms(267) as u32 {
             engine
                 .control
                 .send(ControlCommand::Soundcheck(true))
@@ -648,8 +648,8 @@ fn split_tracks_get_their_own_pan_and_mute() {
     let silence = vec![0.0f32; FRAME_SIZE];
     let start = Instant::now();
     let mut muted_at = None;
-    for seq in 0..300u32 {
-        if seq == 150 {
+    for seq in 0..frames_for_ms(800) as u32 {
+        if seq == frames_for_ms(400) as u32 {
             update(ClientUpdate {
                 muted_2: Some(true),
                 ..Default::default()

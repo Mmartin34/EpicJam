@@ -53,8 +53,9 @@ pub const MAGIC: [u8; 2] = *b"NM";
 /// Protocol version; bump on any incompatible change (v3: stereo return mix,
 /// v4: stereo uplink, stateless authenticated handshake, tagged client packets,
 /// v5: adaptive ADPCM link modes, server clock in Pong, latency diagnosis,
-/// v6: Ping flags (local click, return mix chosen by the client), ClickInfo).
-pub const VERSION: u8 = 6;
+/// v6: Ping flags (local click, return mix chosen by the client), ClickInfo,
+/// v7: 64-sample frames (1.33 ms), drift / late ticks / frame packing in the diagnosis).
+pub const VERSION: u8 = 7;
 /// Upper bound for a datagram, kept below a typical 1500-byte MTU to avoid IP fragmentation.
 pub const MAX_PACKET_SIZE: usize = 1400;
 /// Maximum length of a client display name, in bytes.

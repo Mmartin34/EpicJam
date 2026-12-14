@@ -37,7 +37,7 @@ struct PulseDetector {
 }
 
 impl FrameSink for PulseDetector {
-    fn on_frame(&mut self, _seq: u32, samples: &[f32]) {
+    fn on_frame(&mut self, _seq: u32, samples: &[f32], _arrival_us: u64) {
         let mean = samples.iter().sum::<f32>() / samples.len() as f32;
         if !self.in_pulse && mean > DETECT_ON {
             self.in_pulse = true;

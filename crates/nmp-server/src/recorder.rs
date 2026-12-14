@@ -1,11 +1,11 @@
 //! Recording of the mix (MP3 or FLAC, mono or stereo), fully outside the real-time path.
 //!
 //! ```text
-//! engine tick ──(128/256 f32, wait-free push)──> rtrb ring (~4 s) ──> recorder thread
+//! engine tick ──(64/128 f32, wait-free push)──> rtrb ring (~4 s) ──> recorder thread
 //!                                                         └─ f32le ─> ffmpeg ─> .mp3 / .flac
 //! ```
 //!
-//! While recording, the engine only builds one extra mix (128 mono or 256 interleaved
+//! While recording, the engine only builds one extra mix (64 mono or 128 interleaved
 //! stereo samples) and copies it into a preallocated lock-free ring: no allocation,
 //! no lock, no I/O, nothing that can block. If the recorder ever falls 4 s behind
 //! (disk stall), the engine drops samples and counts them instead of waiting: the

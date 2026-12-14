@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Client jitter buffer capacity (frames): max reorder window.
-const JITTER_CAPACITY: usize = 64;
-/// Upper bound of the automatic jitter buffer (frames, ~21 ms).
-pub const AUTO_JITTER_MAX: u32 = 8;
+/// Client jitter buffer capacity (frames, ~170 ms): max reorder window.
+const JITTER_CAPACITY: usize = 128;
+/// Upper bound of the automatic jitter buffer (frames, 32 ms).
+pub const AUTO_JITTER_MAX: u32 = 24;
 /// No mix for this long ends the session (the server drops a silent client after 5 s
 /// by default, so it is gone by then).
 const LINK_LOST_AFTER: Duration = Duration::from_secs(10);
@@ -33,8 +33,11 @@ pub struct SessionStatus {
     pub rtt_ms: Option<f64>,
     pub jb_depth: u32,
     pub jb_target: u32,
-    /// Jitter buffer target adapts to underruns (the set target is then the minimum).
+    /// Jitter buffer target follows the late-arrival statistics (the set target is
+    /// then the minimum).
     pub jb_auto: bool,
+    /// Server clock vs the sound card's, as compensated (ppm).
+    pub drift_ppm: f64,
     /// The server sends a stereo mix.
     pub stereo: bool,
     pub jitter: JitterStats,
@@ -191,12 +194,18 @@ impl Session {
     }
 
     pub fn status(&self) -> SessionStatus {
-        let (jb_depth, jb_target, jb_auto, jitter) = self
+        let (jb_depth, jb_target, jb_auto, jitter, drift_ppm) = self
             .jitter
             .lock()
             .map(|jb| {
                 let auto = jb.adaptive().is_some();
-                (jb.depth(), jb.target_depth(), auto, jb.stats())
+                (
+                    jb.depth(),
+                    jb.target_depth(),
+                    auto,
+                    jb.stats(),
+                    jb.drift_ppm(),
+                )
             })
             .unwrap_or_default();
         let rtt_us = self.stats.rtt_us.load(Ordering::Relaxed);
@@ -211,6 +220,7 @@ impl Session {
             jb_depth,
             jb_target,
             jb_auto,
+            drift_ppm,
             stereo: self.stats.stereo.load(Ordering::Relaxed),
             jitter,
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),

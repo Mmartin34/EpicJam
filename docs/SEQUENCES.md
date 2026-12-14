@@ -51,7 +51,7 @@ E -> E : too many failures from this IP?
 E -> E : HMAC(stored key, nonce) == mac?
 alt proof accepted
   E -> E : session_key = HMAC(key, "session" || nonce)\nrandom token, client id\n(a reconnect replaces the user's old session)
-  E -->> C : Welcome(token, client id, 48 kHz, 128 samples)
+  E -->> C : Welcome(token, client id, 48 kHz, 64 samples)
   C -> C : same session_key derived locally
   note over C, E
     From now on every client -> server packet carries
@@ -73,12 +73,12 @@ deactivate C
 The only buffers on the path are the sound cards' and the two jitter buffers (§1).
 Nothing else queues a frame: the client encodes and sends **inside its input
 callback** (no thread hop), PCM16 has no codec delay, the engine handles packets as
-they arrive and mixes on an exact 2.67 ms clock (§4), and the receive thread hands
+they arrive and mixes on an exact 1.33 ms clock (§4), and the receive thread hands
 frames straight to the playback buffer.
 
 ```plantuml
 @startuml
-title One 128-sample frame from musician A to musician B (2.67 ms of audio)
+title One 64-sample frame from musician A to musician B (1.33 ms of audio)
 autonumber
 skinparam sequenceMessageAlign center
 participant "Client A\ninput callback\n(cpal, real-time)" as AIN
@@ -89,14 +89,14 @@ collections "Client B\njitter buffer" as BJB
 participant "Client B\noutput callback\n(cpal, real-time)" as BOUT
 
 activate AIN
-AIN -> AIN : 128 samples captured (+ resampling if the\ndevice is not at 48 kHz), input gain, meters
+AIN -> AIN : 64 samples captured (+ resampling if the\ndevice is not at 48 kHz), input gain, meters
 AIN -> AIN : encode PCM16 (or ADPCM + 2 redundant\ncopies on a bad uplink), seal with the tag\npreallocated buffers, no allocation
 AIN ->> E : Audio(token, seq, codec, payload, tag)\nDSCP EF, right from the callback
 deactivate AIN
 
 activate E
 E -> E : non-blocking socket polled every 200 µs\nuntil the tick deadline: check the tag
-E -> SJB : push(seq, frame)\n(reordered by sequence number)
+E -> SJB : push_at(seq, frame, arrival time)\n(reordered by sequence number, lag recorded)
 activate SJB
 deactivate SJB
 
@@ -114,15 +114,15 @@ E -> E : recording tap: push into lock-free ring\n(after the live mixes, never d
 deactivate E
 
 activate BRX
-BRX -> BJB : push(seq, frame)\n(or recover a lost one from the copies)
+BRX -> BJB : push_at(seq, frame, arrival time)\n(or recover a lost one from the copies)
 activate BJB
 deactivate BJB
 deactivate BRX
 
 activate BOUT
-BOUT -> BJB : every 128 samples: try_lock + pop
+BOUT -> BJB : every 64 samples: try_lock + pop_at
 activate BJB
-BJB --> BOUT : next frame (adaptive depth, latency\ntrimmed after bursts), or concealment
+BJB --> BOUT : next frame (statistical depth, drift\ncompensated by a tiny resampling), or concealment
 deactivate BJB
 BOUT -> BOUT : declick (64-sample ramp) if needed\n+ local monitor (lock-free ring from the input)\n+ local click ahead of time (optional, §9)
 BOUT -> BOUT : headphones
@@ -130,9 +130,9 @@ deactivate BOUT
 @enduml
 ```
 
-Where the time goes (48 kHz, 128-sample frames): input buffer 2.7 ms + uplink
-RTT/2 + server jitter buffer 1-2 frames + wait for the next tick 0-2.7 ms + downlink
-RTT/2 + client jitter buffer ~2 frames + output buffer 2.7 ms (§1). `nmp-client
+Where the time goes (48 kHz, 64-sample frames): input buffer 1.3-2.7 ms + uplink
+RTT/2 + server jitter buffer 1-3 frames + wait for the next tick 0-1.3 ms + downlink
+RTT/2 + client jitter buffer 2-3 frames + output buffer 1.3-2.7 ms (§1). `nmp-client
 probe` and the "Diagnose latency" button measure it stage by stage (§6).
 
 ## 3. Control on the same link: pings, link adaptation, GAIN, console, kick

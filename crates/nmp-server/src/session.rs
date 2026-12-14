@@ -3,10 +3,10 @@
 use crate::config::EngineConfig;
 use crate::control::{ClientSnapshot, ClientUpdate, DiagSnapshot};
 use crate::mixer::{pan_gains, split_gains, stereo_gains, Gains};
-use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE};
+use nmp_core::audio::{FRAMES_PER_SECOND, FRAME_DURATION_US, FRAME_SIZE};
 use nmp_core::auth::Key;
 use nmp_core::codec::{CodecError, CodecId};
-use nmp_core::diag::{LatencyReport, ServerDiag, NA};
+use nmp_core::diag::{ppm_to_wire, LatencyReport, ServerDiag, NA};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
@@ -20,10 +20,11 @@ use nmp_core::stats::JitterEstimator;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-/// Peak meter decay per frame (~ -20 dB/s at 375 frames/s).
-const PEAK_DECAY: f32 = 0.994;
+/// Peak meter decay per frame: -20 dB/s (`per_frame_factor(0.1)` at 750 frames/s,
+/// checked by a test).
+pub(crate) const PEAK_DECAY: f32 = 0.996_935;
 /// Smoothing of the diagnosis averages per frame (time constant ~0.5 s).
-const DIAG_SMOOTHING: f32 = 0.005;
+const DIAG_SMOOTHING: f32 = 2.0 / FRAMES_PER_SECOND as f32;
 /// Minimum spacing of uplink adapter reports: the client pings faster during a
 /// diagnosis, which must not speed up the adaptation.
 const ADAPT_EVERY: Duration = Duration::from_millis(REPORT_INTERVAL_MS - 50);
@@ -101,8 +102,9 @@ pub struct ClientSession {
     /// Running averages for the diagnosis (µs).
     tick_wait_us: f32,
     jb_us: f32,
-    /// Uplink counters when the client started its diagnosis.
+    /// Uplink counters and engine late ticks when the client started its diagnosis.
     diag_base: JitterStats,
+    diag_late_ticks: u64,
     /// Last diagnosis sent by the client, and when.
     report: Option<(LatencyReport, Instant)>,
 }
@@ -165,6 +167,7 @@ impl ClientSession {
             tick_wait_us: 0.0,
             jb_us: 0.0,
             diag_base: JitterStats::default(),
+            diag_late_ticks: 0,
             report: None,
         }
     }
@@ -182,7 +185,7 @@ impl ClientSession {
     ) -> Result<(), CodecError> {
         let frames = self.decoder.frames(codec, payload)?;
         let frame = self.decoder.decode(payload, 0)?;
-        self.jitter.push(seq, frame);
+        self.jitter.push_at(seq, frame, arrival_us);
         for age in 1..frames {
             let s = seq.wrapping_sub(age as u32);
             if self.jitter.needs(s) {
@@ -195,12 +198,13 @@ impl ClientSession {
         Ok(())
     }
 
-    /// Advances playout by one frame (called once per engine tick).
-    pub fn pull_frame(&mut self) {
+    /// Advances playout by one frame (called once per engine tick, at `tick_us`: the
+    /// clock of `on_audio`'s `arrival_us`).
+    pub fn pull_frame(&mut self, tick_us: u64) {
         // The newest frame waits `depth - 1` ticks before being played.
         let waiting = self.jitter.depth().saturating_sub(1) as f32 * FRAME_DURATION_US as f32;
         self.jb_us += (waiting - self.jb_us) * DIAG_SMOOTHING;
-        self.jitter.pop(&mut self.frame);
+        self.jitter.pop_at(&mut self.frame, tick_us);
         if self.split {
             let (l, r) = self
                 .frame
@@ -335,8 +339,9 @@ impl ClientSession {
     }
 
     /// Start of a client diagnosis: counters are reported relative to now.
-    pub fn diag_start(&mut self) {
+    pub fn diag_start(&mut self, late_ticks: u64) {
         self.diag_base = self.jitter.stats();
+        self.diag_late_ticks = late_ticks;
     }
 
     /// Average time this client's frames wait on the server before being mixed:
@@ -345,8 +350,9 @@ impl ClientSession {
         (self.tick_wait_us + self.jb_us) as u32
     }
 
-    /// Server figures for the client's diagnosis (`lan` = first-hop RTT avg/max).
-    pub fn server_diag(&self, lan: (u32, u32), mix_us: f32) -> ServerDiag {
+    /// Server figures for the client's diagnosis (`lan` = first-hop RTT avg/max,
+    /// `late_ticks` = the engine's counter).
+    pub fn server_diag(&self, lan: (u32, u32), mix_us: f32, late_ticks: u64) -> ServerDiag {
         let now = self.jitter.stats();
         let base = self.diag_base;
         let delta = |a: u64, b: u64| a.saturating_sub(b).min(NA as u64 - 1) as u32;
@@ -364,6 +370,8 @@ impl ClientSession {
             recovered: delta(now.recovered, base.recovered),
             up_mode: self.up_adapter.mode().to_wire() as u32,
             down_mode: self.down_mode.to_wire() as u32,
+            late_ticks: delta(late_ticks, self.diag_late_ticks),
+            drift_ppm: ppm_to_wire(self.jitter.drift_ppm()),
         }
     }
 
@@ -473,5 +481,16 @@ impl ClientSession {
                 age_s: at.elapsed().as_secs_f64(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_decay_matches_the_frame_rate() {
+        let expected = nmp_core::audio::per_frame_factor(0.1);
+        assert!((PEAK_DECAY - expected).abs() < 1e-5, "{expected}");
     }
 }

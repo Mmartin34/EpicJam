@@ -48,8 +48,11 @@ impl Declicker {
 
     pub fn new(channels: usize, fade: usize) -> Self {
         let channels = channels.max(1);
+        // Weight 1 on the first sample, exactly 0 on the last one of the ramp, so a
+        // ramp as long as the frame ends on the new signal.
+        let span = fade.saturating_sub(1).max(1) as f32;
         let ramp = (0..fade)
-            .map(|i| 0.5 * (1.0 + (std::f32::consts::PI * i as f32 / fade as f32).cos()))
+            .map(|i| 0.5 * (1.0 + (std::f32::consts::PI * i as f32 / span).cos()))
             .collect();
         Self {
             channels,

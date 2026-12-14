@@ -98,11 +98,11 @@ struct RunArgs {
     /// Audio device buffer in frames. Lower = less latency, more risk of glitches. 0 = driver default.
     #[arg(long, default_value_t = 128)]
     buffer: u32,
-    /// Client jitter buffer target in frames (1 frame = 2.67 ms). With the automatic
+    /// Client jitter buffer target in frames (1 frame = 1.33 ms). With the automatic
     /// mode (default), the minimum the buffer shrinks back to.
     #[arg(long, default_value_t = 2)]
     jitter_frames: u32,
-    /// Keep the jitter buffer fixed instead of growing it after underruns.
+    /// Keep the jitter buffer fixed instead of following the late-arrival statistics.
     #[arg(long)]
     no_auto_jitter: bool,
     /// Input gain in dB (-40..+24), the console's GAIN knob (track 1, or the only one).
@@ -123,9 +123,13 @@ struct RunArgs {
     /// Linear headphones level (mix + local monitor).
     #[arg(long, default_value_t = 1.0)]
     output_gain: f32,
-    /// Play the server metronome locally, ahead of time, so that your playing reaches
-    /// the server exactly on the beat (latency-compensated click).
+    /// Play the server metronome as is instead of the latency-compensated local click
+    /// (by default the click is played here, ahead of time, so that your playing
+    /// reaches the server exactly on the beat).
     #[arg(long)]
+    no_local_click: bool,
+    /// Accepted for compatibility: the local click is now the default.
+    #[arg(long, hide = true, conflicts_with = "no_local_click")]
     local_click: bool,
     /// Fine tuning of the local click in ms (positive = later, -100..100).
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
@@ -282,7 +286,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
     ));
     controls.set_output_gain(args.output_gain);
     let (local_click, click_offset_ms, mono_mix) =
-        (args.local_click, args.click_offset_ms, args.mono_mix);
+        (!args.no_local_click, args.click_offset_ms, args.mono_mix);
     let instruments = [0, 1].map(|t| args.instrument.get(t).copied().unwrap_or_default());
     let session = Session::start(
         conn,

@@ -29,12 +29,12 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_HTTP_BIND", default_value = "0.0.0.0:8080")]
     pub http_bind: SocketAddr,
 
-    /// Initial jitter-buffer target per client, in frames (1 frame = 2.67 ms).
+    /// Initial jitter-buffer target per client, in frames (1 frame = 1.33 ms).
     #[arg(long, env = "NMP_JITTER_FRAMES", default_value_t = 2)]
     pub jitter_frames: u32,
 
-    /// Keep each client's jitter buffer fixed instead of adapting it (by default it
-    /// grows after an underrun and shrinks, down to 1 frame, when the link allows).
+    /// Keep each client's jitter buffer fixed instead of adapting it (by default its
+    /// depth follows the late-arrival statistics of the last 15-30 s, down to 1 frame).
     #[arg(long, env = "NMP_JITTER_FIXED")]
     pub jitter_fixed: bool,
 
@@ -221,8 +221,8 @@ impl ServerArgs {
     }
 }
 
-/// Upper bound of adaptive server jitter buffers (frames, ~21 ms).
-pub const AUTO_JITTER_MAX: u32 = 8;
+/// Upper bound of adaptive server jitter buffers (frames, 32 ms).
+pub const AUTO_JITTER_MAX: u32 = 24;
 
 /// Runtime configuration of the audio engine (independent of the CLI, easy to build in tests).
 #[derive(Debug, Clone)]
@@ -254,7 +254,7 @@ impl Default for EngineConfig {
         Self {
             bind: default_audio_bind(),
             jitter_target: 2,
-            jitter_capacity: 64,
+            jitter_capacity: 128,
             jitter_auto: true,
             adaptive_codec: true,
             max_clients: 16,

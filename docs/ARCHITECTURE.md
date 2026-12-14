@@ -15,20 +15,23 @@ tightly becomes very hard. Light in fibre alone costs ~1 ms per 100 km (one way)
 real routes are longer than straight lines. So the software must add as little as
 possible on top of the network.
 
-Latency budget of the current prototype (48 kHz, 128-sample frames = 2.67 ms):
+Latency budget (48 kHz, 64-sample frames = 1.33 ms):
 
 | Stage                                  | Typical        | Notes                                    |
 |----------------------------------------|----------------|------------------------------------------|
-| Sound card input buffer                | 2.7 ms         | `--buffer 128`                           |
+| Sound card input buffer                | 1.3–2.7 ms     | `--buffer 64` / `128`                    |
+| Frame packing                          | 0              | device block >= 64 samples               |
 | Uplink (client -> server)              | RTT / 2        | the ISP, out of our control              |
-| Server jitter buffer                   | 1–2 × 2.7 ms   | adaptive from `NMP_JITTER_FRAMES`, per client |
-| Server tick alignment                  | 0–2.7 ms       | waiting for the next mix tick            |
+| Server jitter buffer                   | 1–3 × 1.3 ms   | statistical, per client (§6)             |
+| Server tick alignment                  | 0–1.3 ms       | waiting for the next mix tick            |
 | Downlink (server -> client)            | RTT / 2        |                                          |
-| Client jitter buffer                   | 2 × 2.7 ms     | `--jitter-frames` (minimum, adaptive)    |
-| Sound card output buffer               | 2.7 ms         | + driver safety margin                   |
-| **Total**                              | **≈ 14–17 ms + RTT** |                                    |
+| Client jitter buffer                   | 2–3 × 1.3 ms   | statistical, `--jitter-frames` = minimum |
+| Sound card output buffer               | 1.3–2.7 ms     | + driver safety margin                   |
+| **Total**                              | **≈ 8–14 ms + RTT** |                                     |
 
-With a 15 ms RTT to a well-placed server this is ~32 ms mouth-to-ear: playable.
+With a 15 ms RTT to a well-placed server this is ~25 ms mouth-to-ear: playable.
+On a clean wired link the jitter buffers stay at 2-3 frames; they only grow when
+glitches would otherwise be frequent (§6).
 Takeaway: **server location and wired connections matter more than any code
 optimisation**. Host the server roughly in the middle of the musicians (latency-wise).
 
@@ -87,7 +90,7 @@ a helper thread so the window stays responsive.
 The server never lets anything slow touch the audio path.
 
 * **Audio plane** — `engine.rs`: one dedicated OS thread, no async runtime. Every
-  2.67 ms tick it polls the UDP socket, pulls one frame per client from its jitter
+  1.33 ms tick it polls the UDP socket, pulls one frame per client from its jitter
   buffer, mixes and sends. No locks, no allocation per packet, no blocking calls.
 * **Control plane** — `web.rs`: tokio/axum. It talks to the engine only through
   `control.rs`:
@@ -119,7 +122,7 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
-Protocol version 6. Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
+Protocol version 7 (64-sample frames). Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
 [one audio frame](SEQUENCES.md#2-one-audio-frame-mouth-to-ear-no-added-latency),
 [pings, link adaptation and GAIN](SEQUENCES.md#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick).
 
@@ -174,20 +177,33 @@ buffering, for no gain with a native client and a public server.
 * **QoS**: audio sockets mark their packets **DSCP EF** (expedited forwarding).
   Routers and Wi-Fi access points that honour it (WMM voice queue) send them first.
 * **Jitter**: absorbed by a jitter buffer on each side (`nmp-core/src/jitter.rs`),
-  indexed by sequence number (handles reordering). Target depth is tunable per client
-  from the web panel: a fibre user may run at 1 frame, a Wi-Fi user needs more. Both
-  sides are **adaptive** by default: +1 frame per underrun (max 8), -1 frame after
-  30 s without underrun, but only if the buffer always kept a spare frame during
-  that window (so a link that needs its depth is never "tested" with a dropout). The
-  server goes down to 1 frame, the client to the user's minimum.
-* **Latency trimming**: after a burst, late packets arriving together leave the queue
-  deeper than its target, forever (sender and receiver run at the same rate). If the
-  depth stays above target for 1 s, the oldest frame is dropped: one 2.7 ms skip and
-  the latency is back to target, instead of up to +5 ms per side until the next
-  overrun.
+  indexed by sequence number (handles reordering). Each arrival is stamped with its
+  *lag* (frames the consumer has taken minus the frame's sequence number); playout
+  plays frame `seq` at pop `seq + K`, and `K` only changes by the buffer's own
+  decisions, so the mechanisms below are independent.
+* **Statistical depth** (adaptive mode, default on both sides, like Jamulus' auto
+  buffer): for every candidate depth the buffer counts the *glitches* the arrivals of
+  the last 15–30 s would have caused there (a run of consecutive late frames is one
+  glitch: a 12 ms stall is one event, not 9 lost frames) and uses the smallest depth
+  with at most 1 glitch in that window, between 1 frame (server) or the user's minimum
+  (client) and 24 frames (32 ms). An isolated spike is concealed instead of adding
+  latency; repeated spikes raise the depth at once; when they stop, the depth comes
+  back within the window. During the first 2 s the configured target is a floor.
+  The former rule (+1 frame per underrun, -1 after 30 s without any) ratcheted up to
+  6–7 frames (15 ms) on a clean wired link with clock drift and rare spikes.
+* **No re-priming on an isolated underrun**: a frame missing at its turn is concealed
+  and playout keeps its schedule (the late packet is dropped): one late packet costs
+  one concealed frame, not latency. Playout only *holds* (+1 frame) when the
+  statistics ask for more depth, i.e. when a glitch happens anyway. A one-frame slip
+  (two consecutive frames just late, nothing buffered) is caught up by playing the
+  late frame; a stream late for 50 ms (longer path) is re-primed.
+* **Latency trimming / overrun**: when the alignment exceeds the target for 1 s (and
+  every arrival of that second had a spare frame), one 1.33 ms frame is skipped; far
+  above it (shorter path, burst), the excess is dropped at once.
 * **Loss**: missing frames are concealed by replaying the last frame alternately
-  time-reversed and forward (so the waveform never jumps) with a smooth -6 dB/frame
-  fade, then playout continues. Late packets are discarded.
+  time-reversed and forward (so the waveform never jumps) with a smooth fade
+  (-6 dB per 2.67 ms), then playout continues. Late packets are discarded; frames
+  missing at the head of the stream are counted lost when the next one arrives.
 * **Declicking**: any other discontinuity (resuming after concealment, dropped or
   trimmed frames, resync, client lock miss) is smoothed by a 64-sample (~1.3 ms)
   raised-cosine ramp (`dsp::Declicker`), which removes the "poc" heard on loss. It
@@ -195,7 +211,7 @@ buffering, for no gain with a native client and a public server.
 * **Adaptive link** (`nmp_core::link`): on a congested or lossy link (Wi-Fi,
   saturated uplink) a direction switches from PCM16 to **IMA ADPCM + 2 redundant
   copies**: every packet carries its frame plus ADPCM copies of the 2 previous ones,
-  at the same packet rate and ~0.8x the PCM16 bytes. ADPCM has zero algorithmic
+  at the same packet rate and ~0.85x the PCM16 bytes. ADPCM has zero algorithmic
   delay and each frame is self-contained. The receiver rebuilds a lost frame from
   the next packet (`JitterBuffer::recover`, counted as `recovered`) if it arrives
   before its playout time: no added buffering, so a 2-frame buffer recovers isolated
@@ -221,13 +237,18 @@ into stages, both directions, with plain-language findings (`nmp_core::diag`):
 | Stage | Measured by |
 |-------|-------------|
 | Sound card input / output | cpal callback timestamps (driver-reported), else the buffer size |
+| Frame packing | wait for the rest of a 64-sample frame when the device block is smaller |
 | Client send | encode + sign + `send` time of each frame |
 | Musician's link (Ethernet/Wi-Fi) | ICMP RTT / 2 to the client's first router (`nmp-netprobe`) |
 | Internet up / down | min RTT / 2 + the queuing of that direction − both local links |
 | Server's link | ICMP RTT / 2 to the server's first router (helper thread, never the engine) |
 | Server jitter buffer + tick | average frame residency + wait for the next tick |
-| Server mix | average tick time |
+| Server mix | average tick time; findings for late engine ticks during the measure |
 | Client jitter buffer | sampled depth |
+
+The report also carries the clock drift compensated in each direction (ppm, see
+below) and the engine ticks that ran late during the measure (each one is a glitch
+for everybody: overloaded host, no real-time priority, VM timers).
 
 One-way delays cannot be measured without synchronised clocks, but their
 **variation** can: each `Pong` carries the server clock, and the excess of each
@@ -241,9 +262,17 @@ The client sends the complete report to the server (`DiagResult`), and the web p
 shows the last one per musician; the analysis is built while serializing the
 snapshot, on the web side, never on the engine thread.
 
-* **Clock drift**: each sound card runs at its own rate (±100 ppm ≈ one frame every
-  ~30 s). The server clock is the master; jitter buffers re-prime on underrun and
-  discard frames on overrun. This is crude but bounded; see roadmap (resampling).
+* **Clock drift compensation**: each sound card runs at its own rate (±100 ppm ≈ one
+  1.33 ms frame every ~13 s). The server clock is the master. Each jitter buffer runs
+  a slow PI loop (time constant ~15 s) that keeps the average lag of the arrivals
+  constant by consuming slightly more or fewer frames per output frame through a
+  `resample::DriftResampler` (4-point cubic, ±1000 ppm max, 2 samples = 0.04 ms of
+  delay, at most -0.5 dB at 10 kHz at the worst fractional position, which sweeps
+  over tens of seconds). The lag gets its sub-frame part from the arrival and pop
+  times (`push_at` / `pop_at`) and the resampler's exact read position: without
+  it a clean link shows no drift until a whole frame slips. Simulated: ±100 ppm is
+  measured within 1 ppm and causes no slip; it used to cost one skipped or
+  concealed frame every 13–27 s per direction. The GUI shows it ("drift ±N ppm").
 
 Practical advice for musicians: **Ethernet, not Wi-Fi** (Wi-Fi adds several ms of
 jitter), close uploads/streaming (bufferbloat), use an audio interface.
@@ -267,23 +296,24 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   callbacks by `nmp_core::resample`: polyphase windowed sinc (48 taps, Blackman,
   256 phases), flat within 0.2 dB to 16 kHz, aliasing < -70 dB, **0.5 ms** of delay,
   allocation-free, generic over the channel count. (A cubic interpolator saved
-  0.45 ms but audibly dulled and aliased the sequence.) The same converter is the
-  building block for future drift compensation.
+  0.45 ms but audibly dulled and aliased the sequence.) Drift compensation uses a
+  cubic on purpose: its ratio stays within ±0.1 %, where the cubic's loss is small
+  and slowly varying, and it sits on every frame's path where 0.5 ms would count.
 
 ## 7. Codec: PCM, ADPCM on bad links, Opus later
 
 | Codec           | Algorithmic delay | Bitrate             | CPU        |
 |-----------------|-------------------|---------------------|------------|
-| PCM16 (uplink, mono) | 0            | ~0.9 Mbit/s w/ headers | negligible |
-| PCM16 stereo (return mix) | 0       | ~1.6 Mbit/s w/ headers | negligible |
-| IMA ADPCM + 2 copies (bad links, codecs 3/4) | 0 | ~0.75 Mbit/s mono, ~1.3 Mbit/s stereo w/ headers | negligible |
+| PCM16 (uplink, mono) | 0            | ~1.1 Mbit/s w/ headers | negligible |
+| PCM16 stereo (return mix) | 0       | ~1.8 Mbit/s w/ headers (mono: ~1.0) | negligible |
+| IMA ADPCM + 2 copies (bad links, codecs 3/4) | 0 | ~0.9 Mbit/s mono, ~1.5 Mbit/s stereo w/ headers | negligible |
 | Opus CELT 2.5 ms| +2.5 ms look-ahead| 64–128 kbit/s       | low        |
 
 PCM16 is the right start: zero delay, bit-exact (tests and latency probe rely on it),
 fine on fibre/cable. ADPCM (4 bits/sample) is the degraded mode of the adaptive link
 (§6): it trades some hiss for bytes, which pay for loss recovery. For ADSL or 4G
 uplinks, Opus becomes the better trade-off (it needs 120-sample frames or Opus
-Custom for our 128-sample frames). Codecs sit behind the `AudioEncoder` /
+Custom for our 64-sample frames). Codecs sit behind the `AudioEncoder` /
 `AudioDecoder` traits (with optional redundant frames per payload) and every packet
 carries a codec id; all decoders are zero-sized, so switching codec never allocates
 on the audio thread.
@@ -343,7 +373,7 @@ on the audio thread.
   Replaced sequences are freed by a "garbage" thread, never on the audio thread.
 * **Recording** (`recorder.rs`): while active, the engine builds one extra mix per
   tick — every musician (not N−1), plus the sources selected with the R buttons
-  (sequence, sequence click, metronome) — and pushes its 128 mono or 256 stereo
+  (sequence, sequence click, metronome) — and pushes its 64 mono or 128 stereo
   samples into a preallocated lock-free SPSC ring (4 s). A recorder thread pipes the
   raw float samples to an ffmpeg process (MP3 320 kbps or FLAC 24-bit, stereo or mono,
   chosen on the panel). No lock, allocation or I/O on the audio path; if
@@ -365,8 +395,8 @@ reaches the server `uplink` later, so at the server each musician is offset by t
 own RTT. Players naturally lock onto what they hear, which mostly hides this for
 similar RTTs.
 
-**Latency-compensated local click** ("Local click → Ahead of time" in the client,
-`--local-click`): the client plays the metronome itself, early by exactly the time
+**Latency-compensated local click** ("Local click → Ahead of time" in the client, **on
+by default**; `--no-local-click` in the CLI): the client plays the metronome itself, early by exactly the time
 its sound needs to reach the server's mix, so that the musician's playing lands on
 the server's beat whatever their distance.
 
@@ -528,11 +558,11 @@ it is for visual cues, not for sync.
    metronome, web panel, latency probe, Docker, CI, desktop client GUI, ASIO,
    device sample-rate conversion, "dark bento" UIs with a console-style mixer.
 2. **Field tests** — measure with `nmp-client probe` and real musicians; tune buffers;
-   ✅ adaptive jitter buffers and latency trimming on both sides; drift compensation
-   by adjusting the resampler ratio from the jitter-buffer depth.
-3. **Audio quality** — adaptive resampling for drift (no frame skips), Opus codec,
+   ✅ statistical jitter buffers (Jamulus-like), latency trimming and clock drift
+   compensation on both sides.
+3. **Audio quality** — ✅ adaptive resampling for drift (no frame skips), Opus codec,
    ✅ stereo (return mix and uplink), per-listener personal mixes (each musician sets
-   their own balance). Lower latency option: 64-sample frames (1.33 ms) at 48 kHz.
+   their own balance). ✅ 64-sample frames (1.33 ms) at 48 kHz.
    (Lowering the sample rate would not help: buffers are sized in samples, devices
    run at 44.1/48 kHz, and quality would suffer.)
 4. **Timing** — ✅ latency-compensated local metronome; ✅ server-side recording (MP3/FLAC),

@@ -15,7 +15,7 @@ services:
     environment:
       NMP_AUDIO_BIND: "0.0.0.0:7400"
       NMP_HTTP_BIND: "0.0.0.0:8080"
-      # Starting jitter buffer per musician (frames of 2.67 ms); it then adapts
+      # Starting jitter buffer per musician (frames of 1.33 ms); it then adapts
       # (NMP_JITTER_FIXED=true to keep it fixed).
       NMP_JITTER_FRAMES: "2"
       NMP_MAX_CLIENTS: "16"

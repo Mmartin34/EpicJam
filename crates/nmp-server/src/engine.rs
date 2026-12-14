@@ -4,7 +4,7 @@
 //! runs this loop, clocked by the server's monotonic clock:
 //!
 //! ```text
-//! every 2.67 ms (one frame):
+//! every 1.33 ms (one 64-sample frame):
 //!   1. poll & dispatch datagrams until the tick deadline
 //!   2. apply pending control commands (non-blocking)
 //!   3. pull one frame per client from its jitter buffer
@@ -30,9 +30,11 @@ use crate::lanprobe::LanProbe;
 use crate::mixer::Mixer;
 use crate::recorder::RecordTap;
 use crate::sequence::SequencePlayer;
-use crate::session::{ClientSession, PingFields};
+use crate::session::{ClientSession, PingFields, PEAK_DECAY};
 use crate::users::AudioKeys;
-use nmp_core::audio::{frames_to_duration, FRAME_DURATION_MS, FRAME_SIZE, SAMPLE_RATE};
+use nmp_core::audio::{
+    frames_for_ms, frames_to_duration, FRAME_DURATION_MS, FRAME_SIZE, SAMPLE_RATE,
+};
 use nmp_core::auth::{self, NONCE_LEN};
 use nmp_core::diag::{LatencyReport, ServerDiag};
 use nmp_core::dsp::{peak, to_dbfs};
@@ -54,14 +56,16 @@ use tracing::{debug, info, warn};
 /// Receive polling period. Packets are only consumed at tick time, so polling does
 /// not add audio latency; it only quantizes arrival timestamps (jitter stats).
 /// Chosen over blocking `recv` + `SO_RCVTIMEO`, whose granularity on Windows is far
-/// coarser than a 2.67 ms frame. `thread::sleep` uses high-resolution timers.
+/// coarser than a 1.33 ms frame. `thread::sleep` uses high-resolution timers.
 const POLL_INTERVAL: Duration = Duration::from_micros(200);
 /// Housekeeping (timeouts, snapshots) runs every N ticks (~27 ms).
-const HOUSEKEEPING_EVERY: u64 = 10;
-/// If the loop falls this many frames behind (e.g. process suspended), re-anchor the clock.
-const MAX_BEHIND_FRAMES: u64 = 8;
-/// Meter decay per tick (~ -20 dB/s at 375 ticks/s), like the per-client meters.
-const PEAK_DECAY: f32 = 0.994;
+const HOUSEKEEPING_EVERY: u64 = frames_for_ms(27);
+/// If the loop falls this many frames behind (~21 ms, e.g. process suspended),
+/// re-anchor the clock.
+const MAX_BEHIND_FRAMES: u64 = frames_for_ms(21);
+/// A tick that starts more than this many frames (2.67 ms) after its deadline is
+/// counted late: by then the clients' jitter buffers may have run dry.
+const LATE_TICK_FRAMES: u64 = frames_for_ms(3);
 /// Housekeeping rounds between two `ClickInfo` to local-click clients (~210 ms): often
 /// enough to follow tempo changes, negligible traffic (24 bytes).
 const CLICK_INFO_EVERY: u64 = 8;
@@ -278,7 +282,7 @@ impl Engine {
             self.receive_until(deadline);
 
             let now = Instant::now();
-            if now > deadline + frames_to_duration(1) {
+            if now > deadline + frames_to_duration(LATE_TICK_FRAMES) {
                 self.late_ticks += 1;
             }
             if now > deadline + frames_to_duration(MAX_BEHIND_FRAMES) {
@@ -421,11 +425,12 @@ impl Engine {
                 self.send_to(&pong, from);
             }
             Packet::DiagRequest { start: true, .. } => {
-                s.diag_start();
+                s.diag_start(self.late_ticks);
                 self.lan_probe.request(from.ip());
             }
             Packet::DiagRequest { start: false, .. } => {
-                let diag = s.server_diag(self.lan_probe.result(), self.mix_time_us);
+                let diag =
+                    s.server_diag(self.lan_probe.result(), self.mix_time_us, self.late_ticks);
                 let mut report = std::mem::take(&mut self.diag_buf);
                 report.clear();
                 diag.encode(&mut report);
@@ -716,8 +721,9 @@ impl Engine {
     fn mix_and_send(&mut self) {
         let t0 = Instant::now();
         let measuring = self.soundcheck_frames > 0;
+        let tick_us = self.next_tick_us;
         for s in &mut self.sessions {
-            s.pull_frame();
+            s.pull_frame(tick_us);
             if measuring {
                 s.measure_soundcheck();
             }

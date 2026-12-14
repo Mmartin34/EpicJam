@@ -79,6 +79,11 @@ wire_struct! {
         /// `LinkMode` wire values in use (see `crate::link`).
         pub up_mode,
         pub down_mode,
+        /// Engine ticks that ran late during the diagnosis (each one is a glitch for
+        /// everybody).
+        pub late_ticks,
+        /// Uplink clock drift compensated by the server jitter buffer ([`ppm_to_wire`]).
+        pub drift_ppm,
     }
 }
 
@@ -91,6 +96,9 @@ wire_struct! {
         pub resampling,
         /// Sound card input: driver-reported capture latency, or the buffer duration.
         pub input_us,
+        /// Extra wait of the first sample of a network frame when the device block is
+        /// smaller than a frame (the frame leaves when complete).
+        pub pack_us,
         /// Sound card output: driver-reported playback latency, or the buffer duration.
         pub output_us,
         /// Average time to encode, sign and send one frame.
@@ -117,7 +125,20 @@ wire_struct! {
         pub late,
         pub underruns,
         pub recovered,
+        /// Downlink clock drift compensated by the client jitter buffer ([`ppm_to_wire`]).
+        pub drift_ppm,
     }
+}
+
+/// Wire value of a signed drift in ppm (0.01 ppm steps; never [`NA`]).
+pub fn ppm_to_wire(ppm: f64) -> u32 {
+    let v = (ppm * 100.0).round() as i64 + (1i64 << 31);
+    v.clamp(0, NA as i64 - 1) as u32
+}
+
+/// Drift in ppm from its wire value (`None` for [`NA`]).
+pub fn ppm_from_wire(v: u32) -> Option<f64> {
+    known(v).map(|v| (v as i64 - (1i64 << 31)) as f64 / 100.0)
 }
 
 /// Complete result of one diagnosis.
@@ -181,6 +202,9 @@ pub struct Analysis {
     /// from a copy), in percent of the frames.
     pub up_loss_pct: f64,
     pub down_loss_pct: f64,
+    /// Clock drift compensated per direction (ppm, sender vs receiver), if known.
+    pub up_drift_ppm: Option<f64>,
+    pub down_drift_ppm: Option<f64>,
 }
 
 /// Sound card delay (one way) above which buffers are worth reducing.
@@ -196,10 +220,12 @@ const DISTANCE_WARN_US: u32 = 30_000;
 /// Jitter buffer delay that shows a jittery direction.
 const JB_WARN_US: u32 = 8_000;
 const LOSS_WARN_PCT: f64 = 0.5;
-/// Server mix time that leaves too little margin in a 2.67 ms tick.
+/// Server mix time that leaves too little margin in a 1.33 ms tick.
 const MIX_WARN_US: u32 = 1_000;
-/// Input device delay of more than 2 frames: packets leave in bursts.
-const BURST_INPUT_US: u32 = 2 * crate::audio::FRAME_DURATION_US as u32;
+/// Clock drift (ppm) worth mentioning: sound card clocks are normally within ±100 ppm.
+const DRIFT_WARN_PPM: f64 = 300.0;
+/// Input device delay that reveals large device blocks: packets leave in bursts.
+const BURST_INPUT_US: u32 = 5_000;
 
 fn known(v: u32) -> Option<u32> {
     (v != NA).then_some(v)
@@ -237,6 +263,7 @@ impl LatencyReport {
         };
         let stages = vec![
             stage("Sound card input", Path::Up, known(c.input_us)),
+            stage("Frame packing", Path::Up, known(c.pack_us)),
             stage("Client send", Path::Up, known(c.send_us)),
             stage("Musician's link (Ethernet/Wi-Fi)", Path::Up, lan_c),
             stage("Internet uplink", Path::Up, internet(c.up_queue_avg_us)),
@@ -365,7 +392,7 @@ impl LatencyReport {
             let bursty = known(c.input_us).is_some_and(|v| v > BURST_INPUT_US);
             let cause = if bursty {
                 "the sound card delivers audio in large blocks, sent in bursts (WASAPI \
-                 shared mode: 10 ms); a low-latency driver with a 128-sample buffer fixes it"
+                 shared mode: 10 ms); a low-latency driver with a 64-128-sample buffer fixes it"
             } else {
                 "the uplink is jittery or lossy"
             };
@@ -406,6 +433,29 @@ impl LatencyReport {
                 ),
             );
         }
+        if let Some(late) = known(s.late_ticks).filter(|&v| v > 0) {
+            n.flag(
+                &["Server mix"],
+                format!(
+                    "The server engine ran late {late} time(s) during the measure (a glitch for \
+                     everyone each time): give it real-time priority (rtprio) and a host that \
+                     is not overloaded; a VM or Docker Desktop adds timer jitter."
+                ),
+            );
+        }
+        let up_drift_ppm = ppm_from_wire(s.drift_ppm);
+        let down_drift_ppm = ppm_from_wire(c.drift_ppm);
+        for (ppm, who) in [
+            (up_drift_ppm, "musician's sound card"),
+            (down_drift_ppm, "server"),
+        ] {
+            if let Some(p) = ppm.filter(|p| p.abs() > DRIFT_WARN_PPM) {
+                n.findings.push(format!(
+                    "The {who} clock is off by {p:+.0} ppm (compensated). Check the sound \
+                     card sample rate and clock source."
+                ));
+            }
+        }
         if n.findings.is_empty() {
             n.findings
                 .push("No obvious bottleneck: latency comes from distance and buffers.".to_owned());
@@ -419,6 +469,8 @@ impl LatencyReport {
             down_codec: known(s.down_mode).map_or("?", codec),
             up_loss_pct,
             down_loss_pct,
+            up_drift_ppm,
+            down_drift_ppm,
         }
     }
 }
@@ -457,6 +509,7 @@ mod tests {
                 low_latency_host: 1,
                 resampling: 0,
                 input_us: 2_700,
+                pack_us: 0,
                 output_us: 2_700,
                 send_us: 30,
                 lan_rtt_avg_us: 400,
@@ -475,6 +528,7 @@ mod tests {
                 late: 0,
                 underruns: 0,
                 recovered: 0,
+                drift_ppm: ppm_to_wire(-12.5),
             },
             server: ServerDiag {
                 lan_rtt_avg_us: NA,
@@ -490,6 +544,8 @@ mod tests {
                 recovered: 0,
                 up_mode: 0,
                 down_mode: 0,
+                late_ticks: 0,
+                drift_ppm: ppm_to_wire(40.0),
             },
         }
     }
@@ -517,6 +573,10 @@ mod tests {
         // 20 ms / 2 + 0.3 ms queuing - 0.2 ms of musician's link.
         assert_eq!(up.us, Some(10_100));
         assert_eq!(a.up_codec, "PCM");
+        assert_eq!(
+            (a.up_drift_ppm, a.down_drift_ppm),
+            (Some(40.0), Some(-12.5))
+        );
         assert!(a.total_us > 25_000 && a.total_us < 40_000, "{}", a.total_us);
     }
 
@@ -537,6 +597,19 @@ mod tests {
         assert!(a.findings.iter().any(|f| f.contains("upload")));
         assert!(a.up_loss_pct > 2.0);
         assert_eq!(a.up_codec, "ADPCM+2");
+    }
+
+    #[test]
+    fn late_server_ticks_and_frame_packing_are_reported() {
+        let mut r = healthy();
+        r.server.late_ticks = 3;
+        r.client.pack_us = 1_333;
+        let a = r.analyze();
+        assert!(a.findings.iter().any(|f| f.contains("ran late 3 time")));
+        let pack = a.stages.iter().find(|s| s.name == "Frame packing").unwrap();
+        assert_eq!(pack.us, Some(1_333));
+        assert_eq!(ppm_from_wire(NA), None);
+        assert_eq!(ppm_from_wire(ppm_to_wire(-0.01)), Some(-0.01));
     }
 
     #[test]

@@ -14,8 +14,8 @@
 use crate::audio::{is_low_latency_host, AudioControls, StreamInfo};
 use crate::net::{now_us, NetStats, PacketSender, PongSample};
 use anyhow::{bail, Result};
-use nmp_core::audio::{FRAME_DURATION_US, SAMPLE_RATE};
-use nmp_core::diag::{ClientDiag, LatencyReport, Path, NA};
+use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
+use nmp_core::diag::{ppm_to_wire, ClientDiag, LatencyReport, Path, NA};
 use nmp_core::jitter::JitterBuffer;
 use nmp_core::protocol::{gain_to_wire, Packet};
 use nmp_netprobe::FirstHop;
@@ -100,6 +100,16 @@ fn block_us(block: u32, rate: u32) -> u32 {
     }
 }
 
+/// Wait of the first sample of a network frame for the rest of it, when the device
+/// delivers smaller blocks than a frame (µs); [`NA`] if the block is unknown.
+fn pack_us(block: u32, rate: u32) -> u32 {
+    if block == 0 || rate == 0 {
+        return NA;
+    }
+    let block_48k = block as u64 * SAMPLE_RATE as u64 / rate as u64;
+    (FRAME_SIZE as u64).saturating_sub(block_48k) as u32 * 1_000_000 / SAMPLE_RATE
+}
+
 /// Runs the diagnosis (blocks for about [`DURATION`] + 1 s).
 pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
     let token = h.sender.token;
@@ -176,7 +186,11 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         }
         _ => (NA, NA),
     };
-    let now = h.jitter.lock().map(|jb| jb.stats()).unwrap_or_default();
+    let (now, drift_ppm) = h
+        .jitter
+        .lock()
+        .map(|jb| (jb.stats(), ppm_to_wire(jb.drift_ppm())))
+        .unwrap_or((Default::default(), NA));
     let delta = |a: u64, b: u64| a.saturating_sub(b).min(NA as u64 - 1) as u32;
     let (in_block, out_block) = h.controls.device_blocks();
     let (in_lat, out_lat) = h.controls.device_latencies();
@@ -202,6 +216,7 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         low_latency_host: info.is_some_and(|i| is_low_latency_host(&i.host)) as u32,
         resampling: info.is_some_and(StreamInfo::resampling) as u32,
         input_us: device(in_lat, in_block, in_rate),
+        pack_us: pack_us(in_block, in_rate),
         output_us: device(out_lat, out_block, out_rate),
         send_us: h.stats.send_us.load(Ordering::Relaxed),
         lan_rtt_avg_us: lan_avg,
@@ -220,6 +235,7 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         late: delta(now.late, base.late),
         underruns: delta(now.underruns, base.underruns),
         recovered: delta(now.recovered, base.recovered),
+        drift_ppm,
     };
     let report = LatencyReport { client, server };
     let mut bytes = Vec::with_capacity(LatencyReport::WIRE_LEN);
@@ -259,6 +275,17 @@ pub fn print(report: &LatencyReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_packing_waits_only_for_blocks_smaller_than_a_frame() {
+        assert_eq!(pack_us(FRAME_SIZE as u32, SAMPLE_RATE), 0);
+        assert_eq!(pack_us(2 * FRAME_SIZE as u32, SAMPLE_RATE), 0);
+        assert_eq!(
+            pack_us(FRAME_SIZE as u32 / 2, SAMPLE_RATE),
+            FRAME_DURATION_US as u32 / 2
+        );
+        assert_eq!(pack_us(0, SAMPLE_RATE), NA);
+    }
 
     #[test]
     fn queuing_is_split_per_direction_whatever_the_clock_offset() {

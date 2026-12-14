@@ -37,10 +37,11 @@ milliseconds**. Beyond ~30 ms mouth-to-ear, a band can no longer keep a tempo.
 Video-call tools add 100-300 ms; EpicJam is built from the ground up for the opposite
 goal: **add as little as possible on top of the network itself**.
 
-* **Low latency by design**: raw PCM over UDP (zero codec delay), 2.67 ms frames,
-  adaptive jitter buffers that shrink back as soon as the link allows, real-time
-  thread priority and DSCP "expedited forwarding" packet marking. Measured on the
-  server: **~4 ms** from a musician's packet to the others' mix.
+* **Low latency by design**: raw PCM over UDP (zero codec delay), 1.33 ms frames,
+  statistical jitter buffers (sized from the late arrivals of the last 15-30 s, like
+  Jamulus' auto mode) with clock drift compensation, real-time thread priority and
+  DSCP "expedited forwarding" packet marking. Measured on the server: **~2.6 ms**
+  from a musician's packet to the others' mix (localhost, median).
 * **One central mix**: each musician receives a personal **N−1** mix (everyone but
   themself, who they hear locally without delay), in **stereo**, with pan, mute and
   levels set from a mixing console in the browser.
@@ -61,7 +62,7 @@ a server exposed to the internet and handling live audio needs.
 
 | | What it brings to EpicJam |
 |---|---|
-| **No garbage collector** | No pauses, ever. The audio engine runs a fixed 2.67 ms tick with no allocation, lock or system call on the hot path: memory is preallocated and reused. |
+| **No garbage collector** | No pauses, ever. The audio engine runs a fixed 1.33 ms tick with no allocation, lock or system call on the hot path: memory is preallocated and reused. |
 | **Fearless concurrency** | The real-time engine, the web panel (async tokio/axum), the recorder and the decoder threads share data only through lock-free rings and message channels; the compiler rejects data races. |
 | **Memory safety** | Every network packet is parsed by bounds-checked, zero-copy code: no buffer overflows on an internet-facing UDP port. |
 | **Zero-cost abstractions** | Codecs, frame sinks and audio backends sit behind traits; the mixer and resampler compile to tight loops (mix of 16 musicians: a few µs per frame). |
@@ -72,7 +73,7 @@ a server exposed to the internet and handling live audio needs.
 ## Features
 
 **Audio**
-* 48 kHz, 128-sample frames (2.67 ms), 16-bit PCM: no compression delay.
+* 48 kHz, 64-sample frames (1.33 ms), 16-bit PCM: no compression delay.
 * Adaptive link: a congested or lossy direction (Wi-Fi, saturated upload) switches
   to ADPCM with redundant copies of the previous frames, still with no codec delay,
   so isolated lost packets are rebuilt instead of concealed; back to PCM when clean.
@@ -88,7 +89,9 @@ a server exposed to the internet and handling live audio needs.
   inputs. Gain only: no added latency.
 * **Instrument** per track, chosen in the client (voice, guitars, bass, drums, keys,
   brass, strings...): shown with a picture on the musician's strip in the console.
-* Adaptive jitter buffers on both sides, with automatic latency trimming after bursts.
+* Statistical jitter buffers on both sides: an isolated late packet costs one concealed
+  frame, not latency; latency trimming after bursts; clock drift between sound cards
+  compensated by an inaudible resampling (no periodic skips).
 * High-quality sample-rate conversion for devices stuck at 44.1 kHz (~0.5 ms).
 * Click-free loss concealment, NAT rebinding, real-time thread priority, DSCP EF marking.
 
@@ -282,8 +285,8 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_ADMIN_PASSWORD` | random, logged once | password of the first `admin` account |
 | `NMP_ADMIN_PASSWORD_FILE` | none | same, read from a file (installers, Docker secrets) |
 | `NMP_DATA_DIR` | `data` (`/data` in Docker) | users, secrets, certificate, sequences, recordings |
-| `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 2.67 ms) |
-| `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of adaptive |
+| `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 1.33 ms) |
+| `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of statistical |
 | `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
 | `NMP_STUN_URLS` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | public STUN for the browsers' video wall, queried by the browsers themselves (no port to forward; the providers see the musicians' public IPs, never media; two ports because some networks block UDP 3478). Comma-separated `stun:host[:port]` (max 4, no `turn:`), or `none` |
 | `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | own STUN server, or disable it. Only useful from the internet if this UDP port is forwarded: with `NMP_STUN_URLS=none` it keeps the musicians' IPs in-house |
@@ -431,7 +434,7 @@ direct monitoring), **Output** (headphones level), jitter buffer with **Auto** m
 test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
 channels as left and right) or **2 tracks** (two channels sent as separate tracks,
 each with its own strip on the server, e.g. voice + guitar), buffer). The version and
-build id are shown at the top right. **Local click → Ahead of time** plays the
+build id are shown at the top right. **Local click → Ahead of time** (on by default) plays the
 server's metronome here, early by your latency (sound card, network, server buffer),
 so that what you play reaches the band exactly on the beat; the server then stops
 sending you its click, and the client shows how far ahead it plays (fine tuning in
@@ -456,8 +459,9 @@ nmp-client version                              # version, build time, id
 
 Useful `run` options: `--host ASIO|WASAPI|PipeWire|ALSA`, `--stereo-input` (send
 `--input-channel` and `--input-channel-2`, default the next one, as a stereo pair),
-`--split-tracks` (the same two channels as two separate tracks), `--local-click`
-(latency-compensated metronome, fine tuning `--click-offset-ms`), `--input-gain-db 6`
+`--split-tracks` (the same two channels as two separate tracks), `--no-local-click`
+(plain server click instead of the latency-compensated one, whose fine tuning is
+`--click-offset-ms`), `--input-gain-db 6`
 (and `--input-gain-db-2`), `--instrument voice` (with `--split-tracks`:
 `--instrument voice,acoustic-guitar`; `nmp-client run --help` lists the keys),
 `--mono-mix`, `--test-tone`, `--local-monitor 0.8`,

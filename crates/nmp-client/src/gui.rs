@@ -62,10 +62,16 @@ const MIN_CARD_WIDTH: f32 = 330.0;
 /// Same for small stat tiles, which stay side by side much longer.
 const MIN_TILE_WIDTH: f32 = 170.0;
 
+/// Format of the saved settings; older files are upgraded by [`Settings::migrate`].
+const SETTINGS_VERSION: u32 = 2;
+
 /// Persisted user settings (restored at next launch).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    /// Format of the file (0 = saved before the field existed).
+    #[serde(default)]
+    version: u32,
     server: String,
     name: String,
     /// Audio host ("ASIO", "WASAPI", ...); `None` = automatic (ASIO when available).
@@ -100,6 +106,20 @@ struct Settings {
 }
 
 impl Settings {
+    /// Upgrades settings saved by an older client.
+    fn migrate(mut self) -> Self {
+        if self.version < 2 {
+            // v2: the latency-compensated click is on by default, and frames are
+            // 64 samples (1.33 ms): a fixed jitter buffer keeps its duration.
+            self.local_click = true;
+            if !self.auto_jitter {
+                self.jitter_frames = (self.jitter_frames * 2).min(MAX_JITTER_FRAMES);
+            }
+        }
+        self.version = SETTINGS_VERSION;
+        self
+    }
+
     fn instruments(&self) -> [Instrument; 2] {
         [0, 1].map(|t| Instrument::from_key(&self.instruments[t]).unwrap_or_default())
     }
@@ -108,6 +128,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: SETTINGS_VERSION,
             server: format!("127.0.0.1:{DEFAULT_AUDIO_PORT}"),
             name: "musician".into(),
             host: None,
@@ -123,7 +144,7 @@ impl Default for Settings {
             monitor_gain: 0.0,
             output_gain: 1.0,
             self_monitor: false,
-            local_click: false,
+            local_click: true,
             click_offset_ms: 0.0,
             stereo_mix: true,
             instruments: Default::default(),
@@ -228,7 +249,8 @@ impl ClientApp {
         apply_style(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
-            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+            .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
+            .map(Settings::migrate)
             .unwrap_or_default();
         let controls = Arc::new(AudioControls::new(
             settings.input_gain_db,
@@ -1017,11 +1039,12 @@ impl ClientApp {
                 "ms",
                 FG,
                 &format!(
-                    "depth {}/{}{} · {} mix",
+                    "depth {}/{}{} · {} mix · drift {:+.0} ppm",
                     s.jb_depth,
                     s.jb_target,
                     if s.jb_auto { " auto" } else { "" },
-                    if s.stereo { "stereo" } else { "mono" }
+                    if s.stereo { "stereo" } else { "mono" },
+                    s.drift_ppm
                 ),
             ),
             2 => stat(
@@ -1510,5 +1533,33 @@ fn quality_color(value: f64, warn: f64, bad: f64) -> Color32 {
         WARN
     } else {
         OK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_get_the_local_click_and_keep_their_buffer_duration() {
+        let old = Settings {
+            version: 0,
+            local_click: false,
+            auto_jitter: false,
+            jitter_frames: 3,
+            ..Settings::default()
+        }
+        .migrate();
+        assert!(old.local_click);
+        assert_eq!((old.jitter_frames, old.version), (6, SETTINGS_VERSION));
+        let current = Settings {
+            local_click: false,
+            ..Settings::default()
+        }
+        .migrate();
+        assert!(
+            !current.local_click,
+            "a choice saved by this version is kept"
+        );
     }
 }
