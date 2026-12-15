@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- Browser tab icon of every page: the installer logo (packaging/windows/wizard-small.svg),
+       three console faders, simplified to stay readable at 16 px. -->
+  <rect x="1" y="1" width="30" height="30" rx="7" fill="#1f1a45" stroke="#3a2f55"/>
+  <g fill="#4a5160">
+    <rect x="8" y="5" width="2" height="22" rx="1"/>
+    <rect x="15" y="5" width="2" height="22" rx="1"/>
+    <rect x="22" y="5" width="2" height="22" rx="1"/>
+  </g>
+  <rect x="4.5" y="17" width="9" height="5.5" rx="1.5" fill="#e8eaed"/>
+  <rect x="11.5" y="8" width="9" height="5.5" rx="1.5" fill="#8b7cff"/>
+  <rect x="18.5" y="13" width="9" height="5.5" rx="1.5" fill="#3ecf8e"/>
+</svg>

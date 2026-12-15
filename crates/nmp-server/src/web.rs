@@ -4,7 +4,8 @@
 //! the latest snapshot or enqueue a [`ControlCommand`]. Slow work (password hashing,
 //! sequence decoding, file I/O) runs in blocking tasks, never on the engine.
 //!
-//! Public: `GET /login`, `POST /api/login`, `GET /healthz`, `GET /assets/style.css`.
+//! Public: `GET /login`, `POST /api/login`, `GET /healthz`, `GET /assets/style.css`,
+//! `GET /assets/favicon.svg`.
 //! Everything else requires a session cookie; `/admin` and `/api/users*` require the
 //! admin role. Unauthenticated API calls get 401, pages redirect to `/login`.
 //!
@@ -85,6 +86,8 @@ const LOGIN_HTML: &str = include_str!("../web/login.html");
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
 const HELP_HTML: &str = include_str!("../web/help.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+/// Tab icon of every page (one file, so the pages cannot drift apart).
+const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
 const INDEX_JS: &str = include_str!("../web/index.js");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const LOGIN_JS: &str = include_str!("../web/login.js");
@@ -294,6 +297,10 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/login", post(login))
         .route("/healthz", get(|| async { "ok" }))
         .route("/assets/style.css", get(|| asset("text/css", STYLE_CSS)))
+        .route(
+            "/assets/favicon.svg",
+            get(|| asset("image/svg+xml", FAVICON_SVG)),
+        )
         .route(
             "/assets/index.js",
             get(|| asset("text/javascript", INDEX_JS)),

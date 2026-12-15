@@ -36,12 +36,45 @@ const TRIM_MAX = 24;
 const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 
 // ---------- Instruments (chosen in the musician's client, see nmp_core::instrument) ----------
-// Emoji as pictures: no image files to serve, and they render in every browser.
+// Pictures: an emoji when Unicode has one (no image file to serve, renders in every
+// browser), otherwise a small inline SVG. Unicode has a single guitar (🎸, kept for the
+// electric guitar): the acoustic guitar and the bass are SVGs, drawn upright then tilted
+// like the emoji. Only the SVGs listed in SVG_ICONS are ever inserted as markup.
+const ICON_ACOUSTIC_GUITAR = `<svg viewBox="3 3 26 26" aria-hidden="true">
+  <g transform="rotate(45 16 16)">
+    <rect x="14.2" y="-2" width="3.6" height="4" rx=".8" fill="#5a3415"/>
+    <rect x="15" y="1" width="2" height="14" fill="#7a4a1f"/>
+    <circle cx="16" cy="15.5" r="5.2" fill="#e0a45e" stroke="#7a4a1f"/>
+    <circle cx="16" cy="23" r="7" fill="#e0a45e" stroke="#7a4a1f"/>
+    <circle cx="16" cy="15.5" r="4.7" fill="#e0a45e"/>
+    <circle cx="16" cy="17.6" r="2.1" fill="#3a2410"/>
+    <rect x="13.5" y="23.6" width="5" height="1.5" rx=".4" fill="#5a3415"/>
+    <path d="M15.4 0v24.3M16.6 0v24.3" stroke="#f3e6c8" stroke-width=".3"/>
+  </g>
+</svg>`;
+const ICON_BASS = `<svg viewBox="3 3 26 26" aria-hidden="true">
+  <g transform="rotate(45 16 16)">
+    <rect x="14.6" y="-3.2" width="2.8" height="5" rx=".8" fill="#3b2a1a"/>
+    <circle cx="13.6" cy="-2" r=".75" fill="#c9ced6"/>
+    <circle cx="13.6" cy=".4" r=".75" fill="#c9ced6"/>
+    <circle cx="18.4" cy="-2" r=".75" fill="#c9ced6"/>
+    <circle cx="18.4" cy=".4" r=".75" fill="#c9ced6"/>
+    <rect x="15.1" y="1" width="1.8" height="15" fill="#8a5a2b"/>
+    <path d="M10 22C10 18 12 17 13 15C13.5 13.5 12.5 12 13.5 11.5C14.5 11 15 13 15 14.5L17 14.5C17 12.5 18 10.5 19.3 11.2C20.5 12 19 14 19.5 16C20.3 18 22 19 22 23C22 28 18.5 30 16 30C13.5 30 10 28 10 22Z" fill="#2f6fd6" stroke="#173a75"/>
+    <rect x="13" y="19.6" width="6" height="1.7" rx=".4" fill="#1a1a1a"/>
+    <rect x="13.5" y="25.8" width="5" height="1.4" rx=".4" fill="#c9ced6"/>
+    <path d="M15.5 -1v27M16.5 -1v27" stroke="#e8e8e8" stroke-width=".3"/>
+  </g>
+</svg>`;
+// The markup this page itself defines, and nothing else: a picture is inserted as SVG
+// only if it is one of these exact constants, never because its text looks like SVG
+// (a value from a client, e.g. `<svg onload=…>`, then stays plain text).
+const SVG_ICONS = new Set([ICON_ACOUSTIC_GUITAR, ICON_BASS]);
 const INSTRUMENTS = {
   voice: ['🎤', 'Voice'],
   'electric-guitar': ['🎸', 'Electric guitar'],
-  'acoustic-guitar': ['🎸', 'Acoustic guitar'],
-  bass: ['🎸', 'Bass'],
+  'acoustic-guitar': [ICON_ACOUSTIC_GUITAR, 'Acoustic guitar'],
+  bass: [ICON_BASS, 'Bass'],
   'guitar-voice': ['🎸🎤', 'Guitar + voice'],
   drums: ['🥁', 'Drums'],
   percussion: ['🥁', 'Percussion'],
@@ -203,7 +236,10 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
   if (onKick) el.querySelector('.kick').addEventListener('click', onKick);
   const inst = el.querySelector('.inst');
   const setIcon = ([pic, label], unset) => {
-    inst.querySelector('.pic').textContent = pic;
+    // Markup only for our own SVG constants (see SVG_ICONS); anything else is text.
+    const picEl = inst.querySelector('.pic');
+    if (SVG_ICONS.has(pic)) picEl.innerHTML = pic;
+    else picEl.textContent = pic;
     inst.querySelector('.lbl').textContent = label;
     inst.title = label;
     inst.classList.toggle('unset', !!unset);
