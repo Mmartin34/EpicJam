@@ -7,12 +7,16 @@
 //! (cpal streams must stay on the thread that created them). The blocking
 //! handshake runs on a helper thread so the window stays responsive.
 
-use crate::audio::{self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMode};
+use crate::audio::{
+    self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMode, MixerStrip,
+    MIXER_MAX_GAIN, MIXER_STRIPS,
+};
+use crate::icons;
 use crate::net::Connection;
 use crate::session::{LocalClickState, Session, SessionStatus};
 use anyhow::{anyhow, Result};
 use eframe::egui::{
-    self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
+    self, vec2, Align, AtomExt, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
 };
 use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
 use nmp_core::diag::{Analysis, LatencyReport, Path};
@@ -84,6 +88,13 @@ struct Settings {
     input_channel_2: usize,
     /// Mono, stereo pair or two separate tracks.
     input_mode: InputMode,
+    /// "Mixer" in the Channels menu: mix several inputs here before sending (interfaces
+    /// with more than 2 inputs); the result is sent in `input_mode` ("Send as").
+    mixer: bool,
+    mixer_strips: [MixerStrip; MIXER_STRIPS],
+    /// Instrument of each mixer strip (`Instrument::key`): a label for the musician
+    /// only, the server shows the track instruments (`instruments`).
+    strip_instruments: [String; MIXER_STRIPS],
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
     jitter_frames: u32,
@@ -137,6 +148,9 @@ impl Default for Settings {
             input_channel: 0,
             input_channel_2: 1,
             input_mode: InputMode::Mono,
+            mixer: false,
+            mixer_strips: [MixerStrip::default(); MIXER_STRIPS],
+            strip_instruments: Default::default(),
             buffer: 128,
             jitter_frames: 2,
             auto_jitter: true,
@@ -150,6 +164,17 @@ impl Default for Settings {
             instruments: Default::default(),
         }
     }
+}
+
+/// Window size and place before it grew for the mixer, to go back to them.
+struct WindowRestore {
+    /// Inner size and outer position before growing.
+    size: egui::Vec2,
+    position: egui::Pos2,
+    /// Inner size after growing: if the window no longer has it, the user resized it.
+    grown: egui::Vec2,
+    /// Where the window was moved to keep it on screen, if it was.
+    moved_to: Option<egui::Pos2>,
 }
 
 enum State {
@@ -184,6 +209,14 @@ pub struct ClientApp {
     input_meter: f32,
     input_meter_2: f32,
     output_meter: f32,
+    mixer_meters: [f32; MIXER_STRIPS],
+    /// Peak hold of each mixer strip's meter: level and when it was reached.
+    mixer_holds: [(f32, Instant); MIXER_STRIPS],
+    /// The mixer was shown at the last window fit: the window grows when it appears
+    /// and goes back to its size when it disappears.
+    mixer_shown: bool,
+    /// How to undo the last growth for the mixer.
+    window_restore: Option<WindowRestore>,
     diagnosis: Option<Diagnosis>,
 }
 
@@ -247,6 +280,7 @@ fn apply_style(ctx: &egui::Context) {
 impl ClientApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_style(&cc.egui_ctx);
+        icons::install(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
@@ -272,6 +306,10 @@ impl ClientApp {
             input_meter: 0.0,
             input_meter_2: 0.0,
             output_meter: 0.0,
+            mixer_meters: [0.0; MIXER_STRIPS],
+            mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
+            mixer_shown: false,
+            window_restore: None,
             diagnosis: None,
         };
         app.refresh_devices();
@@ -424,6 +462,8 @@ impl ClientApp {
             input_channel: self.settings.input_channel,
             input_channel_2: self.settings.input_channel_2,
             input_mode: self.settings.input_mode,
+            // Strip i is input i.
+            mixer: (0..self.mixer_strip_count()).collect(),
             buffer_frames: (self.settings.buffer > 0).then_some(self.settings.buffer),
         }
     }
@@ -435,11 +475,39 @@ impl ClientApp {
         }
     }
 
+    /// Input channels of the selected device (2 when unknown).
+    fn input_channels(&self) -> usize {
+        self.selected_input().map_or(2, |d| d.channels.max(1)) as usize
+    }
+
+    /// Strips of the input mixer: one per input, at most [`MIXER_STRIPS`]; 0 when the
+    /// mixer is off or the device has 2 inputs or fewer (nothing to mix).
+    fn mixer_strip_count(&self) -> usize {
+        mixer_strips_for(self.settings.mixer, self.input_channels())
+    }
+
     fn update_meters(&mut self) {
         self.input_meter = (self.input_meter * METER_DECAY).max(self.controls.take_input_peak());
         self.input_meter_2 =
             (self.input_meter_2 * METER_DECAY).max(self.controls.take_input_peak_2());
         self.output_meter = (self.output_meter * METER_DECAY).max(self.controls.take_output_peak());
+        let now = Instant::now();
+        for (i, (m, hold)) in self
+            .mixer_meters
+            .iter_mut()
+            .zip(&mut self.mixer_holds)
+            .enumerate()
+        {
+            let peak = self.controls.take_mixer_peak(i);
+            *m = (*m * METER_DECAY).max(peak);
+            if peak >= hold.0 || now.duration_since(hold.1) > PEAK_HOLD {
+                *hold = (peak, now);
+            }
+        }
+        // Mixer levels are applied live: a few atomic stores per redraw.
+        let strips = &self.settings.mixer_strips[..self.mixer_strip_count()];
+        self.controls
+            .set_mixer(&audio::mixer_coefficients(strips, self.settings.input_mode));
         // The gains may be set remotely (console GAIN knob, soundcheck): show and save
         // what is actually applied.
         for t in 0..2 {
@@ -661,7 +729,7 @@ impl ClientApp {
                     ui.end_row();
 
                     ui.label(RichText::new("Channels").color(MUTED));
-                    let channels = self.selected_input().map_or(2, |d| d.channels.max(1)) as usize;
+                    let channels = self.input_channels();
                     self.channel_row(ui, channels);
                     ui.end_row();
 
@@ -722,7 +790,9 @@ impl ClientApp {
     }
 
     /// Input mode and the channel(s) it uses, for a device with `channels` inputs.
+    /// "Mixer" is offered only when there are more inputs than channels sent.
     fn channel_row(&mut self, ui: &mut Ui, channels: usize) {
+        let mixer = self.mixer_strip_count() > 0;
         let s = &mut self.settings;
         if channels < 2 {
             s.input_mode = InputMode::Mono;
@@ -731,22 +801,46 @@ impl ClientApp {
         s.input_channel_2 = s.input_channel_2.min(channels - 1);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(channels >= 2, |ui| {
+                let shown = if mixer {
+                    MIXER_LABEL
+                } else {
+                    input_mode_label(s.input_mode)
+                };
                 egui::ComboBox::from_id_salt("input-mode")
                     .width(130.0)
-                    .selected_text(input_mode_label(s.input_mode))
+                    .selected_text(shown)
                     .show_ui(ui, |ui| {
                         for m in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
-                            ui.selectable_value(&mut s.input_mode, m, input_mode_label(m));
+                            let on = !mixer && s.input_mode == m;
+                            if ui.selectable_label(on, input_mode_label(m)).clicked() {
+                                s.input_mode = m;
+                                s.mixer = false;
+                            }
+                        }
+                        // The mixer keeps the last mode as its "Send as" format.
+                        if channels > 2 && ui.selectable_label(mixer, MIXER_LABEL).clicked() {
+                            s.mixer = true;
                         }
                     })
                     .response
-                    .on_hover_text(
+                    .on_hover_text(format!(
                         "Mono: one channel. Stereo: two channels as one stereo source \
                          (keyboards, stereo effects). 2 tracks: two channels sent as \
                          separate tracks (e.g. voice + guitar), each with its own fader \
-                         on the server. Stereo and 2 tracks double your upload.",
-                    );
+                         on the server. Stereo and 2 tracks double your upload.{}",
+                        if channels > 2 {
+                            "\nMixer: mix inputs 1 to 8 here, one strip each (faders, pan, mute) and \
+                             send the result in mono, stereo or 2 tracks. No added latency, \
+                             no extra upload."
+                        } else {
+                            ""
+                        }
+                    ));
             });
+            if mixer {
+                ui.label(RichText::new("see Input mixer").color(DIM));
+                return;
+            }
             let (first, second) = match s.input_mode {
                 InputMode::Mono => ("", ""),
                 InputMode::Stereo => ("L", "R"),
@@ -770,12 +864,14 @@ impl ClientApp {
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
                 let two = self.settings.input_mode == InputMode::Split;
+                let mixer = self.mixer_strip_count() > 0;
                 self.instrument_rows(ui, two);
                 for t in 0..if two { 2 } else { 1 } {
-                    let name = if two {
-                        format!("Gain track {}", t + 1)
-                    } else {
-                        "Input gain".to_owned()
+                    // With the input mixer this gain is its master fader (per track).
+                    let name = match (two, mixer) {
+                        (true, _) => format!("Gain track {}", t + 1),
+                        (false, true) => "Master gain".to_owned(),
+                        (false, false) => "Input gain".to_owned(),
                     };
                     ui.label(RichText::new(name).color(MUTED));
                     if ui
@@ -914,33 +1010,179 @@ impl ClientApp {
             });
     }
 
+    /// Input mixer: one strip per input of the interface, inputs 1 to [`MIXER_STRIPS`],
+    /// mixed here into the channels sent. Levels are live.
+    fn mixer_card(&mut self, ui: &mut Ui) {
+        let count = self.mixer_strip_count();
+        let channels = self.input_channels();
+        let idle = matches!(self.state, State::Idle);
+        label(ui, "Input mixer");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Send as").color(MUTED));
+            // Fixed for the session, like the Channels choice (it changes the stream).
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("mixer-send-as")
+                    .width(110.0)
+                    .selected_text(input_mode_label(self.settings.input_mode))
+                    .show_ui(ui, |ui| {
+                        for m in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
+                            ui.selectable_value(
+                                &mut self.settings.input_mode,
+                                m,
+                                input_mode_label(m),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "How your mix is sent to the band. Mono: one source. Stereo: one \
+                         stereo source, each input placed with its pan. 2 tracks: two \
+                         sources with their own strip on the server, each input sent to T1 \
+                         or T2. Stereo and 2 tracks double your upload.",
+                    );
+            });
+        });
+        let mode = self.settings.input_mode;
+        // More inputs than strips: say which ones are mixed.
+        let which = if channels > count {
+            format!("Inputs 1 to {count} of {channels}")
+        } else {
+            format!("All {count} inputs")
+        };
+        ui.label(
+            RichText::new(format!(
+                "{which} mixed here: no added latency, same upload as without the mixer. \
+                 Master level and meters: Levels card. Double-click a fader or a pan to reset it."
+            ))
+            .size(12.0)
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        // Strips share the card's width; they only scroll on a very narrow window.
+        let width = strip_width(ui.available_width(), count);
+        egui::ScrollArea::horizontal()
+            .id_salt("mixer-strips")
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = STRIP_GAP;
+                    let strips = self.settings.mixer_strips[..count]
+                        .iter_mut()
+                        .zip(&mut self.settings.strip_instruments);
+                    for (i, (strip, instrument)) in strips.enumerate() {
+                        let level = (self.mixer_meters[i], self.mixer_holds[i].0);
+                        mixer_strip(ui, i, (strip, instrument), level, mode, width);
+                    }
+                });
+            });
+    }
+
+    /// When the mixer appears (chosen in Channels, or open at launch) the window grows
+    /// so that the whole page fits, within the screen; when it disappears the window
+    /// goes back to its previous size and place. `content` is the page's size.
+    fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) {
+        let shown = self.mixer_strip_count() > 0;
+        if shown == self.mixer_shown {
+            return;
+        }
+        let (inner, outer, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.monitor_size)
+        });
+        // Not known yet on the very first frames: try again at the next one.
+        let (Some(inner), Some(outer), Some(monitor)) = (inner, outer, monitor) else {
+            ctx.request_repaint();
+            return;
+        };
+        self.mixer_shown = shown;
+        if shown {
+            self.grow_window(ctx, content, inner, outer, monitor);
+        } else if let Some(r) = self.window_restore.take() {
+            // Only if the user did not resize it meanwhile: their size wins.
+            if (inner.size() - r.grown).length() < 2.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size));
+                if r.moved_to.is_some_and(|p| (outer.min - p).length() < 2.0) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
+                }
+            }
+        }
+    }
+
+    /// Grows the window for the mixer (never shrinks one the user enlarged) and
+    /// remembers how to undo it.
+    fn grow_window(
+        &mut self,
+        ctx: &egui::Context,
+        content: egui::Vec2,
+        inner: egui::Rect,
+        outer: egui::Rect,
+        monitor: egui::Vec2,
+    ) {
+        // Big enough already: nothing to undo when the mixer goes.
+        self.window_restore = None;
+        let count = self.mixer_strip_count() as f32;
+        // Strips at full width, plus the card and window margins.
+        let strips = count * STRIP_MAX_WIDTH + (count - 1.0).max(0.0) * STRIP_GAP;
+        let wanted = vec2(
+            strips + 2.0 * (20.0 + PAD as f32 + 1.0) + 12.0,
+            content.y + 40.0,
+        );
+        // Window frame (title bar, borders) and room for the taskbar.
+        let frame = outer.size() - inner.size();
+        let screen = monitor - vec2(0.0, TASKBAR);
+        let size = inner.size().max(wanted.min(screen - frame));
+        if size.x <= inner.width() + 1.0 && size.y <= inner.height() + 1.0 {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        let mut restore = WindowRestore {
+            size: inner.size(),
+            position: outer.min,
+            grown: size,
+            moved_to: None,
+        };
+        // Grown past the bottom or right edge of the screen: move it back in. Only on
+        // the monitor whose size is known (a window on another one is left alone).
+        let on_this_monitor = outer.left() >= 0.0
+            && outer.top() >= 0.0
+            && outer.left() < monitor.x
+            && outer.top() < monitor.y;
+        if on_this_monitor {
+            let end = (size + frame).to_pos2() + outer.min.to_vec2();
+            let mut pos = outer.min;
+            if end.x > screen.x {
+                pos.x = (screen.x - size.x - frame.x).max(0.0);
+            }
+            if end.y > screen.y {
+                pos.y = (screen.y - size.y - frame.y).max(0.0);
+            }
+            if pos != outer.min {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                restore.moved_to = Some(pos);
+            }
+        }
+        self.window_restore = Some(restore);
+    }
+
     /// Instrument of each track: a picture on the musician's strip in the server console.
     /// Live: sent with the next ping.
     fn instrument_rows(&mut self, ui: &mut Ui, two: bool) {
         let mut changed = false;
-        for t in 0..if two { 2 } else { 1 } {
+        let tracks = if two { 2 } else { 1 };
+        for (t, key) in self.settings.instruments[..tracks].iter_mut().enumerate() {
             let name = if two {
                 format!("Instrument {}", t + 1)
             } else {
                 "Instrument".to_owned()
             };
             ui.label(RichText::new(name).color(MUTED));
-            let mut current = self.settings.instruments()[t];
-            let mut picked = false;
-            egui::ComboBox::from_id_salt(("instrument", t))
-                .width(180.0)
-                .selected_text(current.label())
-                .show_ui(ui, |ui| {
-                    for i in Instrument::ALL {
-                        picked |= ui.selectable_value(&mut current, i, i.label()).changed();
-                    }
-                })
-                .response
-                .on_hover_text("Shown with a picture on your strip in the server's console.");
-            if picked {
-                self.settings.instruments[t] = current.key().to_owned();
-                changed = true;
-            }
+            changed |= instrument_menu(
+                ui,
+                ("instrument", t),
+                key,
+                180.0,
+                false,
+                "Shown with this picture on your strip in the server's console.",
+            );
             ui.end_row();
         }
         if changed {
@@ -1183,55 +1425,61 @@ impl eframe::App for ClientApp {
             ui.ctx().request_repaint_after(LIVE_REFRESH);
         }
 
-        egui::CentralPanel::default()
+        let page = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.header(ui);
-                    // Session over Audio interface, next to the taller Levels card: no
-                    // hole under a short card.
-                    bento_columns(ui, &[1.0, 1.0], |col, ui, width| match col {
-                        0 => {
-                            column_card(ui, width, |ui| self.session_card(ui));
-                            column_card(ui, width, |ui| self.audio_card(ui));
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| {
+                        self.header(ui);
+                        // Session over Audio interface, next to the taller Levels card: no
+                        // hole under a short card.
+                        bento_columns(ui, &[1.0, 1.0], |col, ui, width| match col {
+                            0 => {
+                                column_card(ui, width, |ui| self.session_card(ui));
+                                column_card(ui, width, |ui| self.audio_card(ui));
+                            }
+                            _ => column_card(ui, width, |ui| self.levels_card(ui)),
+                        });
+                        if self.mixer_strip_count() > 0 {
+                            bento_row(ui, &[1.0], 0.0, |_, ui| self.mixer_card(ui));
                         }
-                        _ => column_card(ui, width, |ui| self.levels_card(ui)),
-                    });
-                    let status = self.session().map(Session::status);
-                    // Running: while news keep coming; results: for a minute.
-                    if let Some((info, age)) = status.as_ref().and_then(|s| s.soundcheck) {
-                        let fresh = if info.phase == SOUNDCHECK_RUNNING {
-                            age < Duration::from_secs(2)
-                        } else {
-                            age < Duration::from_secs(60)
-                        };
-                        if fresh {
-                            bento_row(ui, &[1.0], 0.0, |_, ui| self.soundcheck_card(ui, &info));
+                        let status = self.session().map(Session::status);
+                        // Running: while news keep coming; results: for a minute.
+                        if let Some((info, age)) = status.as_ref().and_then(|s| s.soundcheck) {
+                            let fresh = if info.phase == SOUNDCHECK_RUNNING {
+                                age < Duration::from_secs(2)
+                            } else {
+                                age < Duration::from_secs(60)
+                            };
+                            if fresh {
+                                bento_row(ui, &[1.0], 0.0, |_, ui| self.soundcheck_card(ui, &info));
+                            }
                         }
-                    }
-                    match status {
-                        Some(s) => self.stat_tiles(ui, &s),
-                        None => bento_row(ui, &[1.0], 0.0, |_, ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Connect to see round trip, buffers and dropouts here.",
-                                )
-                                .color(DIM),
-                            );
-                        }),
-                    }
-                    if self.diagnosis.is_some() {
-                        bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
-                    }
-                    ui.label(
+                        match status {
+                            Some(s) => self.stat_tiles(ui, &s),
+                            None => bento_row(ui, &[1.0], 0.0, |_, ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Connect to see round trip, buffers and dropouts here.",
+                                    )
+                                    .color(DIM),
+                                );
+                            }),
+                        }
+                        if self.diagnosis.is_some() {
+                            bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
+                        }
+                        ui.label(
                         RichText::new(
                             "Tips: wired Ethernet · headphones · ASIO driver · close other uploads",
                         )
                         .color(DIM)
                         .size(12.0),
                     );
-                });
+                    })
+                    .content_size
             });
+        self.fit_window_to(ui.ctx(), page.inner);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1456,6 +1704,9 @@ fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &
         });
 }
 
+/// Entry of the Channels menu that opens the input mixer.
+const MIXER_LABEL: &str = "Mixer";
+
 fn input_mode_label(mode: InputMode) -> &'static str {
     match mode {
         InputMode::Mono => "Mono",
@@ -1475,6 +1726,485 @@ fn channel_value(ui: &mut Ui, prefix: &str, channel: &mut usize, channels: usize
     *channel = shown - 1;
 }
 
+// ---------- Input mixer strips (same look as the server's web console) ----------
+
+/// Strip width range: strips share the card's width, and scroll below the minimum.
+const STRIP_MIN_WIDTH: f32 = 88.0;
+const STRIP_MAX_WIDTH: f32 = 108.0;
+const STRIP_GAP: f32 = 10.0;
+/// Height kept free for the taskbar when the window grows for the mixer.
+const TASKBAR: f32 = 56.0;
+/// Height of the fader zone (scale, fader, meter).
+const FADER_ZONE: f32 = 190.0;
+/// Fader cap, as on the web console (26 x 34 px).
+const CAP: egui::Vec2 = vec2(26.0, 34.0);
+/// Meter floor (dBFS) and peak hold time, as on the web console.
+const METER_FLOOR_DB: f32 = -60.0;
+const PEAK_HOLD: Duration = Duration::from_millis(1500);
+/// Web console colours that the client palette does not have.
+const STRIP_INSET: Color32 = Color32::from_rgb(0x0c, 0x0e, 0x12);
+const STRIP_TRACK: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x38);
+
+/// Strips of the input mixer for a device with `channels` inputs: one per input, at
+/// most [`MIXER_STRIPS`]; none when the mixer is off or there is nothing to mix (2
+/// inputs or fewer are sent as they are).
+fn mixer_strips_for(mixer: bool, channels: usize) -> usize {
+    if mixer && channels > 2 {
+        channels.min(MIXER_STRIPS)
+    } else {
+        0
+    }
+}
+
+/// Width of each of `count` strips in `avail` points.
+fn strip_width(avail: f32, count: usize) -> f32 {
+    let n = count.max(1) as f32;
+    ((avail - STRIP_GAP * (n - 1.0)) / n).clamp(STRIP_MIN_WIDTH, STRIP_MAX_WIDTH)
+}
+
+/// Fader taper of the web console: cubic, fine resolution around 0 dB.
+fn fader_pos(gain: f32) -> f32 {
+    (gain.max(0.0) / MIXER_MAX_GAIN).cbrt().min(1.0)
+}
+
+fn fader_gain(pos: f32) -> f32 {
+    MIXER_MAX_GAIN * pos.clamp(0.0, 1.0).powi(3)
+}
+
+/// "+1.5", "0.0", "-12.0", "-inf" (the web console's readout).
+fn gain_readout(gain: f32) -> String {
+    if gain <= 1e-6 {
+        return "-inf".into();
+    }
+    let db = 20.0 * gain.log10();
+    if db.abs() < 0.05 {
+        "0.0".into()
+    } else if db > 0.0 {
+        format!("+{db:.1}")
+    } else {
+        format!("{db:.1}")
+    }
+}
+
+/// Strip name colour: `hsl((id * 67) % 360, 70%, 62%)`, like the web console's musicians.
+fn strip_color(id: usize) -> Color32 {
+    let (h, s, l) = (((id * 67) % 360) as f32, 0.70f32, 0.62f32);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let u = |v: f32| ((v + m) * 255.0).round() as u8;
+    Color32::from_rgb(u(r), u(g), u(b))
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), 255)
+}
+
+/// Vertical gradient filling `rect` from its bottom up to `level` (0..=1 of its height).
+/// `stops`: (fraction from the bottom, colour), increasing.
+fn vertical_gradient(p: &egui::Painter, rect: egui::Rect, stops: &[(f32, Color32)], level: f32) {
+    let mut mesh = egui::Mesh::default();
+    let y = |f: f32| rect.bottom() - f * rect.height();
+    for w in stops.windows(2) {
+        let ((f0, c0), (f1, c1)) = (w[0], w[1]);
+        if f0 >= level {
+            break;
+        }
+        let top = f1.min(level);
+        let ct = lerp_color(c0, c1, (top - f0) / (f1 - f0).max(1e-6));
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(egui::pos2(rect.left(), y(f0)), c0);
+        mesh.colored_vertex(egui::pos2(rect.right(), y(f0)), c0);
+        mesh.colored_vertex(egui::pos2(rect.right(), y(top)), ct);
+        mesh.colored_vertex(egui::pos2(rect.left(), y(top)), ct);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Small strip button (M, S, T1...): `on` fills it with `on_fill`.
+fn strip_button(ui: &mut Ui, width: f32, text: &str, on: bool, on_fill: Color32) -> egui::Response {
+    let (fill, color) = if on {
+        (on_fill, if on_fill == BAD { Color32::WHITE } else { BG })
+    } else {
+        (CARD_2, FG)
+    };
+    ui.add_sized(
+        [width, 22.0],
+        egui::Button::new(RichText::new(text).size(11.0).strong().color(color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, if on { on_fill } else { LINE }))
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// Vertical fader (web console look). Dragging moves it from where it is (a click
+/// never makes it jump); double-click: 0 dB.
+fn fader(ui: &mut Ui, id: egui::Id, gain: &mut f32, height: f32) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(CAP.x, height), egui::Sense::hover());
+    let response = ui
+        .interact(rect, id, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    // The cap's centre travels inside the zone, so the cap never leaves it.
+    let travel = rect.shrink2(vec2(0.0, CAP.y / 2.0));
+    if response.double_clicked() {
+        *gain = 1.0;
+    } else if response.dragged() {
+        let pos = fader_pos(*gain) - response.drag_delta().y / travel.height();
+        *gain = fader_gain(pos);
+    }
+    let p = ui.painter();
+    let track = egui::Rect::from_center_size(rect.center(), vec2(4.0, rect.height()));
+    p.rect_filled(track, CornerRadius::same(2), STRIP_INSET);
+    p.rect_stroke(
+        track,
+        CornerRadius::same(2),
+        Stroke::new(1.0, STRIP_TRACK),
+        egui::StrokeKind::Inside,
+    );
+    let y = travel.bottom() - fader_pos(*gain) * travel.height();
+    let cap = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), CAP);
+    p.rect_filled(
+        cap.translate(vec2(0.0, 2.0)),
+        CornerRadius::same(6),
+        Color32::from_black_alpha(150),
+    );
+    p.rect_filled(
+        cap,
+        CornerRadius::same(6),
+        Color32::from_rgb(0x3a, 0x40, 0x4b),
+    );
+    vertical_gradient(
+        p,
+        cap.shrink2(vec2(1.0, 3.0)),
+        &[
+            (0.0, Color32::from_rgb(0x44, 0x4b, 0x57)),
+            (0.45, Color32::from_rgb(0x2a, 0x2f, 0x38)),
+            (0.55, Color32::from_rgb(0x3a, 0x40, 0x4b)),
+            (1.0, Color32::from_rgb(0x5d, 0x64, 0x72)),
+        ],
+        1.0,
+    );
+    p.rect_stroke(
+        cap,
+        CornerRadius::same(6),
+        Stroke::new(1.0, Color32::from_rgb(0x62, 0x6a, 0x78)),
+        egui::StrokeKind::Inside,
+    );
+    p.line_segment(
+        [
+            egui::pos2(cap.left() + 3.0, cap.center().y),
+            egui::pos2(cap.right() - 3.0, cap.center().y),
+        ],
+        Stroke::new(2.0, FG),
+    );
+    response
+}
+
+/// dB marks of the fader (+6 ... -48), aligned with its taper.
+fn fader_scale(ui: &mut Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, height), egui::Sense::hover());
+    let travel = rect.shrink2(vec2(0.0, CAP.y / 2.0));
+    for db in [6, 0, -6, -12, -24, -48] {
+        let g = 10f32.powf(db as f32 / 20.0);
+        if g > MIXER_MAX_GAIN + 1e-6 {
+            continue;
+        }
+        let y = travel.bottom() - fader_pos(g) * travel.height();
+        let text = if db > 0 {
+            format!("+{db}")
+        } else {
+            db.to_string()
+        };
+        ui.painter().text(
+            egui::pos2(rect.right(), y),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            egui::FontId::proportional(9.0),
+            DIM,
+        );
+    }
+}
+
+/// Vertical meter of the web console: gradient level and a peak-hold line.
+fn strip_meter(ui: &mut Ui, peak: f32, hold: f32, height: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(10.0, height), egui::Sense::hover());
+    let frac = |v: f32| ((to_dbfs(v) - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), STRIP_INSET);
+    vertical_gradient(
+        p,
+        rect.shrink(1.0),
+        &[
+            (0.0, Color32::from_rgb(0x2f, 0xbf, 0x71)),
+            (0.70, OK),
+            (0.82, WARN),
+            (0.95, BAD),
+            (1.0, BAD),
+        ],
+        frac(peak),
+    );
+    if hold > 0.0 && frac(hold) > 0.0 {
+        let y = rect.bottom() - frac(hold) * rect.height();
+        p.line_segment(
+            [
+                egui::pos2(rect.left(), y + 1.0),
+                egui::pos2(rect.right(), y + 1.0),
+            ],
+            Stroke::new(2.0, FG.gamma_multiply(0.85)),
+        );
+    }
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, STRIP_TRACK),
+        egui::StrokeKind::Inside,
+    );
+    response
+}
+
+/// Horizontal pan control: drag from where it is, double-click: centre.
+fn pan_control(ui: &mut Ui, id: egui::Id, pan: &mut f32, width: f32) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), egui::Sense::hover());
+    let response = ui
+        .interact(rect, id, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let travel = rect.shrink2(vec2(7.0, 0.0));
+    if response.double_clicked() {
+        *pan = 0.0;
+    } else if response.dragged() {
+        *pan = (*pan + 2.0 * response.drag_delta().x / travel.width()).clamp(-1.0, 1.0);
+    }
+    let p = ui.painter();
+    let line = egui::Rect::from_center_size(rect.center(), vec2(travel.width(), 4.0));
+    p.rect_filled(line, CornerRadius::same(2), STRIP_INSET);
+    let x = travel.left() + (*pan + 1.0) / 2.0 * travel.width();
+    let filled = egui::Rect::from_x_y_ranges(
+        x.min(rect.center().x)..=x.max(rect.center().x),
+        line.y_range(),
+    );
+    p.rect_filled(filled, CornerRadius::same(2), ACCENT);
+    p.circle_filled(egui::pos2(x, rect.center().y), 7.0, ACCENT);
+    response
+}
+
+/// One input mixer strip (input `index`), as on the server's web console: mute, pan
+/// (stereo) or track (2 tracks), dB scale, fader, meter, readout, name.
+fn mixer_strip(
+    ui: &mut Ui,
+    index: usize,
+    (s, instrument): (&mut MixerStrip, &mut String),
+    level: (f32, f32),
+    mode: InputMode,
+    width: f32,
+) {
+    let inner = width - 18.0;
+    egui::Frame::new()
+        .fill(CARD_2)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            // The strip sits in a horizontal row: stack its parts top-down.
+            ui.vertical(|ui| {
+                ui.set_width(inner);
+                ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+
+                // What this input is, with its picture: as the instrument row of the
+                // server console's strips.
+                instrument_menu(
+                    ui,
+                    ("mixer-instrument", index),
+                    instrument,
+                    inner,
+                    true,
+                    "What is plugged into this input (for you only: the server shows \
+                     the instrument chosen in the Levels card)",
+                );
+
+                let half = (inner - 4.0) / 2.0;
+                ui.horizontal(|ui| {
+                    // Centred: the only button of the strip.
+                    ui.add_space((inner - half) / 2.0);
+                    if strip_button(ui, half, "M", s.mute, BAD)
+                        .on_hover_text("Mute")
+                        .clicked()
+                    {
+                        s.mute = !s.mute;
+                    }
+                });
+
+                // Pan (stereo), track (2 tracks) or nothing (mono): same height, so the
+                // faders of every strip stay aligned.
+                ui.horizontal(|ui| {
+                    ui.set_height(22.0);
+                    match mode {
+                        InputMode::Mono => {}
+                        InputMode::Stereo => {
+                            pan_control(
+                                ui,
+                                egui::Id::unique(("mixer-pan", index)),
+                                &mut s.pan,
+                                inner - 30.0,
+                            )
+                            .on_hover_text("Pan (double-click: centre)");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(pan_label(s.pan))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(FG),
+                                );
+                            });
+                        }
+                        InputMode::Split => {
+                            for t in 0..2 {
+                                if strip_button(
+                                    ui,
+                                    half,
+                                    &format!("T{}", t + 1),
+                                    s.track == t,
+                                    ACCENT,
+                                )
+                                .on_hover_text(format!("Send this input on track {}", t + 1))
+                                .clicked()
+                                {
+                                    s.track = t;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Scale, fader and meter, centred.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add_space(((inner - 68.0) / 2.0).max(0.0));
+                    fader_scale(ui, FADER_ZONE);
+                    fader(
+                        ui,
+                        egui::Id::unique(("mixer-fader", index)),
+                        &mut s.gain,
+                        FADER_ZONE,
+                    )
+                    .on_hover_text("Level of this input in your mix (double-click: 0 dB)");
+                    strip_meter(ui, level.0, level.1, FADER_ZONE)
+                        .on_hover_text("Input level, before the fader");
+                });
+
+                // Readout and name, as on the web console.
+                let (readout, _) = ui.allocate_exact_size(vec2(inner, 22.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(readout, CornerRadius::same(6), STRIP_INSET);
+                p.rect_stroke(
+                    readout,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, LINE),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    readout.center(),
+                    egui::Align2::CENTER_CENTER,
+                    gain_readout(s.gain),
+                    egui::FontId::proportional(12.0),
+                    FG,
+                );
+                let (name, _) = ui.allocate_exact_size(vec2(inner, 26.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(name, CornerRadius::same(7), strip_color(index + 1));
+                p.text(
+                    name.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("Input {}", index + 1),
+                    egui::FontId::proportional(12.0),
+                    BG,
+                );
+            });
+        });
+}
+
+/// Instrument menu with pictures, as on the server console: `key` is an
+/// `Instrument::key`. `text_size` sizes the label, the picture is twice as tall.
+/// Returns true when the musician picked another instrument.
+fn instrument_menu(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    key: &mut String,
+    width: f32,
+    strip: bool,
+    hint: &str,
+) -> bool {
+    let mut current = Instrument::from_key(key).unwrap_or_default();
+    // "Not set" is dimmed, as the web console's unset strips.
+    let color = if current == Instrument::None {
+        MUTED
+    } else {
+        FG
+    };
+    let mut picked = false;
+    ui.scope(|ui| {
+        // On a strip the label takes up to 2 lines, as on the web console, next to a
+        // smaller arrow; the button keeps one height whatever the name, so that the
+        // faders of every strip stay aligned. The menu keeps the usual spacing.
+        let menu_spacing = ui.spacing().clone();
+        let (picture, text_size, wrap) = if strip {
+            let s = ui.spacing_mut();
+            s.icon_width = 7.0;
+            s.button_padding.x = 4.0;
+            s.item_spacing.x = 4.0;
+            s.interact_size.y = 34.0;
+            (18.0, 10.0, egui::TextWrapMode::Wrap)
+        } else {
+            (22.0, 12.5, egui::TextWrapMode::Truncate)
+        };
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(width)
+            .wrap_mode(wrap)
+            .selected_text((
+                icons::atom(current, picture),
+                RichText::new(current.label())
+                    .size(text_size)
+                    .color(color)
+                    .atom_shrink(true),
+            ))
+            // Every instrument without scrolling.
+            .height(640.0)
+            .show_ui(ui, |ui| {
+                *ui.spacing_mut() = menu_spacing;
+                for i in Instrument::ALL {
+                    let entry = (icons::atom(i, 20.0), i.label());
+                    picked |= ui.selectable_value(&mut current, i, entry).changed();
+                }
+            })
+            .response
+            .on_hover_text(format!("{}\n{hint}", current.label()));
+    });
+    if picked {
+        *key = current.key().to_owned();
+    }
+    picked
+}
+
+/// "C", "L40", "R100": pan position in percent, as on the web console.
+fn pan_label(pan: f32) -> String {
+    let p = (pan.clamp(-1.0, 1.0) * 100.0).round() as i32;
+    match p {
+        0 => "C".into(),
+        p if p < 0 => format!("L{}", -p),
+        p => format!("R{p}"),
+    }
+}
 fn buffer_label(frames: u32) -> String {
     if frames == 0 {
         "Driver default".into()
@@ -1539,6 +2269,46 @@ fn quality_color(value: f64, warn: f64, bad: f64) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_mixer_strip_per_input_up_to_eight() {
+        for channels in 0..=2 {
+            assert_eq!(mixer_strips_for(true, channels), 0, "{channels} inputs");
+        }
+        for channels in 3..=8 {
+            assert_eq!(mixer_strips_for(true, channels), channels);
+        }
+        assert_eq!(mixer_strips_for(true, 18), MIXER_STRIPS);
+        assert_eq!(mixer_strips_for(false, 6), 0);
+    }
+
+    #[test]
+    fn fader_taper_and_readout_match_the_web_console() {
+        assert_eq!(fader_gain(0.0), 0.0);
+        assert_eq!(fader_gain(1.0), MIXER_MAX_GAIN);
+        for g in [0.0, 0.01, 0.5, 1.0, 1.7, MIXER_MAX_GAIN] {
+            assert!((fader_gain(fader_pos(g)) - g).abs() < 1e-5, "{g}");
+        }
+        assert_eq!(fader_pos(10.0), 1.0);
+        assert_eq!(gain_readout(0.0), "-inf");
+        assert_eq!(gain_readout(1.0), "0.0");
+        assert_eq!(gain_readout(2.0), "+6.0");
+        assert_eq!(gain_readout(0.5), "-6.0");
+        assert_eq!(pan_label(0.0), "C");
+        assert_eq!(pan_label(-0.3), "L30");
+        assert_eq!(pan_label(1.0), "R100");
+    }
+
+    #[test]
+    fn strips_share_the_width_within_limits() {
+        // 8 strips fit the default window's card (~800 points) without scrolling.
+        let w = strip_width(800.0, 8);
+        assert!(8.0 * w + 7.0 * STRIP_GAP <= 800.0 && w >= STRIP_MIN_WIDTH);
+        assert_eq!(strip_width(2000.0, 3), STRIP_MAX_WIDTH);
+        assert_eq!(strip_width(300.0, 8), STRIP_MIN_WIDTH);
+        // Same colours as the web console's hsl((id * 67) % 360, 70%, 62%).
+        assert_eq!(strip_color(1), Color32::from_rgb(0xd2, 0xe2, 0x5a));
+    }
 
     #[test]
     fn old_settings_get_the_local_click_and_keep_their_buffer_duration() {

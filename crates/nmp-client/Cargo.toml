@@ -20,6 +20,10 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 getrandom = "0.4"
 thread-priority = "3.1.1"
 socket2 = "0.6.5"
+# Instrument pictures in the GUI (UI only, never on the audio path): SVG icons through
+# egui_extras, and color emoji from the system's emoji font (epaint `color_fonts`).
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 
 # ASIO (low-latency audio interface drivers) on Windows. Build-time requirement:
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.

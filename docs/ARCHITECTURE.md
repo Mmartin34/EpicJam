@@ -348,6 +348,21 @@ on the audio thread.
   tracks anywhere (4 multiply-adds per sample instead of 2), and the N−1 subtraction
   uses the same matrix. More than two tracks would need a protocol change and
   multiply the upload; two covers "voice + instrument" for the price of stereo.
+* **Input mixer (client only).** Interfaces with more inputs than channels sent (a
+  band member with several mics, a drum kit) mix their first 8 inputs (one strip
+  each) in the client before sending: the input callback reads each strip's input
+  and accumulates it into the two sent channels with per-strip coefficients
+  (`audio::mixer_coefficients`: fader, mute, then the server's balance pan law in
+  stereo, or a track choice in "2 tracks" mode). The coefficients are atomics
+  written by the UI and read once per callback; the sum goes through the input gain
+  (master) and a memoryless limiter (`dsp::soft_clip_from`, knee at -0.45 dBFS), as a
+  sum of inputs can exceed full scale: below the knee the mix is sent bit-exact, as
+  without the mixer, and the Sent meters read before the limiter so that a mix too hot
+  still shows above 0 dBFS. Sample by sample, no buffer: no added latency, and the
+  protocol, the upload and the server are unchanged. The band hears the musician's
+  mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
+  the console, `icons.rs`) is a label for the musician only: the server shows the
+  track instruments.
 * **GAIN knob = the client's input gain.** Level differences between musicians come
   from upstream of the software (instrument output, interface preamp, input gain),
   so the fix is the input gain, applied by the **client** before sending: its meters

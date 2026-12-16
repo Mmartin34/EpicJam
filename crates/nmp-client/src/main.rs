@@ -19,6 +19,7 @@ mod build_info;
 mod console;
 mod diag;
 mod gui;
+mod icons;
 mod net;
 mod playback;
 mod probe;
@@ -278,6 +279,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
         input_channel: args.input_channel,
         input_channel_2: args.input_channel_2.unwrap_or(args.input_channel + 1),
         input_mode,
+        mixer: Vec::new(),
         buffer_frames: (args.buffer > 0).then_some(args.buffer),
     };
     let controls = Arc::new(audio::AudioControls::new(

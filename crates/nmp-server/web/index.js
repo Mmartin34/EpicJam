@@ -40,6 +40,7 @@ const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 // browser), otherwise a small inline SVG. Unicode has a single guitar (🎸, kept for the
 // electric guitar): the acoustic guitar and the bass are SVGs, drawn upright then tilted
 // like the emoji. Only the SVGs listed in SVG_ICONS are ever inserted as markup.
+// The native client shows the same pictures (crates/nmp-client/src/icons.rs): keep in sync.
 const ICON_ACOUSTIC_GUITAR = `<svg viewBox="3 3 26 26" aria-hidden="true">
   <g transform="rotate(45 16 16)">
     <rect x="14.2" y="-2" width="3.6" height="4" rx=".8" fill="#5a3415"/>
