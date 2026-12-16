@@ -8,7 +8,6 @@ use anyhow::{bail, Context, Result};
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth;
 use nmp_core::diag::ServerDiag;
-use nmp_core::jitter::JitterBuffer;
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::protocol::{
     is_sealed_server_packet, seal, split_tag, with_default_port, ClickInfo, Packet, RejectReason,
@@ -399,25 +398,6 @@ pub trait FrameSink: Send + 'static {
     /// [`needs`]: Self::needs
     fn on_recovered(&mut self, seq: u32, samples: &[f32]) {
         let _ = (seq, samples);
-    }
-}
-
-/// Normal playback: frames go to the jitter buffer read by the audio output callback.
-impl FrameSink for Arc<Mutex<JitterBuffer>> {
-    fn on_frame(&mut self, seq: u32, samples: &[f32], arrival_us: u64) {
-        if let Ok(mut jb) = self.lock() {
-            jb.push_at(seq, samples, arrival_us);
-        }
-    }
-
-    fn needs(&mut self, seq: u32) -> bool {
-        self.lock().is_ok_and(|jb| jb.needs(seq))
-    }
-
-    fn on_recovered(&mut self, seq: u32, samples: &[f32]) {
-        if let Ok(mut jb) = self.lock() {
-            jb.recover(seq, samples);
-        }
     }
 }
 
