@@ -351,7 +351,9 @@ on the audio thread.
 * **Soundcheck** (`nmp_core::loudness`, admin button): for 8 s every return mix is
   replaced by silence (nobody hears the band while everybody plays at once) and each
   track is measured inside the tick: ITU-R BS.1770 K-weighting (two biquads, the LUFS
-  filter), frames under -55 dB gated out, mean of the rest, and the peak. Then each
+  filter), frames under -55 dB gated out, mean of the rest, and the peak (taken on
+  the frames as received: concealment and declicking ramps in the jitter buffer can
+  overshoot the sent signal and would read as clipping after a late tick). Then each
   track's GAIN is set to `current + (-20 dB - loudness)` and sent with `GainSet`;
   the results (change, and `WARN_CLIP` / `WARN_LOW` above +18 dB / `WARN_NO_SIGNAL`
   under 1.5 s of playing) go to the console and to the client (`Soundcheck`). One shot

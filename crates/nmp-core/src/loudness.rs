@@ -107,12 +107,30 @@ impl LoudnessMeter {
         *self = Self::default();
     }
 
-    /// Feeds one network frame of this track (`FRAME_SIZE` samples).
-    pub fn feed(&mut self, samples: impl Iterator<Item = f32>) {
+    /// Feeds one network frame of this track (`FRAME_SIZE` samples): loudness and peak.
+    /// Tests only: the server measures the loudness on the played stream and the peak
+    /// on the received frames ([`feed_loudness`](Self::feed_loudness),
+    /// [`feed_peak`](Self::feed_peak)), since playout can overshoot.
+    #[cfg(test)]
+    fn feed(&mut self, samples: impl Iterator<Item = f32>) {
+        let mut peak = self.peak;
+        self.feed_loudness(samples.inspect(|x| peak = peak.max(x.abs())));
+        self.peak = peak;
+    }
+
+    /// Records the peak of samples as the musician sent them. Kept apart from the
+    /// loudness when that is measured on the played stream: concealment and its
+    /// declicking ramps can overshoot the sent signal and would read as clipping.
+    pub fn feed_peak(&mut self, samples: impl Iterator<Item = f32>) {
+        self.peak = samples.fold(self.peak, |p, x| p.max(x.abs()));
+    }
+
+    /// Feeds one frame of this track to the loudness only (consecutive frames: the
+    /// K-weighting filters run across them).
+    pub fn feed_loudness(&mut self, samples: impl Iterator<Item = f32>) {
         let mut sq = 0.0f32;
         let mut n = 0u32;
         for x in samples {
-            self.peak = self.peak.max(x.abs());
             let y = self.k.highpass.process(self.k.shelf.process(x));
             sq += y * y;
             n += 1;

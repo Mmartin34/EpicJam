@@ -392,7 +392,8 @@ impl Engine {
                 ..
             } => {
                 let tick_wait = self.next_tick_us.saturating_sub(arrival_us);
-                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us, tick_wait) {
+                let soundcheck = self.soundcheck_frames > 0;
+                if let Err(e) = s.on_audio(seq, codec, payload, arrival_us, tick_wait, soundcheck) {
                     debug!(client = s.id, "bad audio payload: {e}");
                 }
             }
