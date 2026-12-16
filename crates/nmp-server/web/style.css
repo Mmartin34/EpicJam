@@ -154,6 +154,7 @@ tr:last-child td { border-bottom: 0; }
 .strip .inst.unset { color: var(--dim); }
 .strip .inst.unset .pic { opacity: .45; filter: grayscale(1); }
 .strip .inst .pic { font-size: 22px; line-height: 1; flex: none; }
+.strip .inst .pic svg { display: block; width: 1em; height: 1em; overflow: visible; }
 .strip .inst .lbl { min-width: 0; line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: calc(5 * 1.35em); white-space: pre-line; }
 .strip .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
