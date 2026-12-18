@@ -49,6 +49,7 @@
 //! | POST   | `/api/users/{name}/block`         | admin: `{ minutes? }` (none = until unblocked) |
 //! | POST   | `/api/users/{name}/unblock`       | admin                            |
 //! | POST   | `/api/server/stop`                | admin: stop the server (audio + panel) |
+//! | GET    | `/api/admin/report`               | admin: troubleshooting archive (ZIP) |
 //! | GET    | `/help`                           | help page                        |
 
 use crate::chat::{ChatHub, IceConfig};
@@ -71,6 +72,8 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::BodyExt;
 use nmp_core::metronome::MetronomeSettings;
+use nmp_support::logs::LogTarget;
+use nmp_support::report::Report;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -146,6 +149,16 @@ pub struct WebContext {
     pub ice: IceConfig,
     /// Notified when an admin stops the server from the control room.
     pub stop: Arc<Notify>,
+    pub support: Support,
+}
+
+/// What a troubleshooting archive needs besides the live state.
+#[derive(Debug, Clone, Default)]
+pub struct Support {
+    /// The server's log files, if it writes any.
+    pub logs: Option<LogTarget>,
+    /// Effective configuration, secrets left out.
+    pub config: String,
 }
 
 #[derive(Clone)]
@@ -162,6 +175,7 @@ struct AppState {
     secure_cookies: bool,
     chat: Arc<ChatHub>,
     stop: Arc<Notify>,
+    support: Arc<Support>,
 }
 
 /// Failed web logins per key (`ip:...` and `user:...`) in the current window.
@@ -243,6 +257,7 @@ pub fn router(ctx: WebContext) -> Router {
         secure_cookies: ctx.secure_cookies,
         chat: Arc::new(ChatHub::new(ctx.ice)),
         stop: ctx.stop,
+        support: Arc::new(ctx.support),
     };
     let protected = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -286,6 +301,7 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/users/{name}/block", post(block_user))
         .route("/api/users/{name}/unblock", post(unblock_user))
         .route("/api/server/stop", post(stop_server))
+        .route("/api/admin/report", get(troubleshooting_report))
         .route("/help", get(|| async { Html(HELP_HTML) }))
         .layer(middleware::from_fn_with_state(state.clone(), require_login));
     // Lifts expired blocks (needs the tokio runtime; absent in some unit tests).
@@ -813,6 +829,81 @@ async fn stop_server(State(s): State<AppState>, Extension(u): Extension<CurrentU
     }
     s.stop.notify_one();
     StatusCode::ACCEPTED.into_response()
+}
+
+/// `GET /api/admin/report` (admin): a ZIP to send to whoever helps with a problem:
+/// server version and configuration (no secret), machine, live state (musicians,
+/// link statistics, late ticks), client downloads and the log files. Built in a
+/// blocking task, never by the engine.
+async fn troubleshooting_report(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    tracing::info!(by = %u.0.username, "troubleshooting archive requested");
+    let snapshot = s.control.snapshot();
+    let built = tokio::task::spawn_blocking(move || {
+        let mut r = Report::new();
+        r.text(
+            "server.txt",
+            &format!(
+                "EpicJam server {}\nuptime: {} s\n\n{}",
+                nmp_core::VERSION,
+                nmp_support::system::uptime().as_secs(),
+                s.support.config
+            ),
+        );
+        r.system();
+        r.text(
+            "state.json",
+            &serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
+        );
+        let clients: String = s
+            .join
+            .clients
+            .list()
+            .iter()
+            .map(|c| format!("{}  {} bytes  id {}\n", c.file, c.size, c.fingerprint))
+            .collect();
+        r.text("client-downloads.txt", &clients);
+        if let Some(logs) = &s.support.logs {
+            r.logs(logs);
+        }
+        r.finish()
+    })
+    .await;
+    match built {
+        Ok(Ok(zip)) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!(
+                        "attachment; filename=\"{}\"",
+                        nmp_support::report::file_name("server")
+                    ),
+                ),
+            ],
+            zip,
+        )
+            .into_response(),
+        Ok(Err(e)) => {
+            tracing::error!("troubleshooting archive: {e}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot build the archive",
+            )
+        }
+        Err(e) => {
+            tracing::error!("troubleshooting archive task: {e}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot build the archive",
+            )
+        }
+    }
 }
 
 /// Lifts expired blocks and gives the engine the credentials back.

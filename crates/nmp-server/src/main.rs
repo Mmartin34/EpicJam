@@ -8,26 +8,14 @@ use nmp_server::downloads::ClientDir;
 use nmp_server::sequence::{self, ChannelMap, Library};
 use nmp_server::users::UserStore;
 use nmp_server::{engine, stun, tls, web};
+use nmp_support::logs::{self, LogTarget, RotatingFile};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = ServerArgs::parse();
-    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    match &args.log_file {
-        Some(path) => {
-            let file = std::fs::File::create(path)
-                .with_context(|| format!("cannot create log file {}", path.display()))?;
-            tracing_subscriber::fmt()
-                .with_env_filter(filter())
-                .with_ansi(false)
-                .with_writer(std::sync::Mutex::new(file))
-                .init();
-        }
-        None => tracing_subscriber::fmt().with_env_filter(filter()).init(),
-    }
+    // Before any log file is touched: the container runs it every few seconds.
     if args.healthcheck {
         let port = args.http_bind.port();
         let ok = std::net::TcpStream::connect_timeout(
@@ -37,6 +25,51 @@ async fn main() -> anyhow::Result<()> {
         .is_ok();
         std::process::exit(if ok { 0 } else { 1 });
     }
+    let log_target = init_logging(&args);
+    let result = run(args, log_target).await;
+    if let Err(e) = &result {
+        tracing::error!("{e:#}");
+    }
+    logs::mark_clean_exit();
+    result
+}
+
+/// Crash notes, console and log file (--log-file, default <data>/logs/server.log,
+/// rotated at each start). A log file that cannot be opened (read-only data folder)
+/// only leaves the console.
+fn init_logging(args: &ServerArgs) -> Option<LogTarget> {
+    nmp_support::crash::install();
+    let target = if args.no_log_file {
+        None
+    } else {
+        Some(LogTarget::from_path(&args.resolved_log_file()))
+    };
+    match target.map(|t| (RotatingFile::open(t.clone()), t)) {
+        Some((Ok(file), target)) => {
+            let crashed = target.previous_run_crashed();
+            logs::init("info", Some((file, "info")));
+            tracing::info!(path = %target.path(0).display(), "log file");
+            if crashed {
+                tracing::warn!(
+                    "the previous run did not end normally (see {})",
+                    target.path(1).display()
+                );
+            }
+            Some(target)
+        }
+        Some((Err(e), target)) => {
+            logs::init("info", None);
+            tracing::warn!(dir = %target.dir().display(), "no log file: {e}");
+            None
+        }
+        None => {
+            logs::init("info", None);
+            None
+        }
+    }
+}
+
+async fn run(args: ServerArgs, log_target: Option<LogTarget>) -> anyhow::Result<()> {
     let data = args.data_dir.clone();
     tracing::info!("EpicJam server {}", nmp_core::VERSION);
     // A relative default ("data") depends on the working directory: show where the
@@ -135,6 +168,10 @@ async fn main() -> anyhow::Result<()> {
         secure_cookies: tls.is_some() || args.cookie_secure,
         ice,
         stop: Default::default(),
+        support: web::Support {
+            logs: log_target,
+            config: args.summary(),
+        },
     };
     web::serve(args.http_bind, ctx, tls, shutdown_signal())
         .await

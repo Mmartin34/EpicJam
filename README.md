@@ -77,6 +77,9 @@ a server exposed to the internet and handling live audio needs.
 * Adaptive link: a congested or lossy direction (Wi-Fi, saturated upload) switches
   to ADPCM with redundant copies of the previous frames, still with no codec delay,
   so isolated lost packets are rebuilt instead of concealed; back to PCM when clean.
+* Silence frames: while a musician (or the whole band) is not playing, packets carry
+  no sound, just a few bytes (-72 % up, -86 % for a stereo return mix), and the first
+  note goes out at once: no added latency.
 * Stereo return mix, or its mono fold-down to halve the download (each musician's
   choice, in the client); inputs
   sent as **mono**, as a **stereo** pair (any two channels: keyboards, stereo effects),
@@ -109,7 +112,9 @@ a server exposed to the internet and handling live audio needs.
 
 **Control room (web)**
 * Console-style mixer: one strip per musician (fader, peak meter, mute, pan, stereo,
-  self-monitor, jitter buffer), sequence, click and master strips.
+  self-monitor, jitter buffer), sequence, click and master strips. Each meter holds its
+peak for a moment, then lets it fall; the held value is shown above the fader (orange
+above -12 dBFS, red near 0; click to reset).
 * Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
   link mode of each direction) and the musicians' latency diagnoses.
 * **Video wall and text chat**: small camera tiles (240x180, peer-to-peer between
@@ -288,6 +293,7 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_JITTER_FRAMES` | `2` | starting jitter buffer per musician (frames of 1.33 ms) |
 | `NMP_JITTER_FIXED` | off | keep jitter buffers fixed instead of statistical |
 | `NMP_CODEC_FIXED` | off | always PCM16, never switch a bad link to ADPCM + redundancy |
+| `NMP_NO_SILENCE_FRAMES` | off | always send the full return mix, even when nobody plays |
 | `NMP_STUN_URLS` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | public STUN for the browsers' video wall, queried by the browsers themselves (no port to forward; the providers see the musicians' public IPs, never media; two ports because some networks block UDP 3478). Comma-separated `stun:host[:port]` (max 4, no `turn:`), or `none` |
 | `NMP_STUN_BIND` / `NMP_NO_STUN` | `0.0.0.0:3478` / off | own STUN server, or disable it. Only useful from the internet if this UDP port is forwarded: with `NMP_STUN_URLS=none` it keeps the musicians' IPs in-house |
 | `NMP_MAX_CLIENTS` / `NMP_CLIENT_TIMEOUT_SECS` | `16` / `5` | capacity, silence before a musician is dropped |
@@ -296,8 +302,15 @@ Environment variables (see `docker-compose.yml` or `packaging/linux/epicjam.env`
 | `NMP_NO_TLS` / `NMP_COOKIE_SECURE` | off | plain HTTP behind a TLS reverse proxy (keep cookies Secure) |
 | `NMP_SEQ_CHANNELS` | `1,2:4,5` | sequence channels: music left,right : click left,right |
 | `NMP_CLIENTS_DIR` / `NMP_FFMPEG` | auto | client downloads folder, ffmpeg executable (default: next to the server, else `PATH`) |
-| `NMP_LOG_FILE` | none | also write the logs to this file (background services) |
+| `NMP_LOG_FILE` | `<data>/logs/server.log` | log file, rotated at each start and at 8 MB (the 5 previous ones are kept as `server.1.log`...) |
+| `NMP_NO_LOG_FILE` | off | console logs only |
 | `RUST_LOG` | `info` | log level |
+
+**Troubleshooting**: admins get a **Troubleshooting** button at the top of the control
+room (also on the **Users** page): a ZIP with the server's log files (current and previous runs), its version
+and configuration (no password), the machine's description and the live state
+(musicians, link statistics, late ticks). A run that did not end normally (crash,
+killed) is reported at the next start.
 
 ### Using the control room
 
@@ -430,7 +443,8 @@ per track in "2 tracks" mode, shown with a picture on your strip in the console)
 track in "2 tracks" mode; it is also your strip's GAIN knob in the console, which an
 admin or a soundcheck may set: the slider follows), **Return mix** (stereo, or mono
 for half the download), local monitor (prefer your interface's
-direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode,
+direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode
+(it then shows the size it chose; off: a fixed size of your choice),
 test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
 channels as left and right) or **2 tracks** (two channels sent as separate tracks,
 each with its own strip on the server, e.g. voice + guitar), buffer). The version and
@@ -440,7 +454,13 @@ so that what you play reaches the band exactly on the beat; the server then stop
 sending you its click, and the client shows how far ahead it plays (fine tuning in
 ms, usually 0). No added latency. During a soundcheck the client tells you to play
 and then shows the result. Tiles show round trip (with the link mode of each direction),
-jitter buffer, device block and dropouts. **Diagnose latency** measures for ~5 s,
+jitter buffer, device block and **dropouts of the last 20 s** with a per-second curve
+of the last 2 minutes (a transient problem shows as a burst, not as a total that
+never goes down). The session card shows the data sent and received (MB) and the
+current rates; **Hear myself through the server** (at connection; the S button of
+your strip switches it live) makes the server add your own signal to your mix, after
+the whole round trip: a test of what the band hears, not a monitor to play with (use
+**Local monitor** or your interface's direct monitoring). **Diagnose latency** measures for ~5 s,
 while you keep playing, and shows how many milliseconds each stage adds (sound card,
 your Ethernet/Wi-Fi link, internet, server link and buffers, both directions) and
 what to fix; the result also appears on the server's web panel.
@@ -454,6 +474,7 @@ nmp-client probe --server jam.example.com --user alice      # latency without a 
 nmp-client run --server jam.example.com --user alice \
   --input-device "Scarlett" --input-channel 0 --buffer 128  # play
 nmp-client diagnose --server jam.example.com --user alice   # same options as run: latency per stage
+nmp-client report                               # troubleshooting archive (logs, machine, devices)
 nmp-client version                              # version, build time, id
 ```
 
@@ -464,7 +485,7 @@ Useful `run` options: `--host ASIO|WASAPI|PipeWire|ALSA`, `--stereo-input` (send
 `--click-offset-ms`), `--input-gain-db 6`
 (and `--input-gain-db-2`), `--instrument voice` (with `--split-tracks`:
 `--instrument voice,acoustic-guitar`; `nmp-client run --help` lists the keys),
-`--mono-mix`, `--test-tone`, `--local-monitor 0.8`,
+`--mono-mix`, `--no-silence-frames`, `--test-tone`, `--local-monitor 0.8`,
 `--self-monitor`, `--output-gain 0.8`, `--jitter-frames 2`, `--no-auto-jitter`.
 Without a port, the server's default audio port 7400 is used.
 
@@ -478,9 +499,23 @@ Without a port, the server's default audio port 7400 is used.
 * Run your interface at **48 kHz** if it can (otherwise the client converts, ~0.5 ms).
 * Ethernet rather than Wi-Fi, headphones, close uploads and streaming. If you hear
   crackles, the jitter buffer grows by itself (**Auto**); otherwise raise the buffer.
-* Logs: the release window has no console; to capture them, run it from a terminal
-  with `RUST_LOG=debug` (Windows `cmd`: `set RUST_LOG=debug` then
-  `nmp-client-windows-x86_64.exe gui 2> client.log`).
+* **ASIO buffer "not supported"**: many ASIO drivers accept only the buffer size set
+  in their own control panel, which the panel or another audio application can change
+  at any time. The client then uses the nearest size the driver accepts (the Buffer
+  list marks the others "not accepted now", and the Audio interface card says which
+  size is used); to get yours back, set it in the driver's control panel or close the
+  other application.
+
+**Troubleshooting**: the client writes log files (with the driver opening steps) to
+`%LOCALAPPDATA%\EpicJam\logs` (Windows), `~/.local/state/epicjam/logs` (Linux) or
+`~/Library/Application Support/EpicJam/logs` (macOS), keeping the 5 previous runs; a
+crash (panic, fatal signal, native exception in a driver) is noted in the log. The
+**Create troubleshooting report** button (or `nmp-client report`) saves a ZIP with
+the logs, the machine, the audio setup and settings (no password) and the session's
+statistics in your Downloads folder, to send to whoever helps you. After a run that
+did not end normally, the window offers it at the next start. On Linux, a real-time
+audio thread that exceeds its CPU budget (`SIGXCPU`, which would kill the process) is
+logged instead.
 
 ### Building the clients
 
@@ -519,6 +554,7 @@ cargo test --workspace          # unit tests + end-to-end engine tests over UDP 
 crates/
   nmp-core/     pure building blocks: protocol, auth, codecs, adaptive link, jitter buffer, diagnosis model, metronome, DSP, resampler
   nmp-netprobe/ first-hop (local link) RTT probe, shared by client and server
+  nmp-support/  troubleshooting shared by client and server: log files, crash notes, system info, report archive
   nmp-server/   real-time engine, mixer, sequences, recorder, users/TLS, web control room (web/)
   nmp-client/   audio I/O (ASIO, WASAPI, PipeWire, ALSA, CoreAudio), networking, desktop GUI, probe, diagnosis
 docs/           architecture and images

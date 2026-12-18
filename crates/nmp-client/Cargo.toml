@@ -8,11 +8,11 @@ license.workspace = true
 [dependencies]
 nmp-core = { workspace = true }
 nmp-netprobe = { workspace = true }
+nmp-support = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 cpal = "0.18"
 rtrb = "0.4"
 ctrlc = "3"
@@ -20,6 +20,10 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 getrandom = "0.4"
 thread-priority = "3.1.1"
 socket2 = "0.6.5"
+
+# Icon of the Windows executable, compressed in build.rs (pure Rust).
+[build-dependencies]
+miniz_oxide = "0.8"
 
 # ASIO (low-latency audio interface drivers) on Windows. Build-time requirement:
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.

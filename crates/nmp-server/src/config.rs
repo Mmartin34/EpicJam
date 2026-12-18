@@ -43,6 +43,11 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_CODEC_FIXED")]
     pub codec_fixed: bool,
 
+    /// Always send the full return mix. By default, after 200 ms below -70 dBFS (nobody
+    /// playing), mixes go out as silence frames of a few bytes (no added latency).
+    #[arg(long, env = "NMP_NO_SILENCE_FRAMES")]
+    pub no_silence_frames: bool,
+
     /// UDP address of the STUN server used by the browsers' video chat (separate from
     /// the audio port, which stays dedicated to the engine).
     #[arg(long, env = "NMP_STUN_BIND", default_value = "0.0.0.0:3478")]
@@ -132,10 +137,14 @@ pub struct ServerArgs {
     #[arg(long, env = "NMP_FFMPEG")]
     pub ffmpeg: Option<PathBuf>,
 
-    /// Also write the logs to this file (truncated at start), e.g. when the server
-    /// runs in the background without a console.
+    /// Log file, rotated at each start and when it grows (the previous ones are kept as
+    /// `<name>.1.log` ... `<name>.5.log`). Default: `<data>/logs/server.log`.
     #[arg(long, env = "NMP_LOG_FILE")]
     pub log_file: Option<PathBuf>,
+
+    /// Log to the console only (no log file).
+    #[arg(long, env = "NMP_NO_LOG_FILE", conflicts_with = "log_file")]
+    pub no_log_file: bool,
 
     /// Create the data directory (admin account, secret, TLS certificate), then exit.
     /// Used by installers; a generated admin password is written to
@@ -173,6 +182,42 @@ impl ServerArgs {
         }
         Ok(self.admin_password.clone())
     }
+    /// Log file to write (see `log_file`).
+    pub fn resolved_log_file(&self) -> PathBuf {
+        self.log_file
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("logs").join("server.log"))
+    }
+
+    /// Effective configuration for a troubleshooting archive. Lists fields one by one
+    /// so a secret (admin password, its file) can never slip in.
+    pub fn summary(&self) -> String {
+        format!(
+            "audio bind: {}\nhttp bind: {}\npublic audio address: {:?}\n\
+             jitter frames: {} (fixed: {})\ncodec fixed: {}\nsilence frames: {}\nmax clients: {}\n\
+             client timeout: {} s\nTLS: {} (cookie secure: {})\nSTUN: {} on {} / urls {}\n\
+             data dir: {}\nclients dir: {}\nffmpeg: {}\nsequence channels: {}\n",
+            self.audio_bind,
+            self.http_bind,
+            self.public_audio_addr,
+            self.jitter_frames,
+            self.jitter_fixed,
+            self.codec_fixed,
+            !self.no_silence_frames,
+            self.max_clients,
+            self.client_timeout_secs,
+            if self.no_tls { "off" } else { "on" },
+            self.cookie_secure,
+            if self.no_stun { "off" } else { "on" },
+            self.stun_bind,
+            self.stun_urls,
+            self.data_dir.display(),
+            self.resolved_clients_dir().display(),
+            self.resolved_ffmpeg().display(),
+            self.seq_channels,
+        )
+    }
+
     /// ffmpeg to use (see `ffmpeg`).
     pub fn resolved_ffmpeg(&self) -> PathBuf {
         if let Some(f) = &self.ffmpeg {
@@ -214,6 +259,7 @@ impl ServerArgs {
             jitter_target: self.jitter_frames,
             jitter_auto: !self.jitter_fixed,
             adaptive_codec: !self.codec_fixed,
+            silence_frames: !self.no_silence_frames,
             max_clients: self.max_clients,
             client_timeout: Duration::from_secs(self.client_timeout_secs),
             ..EngineConfig::default()
@@ -237,6 +283,8 @@ pub struct EngineConfig {
     pub jitter_auto: bool,
     /// Adaptive link modes (see `nmp_core::link`); `false` = PCM16 only.
     pub adaptive_codec: bool,
+    /// Quiet return mixes sent as silence frames (see `nmp_core::link::SilenceGate`).
+    pub silence_frames: bool,
     pub max_clients: usize,
     pub client_timeout: Duration,
     /// How often the engine publishes a snapshot for the web UI.
@@ -257,6 +305,7 @@ impl Default for EngineConfig {
             jitter_capacity: 128,
             jitter_auto: true,
             adaptive_codec: true,
+            silence_frames: true,
             max_clients: 16,
             client_timeout: Duration::from_secs(5),
             snapshot_interval: Duration::from_millis(100),

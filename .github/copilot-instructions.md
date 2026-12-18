@@ -9,8 +9,9 @@ adds buffering, copying or a hop on the audio path.
 ## Workspace layout
 
 - `crates/nmp-core` — pure, I/O-free logic: `protocol` (wire format), `codec`
-  (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames),
-  `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`), `diag`
+  (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames, empty
+  silence frames), `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`;
+  `SilenceGate` turns quiet frames into silence frames at the same packet rate), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
@@ -21,6 +22,12 @@ adds buffering, copying or a hop on the audio path.
 - `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,
   shared by client and server; blocking, so never call it from the engine or a callback
   (the server runs it on `lanprobe`'s helper thread).
+- `crates/nmp-support` — troubleshooting shared by client and server: `logs` (rotating
+  log files, `tracing` setup; lines go through a bounded queue to a writer thread so
+  logging never blocks the engine), `crash` (panic backtrace, fatal signal / native
+  exception notes, Linux `SIGXCPU` guard), `system`, `report` (ZIP via
+  `nmp_core::archive`). Server: `GET /api/admin/report`; client: report button and
+  `nmp-client report`. Never log from audio callbacks.
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
   `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
   `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),

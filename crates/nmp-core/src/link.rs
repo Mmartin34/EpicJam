@@ -25,7 +25,14 @@
 //!
 //! Back to PCM after [`CLEAN_REPORTS`] clean reports; if the link degrades again
 //! shortly after, that hold doubles (up to [`MAX_CLEAN_REPORTS`]) to avoid flapping.
+//!
+//! In every mode, a sender that has been quiet for a while sends silence frames
+//! instead (empty payload, see [`SilenceGate`]): a musician between songs, or a
+//! return mix while nobody plays, costs a few bytes per packet instead of the whole
+//! frame. No added latency: each frame is decided on its own samples, so the first
+//! loud sample is sent in its own frame.
 
+use crate::audio::frames_for_ms;
 use crate::codec::{
     adpcm_block_len, decoder_for, AdpcmEncoder, AudioDecoder, AudioEncoder, CodecError, CodecId,
     Pcm16, Pcm16Stereo, MAX_REDUNDANCY,
@@ -216,9 +223,39 @@ impl LinkAdapter {
     }
 }
 
+/// A frame whose samples all stay below this (-70 dBFS, about 10 steps of 16-bit
+/// PCM) is quiet: below the hiss of most interfaces and amps, so a quiet input is
+/// really silent, while a note fading out stays above it long enough.
+pub const SILENCE_PEAK: f32 = 3.2e-4;
+/// Quiet time before silence frames are sent: the tail of a note or a reverb that
+/// dips below [`SILENCE_PEAK`] for a moment is still sent as is.
+pub const SILENCE_HANGOVER_MS: u64 = 200;
+
+/// Decides, frame by frame, when a sender may send silence instead of its samples:
+/// after [`SILENCE_HANGOVER_MS`] of frames below [`SILENCE_PEAK`]. One sample above
+/// it sends its frame at once (the decision never waits for later frames).
+#[derive(Debug, Clone, Default)]
+pub struct SilenceGate {
+    quiet_frames: u64,
+}
+
+impl SilenceGate {
+    /// Feeds one frame; true when it can be sent as silence.
+    pub fn is_silent(&mut self, frame: &[f32]) -> bool {
+        if frame.iter().any(|s| s.abs() > SILENCE_PEAK) {
+            self.quiet_frames = 0;
+            return false;
+        }
+        self.quiet_frames = self.quiet_frames.saturating_add(1);
+        self.quiet_frames > frames_for_ms(SILENCE_HANGOVER_MS)
+    }
+}
+
 /// Sender side: encodes frames in the requested mode. Keeps the ADPCM blocks of the
 /// previous frames to append them as redundancy. Allocation-free after `new`.
 pub struct LinkEncoder {
+    /// `None`: silence frames disabled, quiet frames are sent as they are.
+    gate: Option<SilenceGate>,
     mono: AdpcmEncoder<1>,
     stereo: AdpcmEncoder<2>,
     /// Previous ADPCM blocks, newest first.
@@ -233,12 +270,20 @@ impl LinkEncoder {
     pub fn new(samples_per_channel: usize) -> Self {
         let cap = adpcm_block_len(samples_per_channel, 2);
         Self {
+            gate: Some(SilenceGate::default()),
             mono: AdpcmEncoder::default(),
             stereo: AdpcmEncoder::default(),
             history: std::array::from_fn(|_| Vec::with_capacity(cap)),
             history_len: 0,
             history_channels: 0,
             block: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Silence frames on (default) or off (every frame sent as it is).
+    pub fn set_silence_frames(&mut self, on: bool) {
+        if on != self.gate.is_some() {
+            self.gate = on.then(SilenceGate::default);
         }
     }
 
@@ -253,6 +298,16 @@ impl LinkEncoder {
         out: &mut Vec<u8>,
     ) -> CodecId {
         let stereo = channels == 2;
+        if self.gate.as_mut().is_some_and(|g| g.is_silent(pcm)) {
+            // Nothing to copy as redundancy: a lost silence frame is concealed with
+            // what came before it, which was quiet too.
+            self.history_len = 0;
+            return if stereo {
+                CodecId::SilenceStereo
+            } else {
+                CodecId::Silence
+            };
+        }
         let LinkMode::Adpcm { redundancy } = mode else {
             self.history_len = 0;
             return if stereo {
@@ -409,6 +464,57 @@ mod tests {
             "no mono copy in a stereo packet"
         );
         assert!(dec.stereo());
+    }
+
+    #[test]
+    fn quiet_frames_become_silence_after_the_hangover_and_loud_ones_go_out_at_once() {
+        let hangover = frames_for_ms(SILENCE_HANGOVER_MS) as usize;
+        let mut enc = LinkEncoder::new(N);
+        let mut dec = LinkDecoder::new(N);
+        let mut p = Vec::new();
+        let quiet = frame(1e-4);
+        for _ in 0..hangover {
+            p.clear();
+            assert_eq!(enc.encode(&quiet, 1, LinkMode::Pcm, &mut p), CodecId::Pcm16);
+        }
+        p.clear();
+        let id = enc.encode(&quiet, 1, LinkMode::Pcm, &mut p);
+        assert_eq!((id, p.len()), (CodecId::Silence, 0));
+        assert_eq!(dec.frames(id as u8, &p).unwrap(), 1);
+        assert!(dec.decode(&p, 0).unwrap().iter().all(|&s| s == 0.0));
+        // One loud sample: its frame is sent as it is, in any mode.
+        let mut onset = quiet.clone();
+        onset[N - 1] = 0.5;
+        p.clear();
+        assert_eq!(
+            enc.encode(&onset, 1, LinkMode::DEGRADED, &mut p),
+            CodecId::Adpcm
+        );
+        assert_eq!(
+            dec.frames(CodecId::Adpcm as u8, &p).unwrap(),
+            1,
+            "no copy of silence"
+        );
+        // Stereo, and the gate can be turned off.
+        let mut enc = LinkEncoder::new(N);
+        let silent = vec![0.0; 2 * N];
+        let ids: Vec<_> = (0..=hangover)
+            .map(|_| enc.encode(&silent, 2, LinkMode::Pcm, &mut Vec::new()))
+            .collect();
+        assert_eq!(ids[hangover], CodecId::SilenceStereo);
+        enc.set_silence_frames(false);
+        assert_eq!(
+            enc.encode(&silent, 2, LinkMode::Pcm, &mut Vec::new()),
+            CodecId::Pcm16Stereo
+        );
+    }
+
+    #[test]
+    fn a_silence_payload_must_be_empty() {
+        let mut dec = LinkDecoder::new(N);
+        dec.frames(CodecId::SilenceStereo as u8, &[]).unwrap();
+        assert!(dec.stereo());
+        assert!(dec.decode(&[1], 0).is_err());
     }
 
     #[test]

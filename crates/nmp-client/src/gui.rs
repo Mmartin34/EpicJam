@@ -8,6 +8,7 @@
 //! handshake runs on a helper thread so the window stays responsive.
 
 use crate::audio::{self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMode};
+use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::net::Connection;
 use crate::session::{LocalClickState, Session, SessionStatus};
 use anyhow::{anyhow, Result};
@@ -22,6 +23,8 @@ use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -168,6 +171,13 @@ enum Diagnosis {
     Failed(String),
 }
 
+/// Troubleshooting archive being written on a helper thread, or its outcome.
+enum ReportState {
+    Writing(Receiver<Result<PathBuf>>),
+    Done(PathBuf),
+    Failed(String),
+}
+
 pub struct ClientApp {
     settings: Settings,
     /// Never persisted: typed at each launch.
@@ -185,13 +195,29 @@ pub struct ClientApp {
     input_meter_2: f32,
     output_meter: f32,
     diagnosis: Option<Diagnosis>,
+    /// Per-second dropouts and traffic of the current session.
+    history: History,
+    report: Option<ReportState>,
+    /// The previous run did not end normally: offer a troubleshooting archive.
+    previous_crashed: bool,
 }
 
-/// Opens the window and blocks until it is closed.
-pub fn run() -> Result<()> {
+/// Window icon size (the window manager scales it down for the title bar).
+const ICON_SIZE: u32 = 64;
+
+/// Opens the window and blocks until it is closed. previous_crashed: the last run
+/// did not end normally (see support::init_logging).
+pub fn run(previous_crashed: bool) -> Result<()> {
+    let icon = egui::IconData {
+        rgba: crate::icon::rgba(ICON_SIZE),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EpicJam")
+            .with_app_id("epicjam")
+            .with_icon(icon)
             .with_inner_size([880.0, 720.0])
             .with_min_inner_size([420.0, 480.0]),
         // Only user settings are persisted, not window geometry: a saved minimized or
@@ -204,7 +230,7 @@ pub fn run() -> Result<()> {
         // saved by older builds, so this name must never have stored any.
         "epicjam-client",
         options,
-        Box::new(|cc| Ok(Box::new(ClientApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ClientApp::new(cc, previous_crashed)))),
     )
     .map_err(|e| anyhow!("GUI error: {e}"))
 }
@@ -245,7 +271,7 @@ fn apply_style(ctx: &egui::Context) {
 }
 
 impl ClientApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, previous_crashed: bool) -> Self {
         apply_style(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
@@ -273,6 +299,9 @@ impl ClientApp {
             input_meter_2: 0.0,
             output_meter: 0.0,
             diagnosis: None,
+            history: History::default(),
+            report: None,
+            previous_crashed,
         };
         app.refresh_devices();
         app
@@ -300,6 +329,75 @@ impl ClientApp {
             rx,
             started: Instant::now(),
         });
+    }
+
+    /// Writes a troubleshooting archive on a helper thread: what the window knows
+    /// (settings, audio setup, session, diagnosis) plus the machine and the logs.
+    fn start_report(&mut self, ctx: &egui::Context) {
+        if matches!(self.report, Some(ReportState::Writing(_))) {
+            return;
+        }
+        let sections = self.report_sections();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::support::write_report(&sections, None));
+            ctx.request_repaint();
+        });
+        self.report = Some(ReportState::Writing(rx));
+    }
+
+    fn poll_report(&mut self) {
+        let Some(ReportState::Writing(rx)) = &self.report else {
+            return;
+        };
+        self.report = match rx.try_recv() {
+            Ok(Ok(path)) => Some(ReportState::Done(path)),
+            Ok(Err(e)) => Some(ReportState::Failed(format!("{e:#}"))),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Some(ReportState::Failed("aborted".into())),
+        };
+    }
+
+    /// Text parts of a troubleshooting archive. Cheap: no driver is opened (a running
+    /// ASIO driver must not be disturbed), the device list is the one shown.
+    fn report_sections(&self) -> Vec<(&'static str, String)> {
+        let mut audio = format!(
+            "hosts: {}\npreferred: {}\nused: {}\n\n{}",
+            self.hosts.join(", "),
+            self.preferred_host,
+            self.effective_host(),
+            self.devices.describe()
+        );
+        let (block_in, block_out) = self.controls.device_blocks();
+        let (lat_in, lat_out) = self.controls.device_latencies();
+        audio += &format!(
+            "\ndevice blocks: in {block_in} / out {block_out} samples\n\
+             driver latency: in {lat_in} / out {lat_out} us\n"
+        );
+        let mut sections = vec![
+            ("settings.txt", format!("{:#?}\n", self.settings)),
+            ("audio.txt", audio),
+        ];
+        if let Some(session) = self.session() {
+            let mut text = format!("{:#?}\n", session.status());
+            if let Some(info) = session.stream_info() {
+                text += &format!("\n{info:#?}\n");
+            }
+            text += &format!(
+                "\ndropouts per second (last {} s, oldest first):\n{:?}\n",
+                SPAN_S,
+                self.history.per_second()
+            );
+            sections.push(("session.txt", text));
+        }
+        if let Some(Diagnosis::Done(a)) = &self.diagnosis {
+            sections.push(("diagnosis.txt", format!("{a:#?}\n")));
+        }
+        if let Some(e) = &self.error {
+            sections.push(("last-error.txt", format!("{e}\n")));
+        }
+        sections
     }
 
     fn poll_diagnosis(&mut self) {
@@ -377,11 +475,13 @@ impl ClientApp {
         if let Some(e) = self.session().and_then(|s| s.status().audio_error) {
             // Dropping the session closes the driver cleanly (no streaming after a reset
             // request, which crashes some ASIO drivers).
+            tracing::error!("{e}: closing the session");
             self.state = State::Idle;
             self.error = Some(format!("{e}. Session closed: connect again."));
             return;
         }
         if let Some(why) = self.session().and_then(|s| s.status().closed) {
+            tracing::warn!("{why}: session closed");
             self.state = State::Idle;
             self.error = Some(format!("{why}. Session closed."));
             return;
@@ -407,9 +507,11 @@ impl ClientApp {
                 session.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
                 session.set_mono_mix(!self.settings.stereo_mix);
                 session.set_instruments(self.settings.instruments());
+                self.history = History::default();
                 State::Connected(Box::new(session))
             }
             Err(e) => {
+                tracing::error!("cannot start the session: {e:#}");
                 self.error = Some(format!("{e:#}"));
                 State::Idle
             }
@@ -557,9 +659,16 @@ impl ClientApp {
                 });
             ui.checkbox(
                 &mut self.settings.self_monitor,
-                "Hear myself from the server",
+                "Hear myself through the server (delayed, for tests)",
             )
-            .on_hover_text("Adds your own delayed signal to your mix (for tests).");
+            .on_hover_text(
+                "The server adds your own signal to the mix it sends you: you hear \
+                 yourself after the whole round trip (network and buffers), as the band \
+                 hears you. Handy to check your sound and the delay, not to play: for \
+                 that, use Local monitor (no delay) or your interface's direct \
+                 monitoring. The S button of your strip in the server's console turns \
+                 it on or off while playing.",
+            );
         });
         ui.add_space(4.0);
         let ctx = ui.ctx().clone();
@@ -605,12 +714,40 @@ impl ClientApp {
                 }
                 ui.label(
                     RichText::new(format!(
-                        "Connected as #{} · packets sent {} / received {}",
-                        s.client_id, s.tx_packets, s.rx_packets
+                        "Connected as {} · session #{}",
+                        self.settings.name.trim(),
+                        s.client_id
                     ))
                     .size(12.0)
                     .color(MUTED),
+                )
+                .on_hover_text(
+                    "Session number given by the server to this connection: your strip \
+                     in the server's console and its logs show the same number.",
                 );
+                let [up, down] = self.history.rates_bps();
+                ui.label(
+                    RichText::new(format!(
+                        "sent {} ({}) · received {} ({})",
+                        format_bytes(s.tx_bytes),
+                        format_rate(up),
+                        format_bytes(s.rx_bytes),
+                        format_rate(down)
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                )
+                .on_hover_text(format!(
+                    "Audio data since you connected, and its rate over the last second \
+                     ({} packets sent, {} received).\nSilence frames: {:.0} % sent, \
+                     {:.0} % received. While nobody plays (200 ms below -70 dBFS), a \
+                     packet carries no sound, just a few bytes; the first note goes \
+                     out at once (no added latency).",
+                    s.tx_packets,
+                    s.rx_packets,
+                    percent(s.tx_silent, s.tx_packets),
+                    percent(s.rx_silent, s.rx_packets)
+                ));
             }
         }
         if let Some(err) = &self.error {
@@ -623,6 +760,9 @@ impl ClientApp {
         label(ui, "Audio interface");
         let idle = matches!(self.state, State::Idle);
         let mut host_changed = false;
+        // Sizes the input driver accepted when the list was made (ASIO drivers often
+        // accept only the one of their control panel).
+        let accepted = self.selected_input().and_then(|d| d.buffer_range);
         ui.add_enabled_ui(idle, |ui| {
             egui::Grid::new("devices")
                 .num_columns(2)
@@ -684,11 +824,26 @@ impl ClientApp {
                         .selected_text(buffer_label(self.settings.buffer))
                         .show_ui(ui, |ui| {
                             for b in BUFFER_CHOICES {
-                                ui.selectable_value(&mut self.settings.buffer, b, buffer_label(b));
+                                let refused = b != 0
+                                    && accepted.is_some_and(|(lo, hi)| !(lo..=hi).contains(&b));
+                                let text = if refused {
+                                    format!("{} · not accepted now", buffer_label(b))
+                                } else {
+                                    buffer_label(b)
+                                };
+                                ui.selectable_value(&mut self.settings.buffer, b, text);
                             }
                         })
                         .response
-                        .on_hover_text("Smaller = less latency, more risk of crackles.");
+                        .on_hover_text(match accepted {
+                            Some((lo, hi)) => format!(
+                                "Smaller = less latency, more risk of crackles. The driver \
+                                 accepted {lo} to {hi} samples when the devices were listed \
+                                 (an ASIO driver may accept only the size set in its control \
+                                 panel). Another size is brought into that range."
+                            ),
+                            None => "Smaller = less latency, more risk of crackles.".into(),
+                        });
                     ui.end_row();
                 });
             if ui.button("Refresh devices").clicked() {
@@ -718,6 +873,9 @@ impl ClientApp {
                 (format!("{} · {rates} native", info.host), OK)
             };
             ui.label(RichText::new(text).color(color).size(12.0));
+            if let Some(note) = info.buffer_note() {
+                ui.label(RichText::new(note).color(WARN).size(12.0));
+            }
         }
     }
 
@@ -868,29 +1026,47 @@ impl ClientApp {
                 ui.end_row();
 
                 ui.label(RichText::new("Jitter buffer").color(MUTED));
+                let live = self.session().map(Session::status);
                 ui.horizontal(|ui| {
-                    let mut changed = ui
-                        .add(
-                            egui::DragValue::new(&mut self.settings.jitter_frames)
-                                .range(1..=MAX_JITTER_FRAMES)
-                                .suffix(" frames"),
-                        )
+                    let mut changed = toggle(ui, &mut self.settings.auto_jitter, "Auto")
                         .on_hover_text(
-                            "Raise it if you hear clicks or dropouts. In Auto mode: the minimum.",
+                            "Grows the buffer after a dropout, shrinks it back after 30 s \
+                             without one. Off: a fixed size of your choice.",
                         )
                         .changed();
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.1} ms",
-                            self.settings.jitter_frames as f64 * FRAME_DURATION_MS
-                        ))
-                        .color(DIM),
-                    );
-                    changed |= toggle(ui, &mut self.settings.auto_jitter, "Auto")
-                        .on_hover_text(
-                            "Grows the buffer after a dropout, shrinks it back after 30 s without one.",
-                        )
-                        .changed();
+                    if self.settings.auto_jitter {
+                        // The size is the buffer's decision: show it, do not offer to edit it.
+                        let text = match &live {
+                            Some(s) => format!(
+                                "{} frames · {:.1} ms now",
+                                s.jb_target,
+                                s.jb_target_ms()
+                            ),
+                            None => "sized while playing".to_owned(),
+                        };
+                        ui.label(RichText::new(text).color(FG)).on_hover_text(format!(
+                            "Current size chosen by the automatic mode (between {} and {} \
+                             frames; 1 frame = {FRAME_DURATION_MS:.2} ms).",
+                            self.settings.jitter_frames,
+                            crate::session::AUTO_JITTER_MAX.max(self.settings.jitter_frames)
+                        ));
+                    } else {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.jitter_frames)
+                                    .range(1..=MAX_JITTER_FRAMES)
+                                    .suffix(" frames"),
+                            )
+                            .on_hover_text("Raise it if you hear clicks or dropouts.")
+                            .changed();
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} ms",
+                                self.settings.jitter_frames as f64 * FRAME_DURATION_MS
+                            ))
+                            .color(DIM),
+                        );
+                    }
                     if changed {
                         if let State::Connected(s) = &self.state {
                             s.set_jitter_target(
@@ -1056,28 +1232,116 @@ impl ClientApp {
                 &format!("{block_in} samples @ {:.1} kHz", rate as f64 / 1000.0),
             ),
             _ => {
-                let bad = s.jitter.underruns + s.jitter.lost;
-                stat(
-                    ui,
-                    "Dropouts",
-                    &bad.to_string(),
-                    "",
-                    if link_lost {
+                // A total since the start hides whether a problem is still going on:
+                // show the recent window and the per-second curve.
+                let recent = self.history.recent(WINDOW_S);
+                label(ui, "Dropouts");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let color = if link_lost {
                         BAD
                     } else {
-                        quality_color(bad as f64, 1.0, 50.0)
-                    },
-                    &if link_lost {
-                        "no audio from server".to_owned()
-                    } else {
-                        format!(
-                            "lost {} · late {} · underruns {} · recovered {}",
-                            s.jitter.lost, s.jitter.late, s.jitter.underruns, s.jitter.recovered
-                        )
-                    },
-                )
+                        quality_color(recent as f64, 1.0, 20.0)
+                    };
+                    ui.label(
+                        RichText::new(recent.to_string())
+                            .size(30.0)
+                            .strong()
+                            .color(color),
+                    );
+                    ui.label(
+                        RichText::new(format!("in the last {WINDOW_S} s"))
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                });
+                sparkline(ui, self.history.per_second());
+                let sub = if link_lost {
+                    "no audio from server".to_owned()
+                } else {
+                    format!("total {} since connected", s.dropouts())
+                };
+                ui.label(RichText::new(sub).size(12.0).color(MUTED))
+                    .on_hover_text(format!(
+                        "Frames replaced by concealment. Lost {} (never arrived) · \
+                         underruns {} (not there in time) · late {} · recovered {} \
+                         (rebuilt from redundant copies, not counted).",
+                        s.jitter.lost, s.jitter.underruns, s.jitter.late, s.jitter.recovered
+                    ));
             }
         }
+    }
+
+    /// The previous run ended without its clean-exit mark (crash or forced stop).
+    fn crash_card(&mut self, ui: &mut Ui) {
+        label(ui, "Last run");
+        ui.label(
+            RichText::new(
+                "EpicJam did not close normally last time (crash or forced stop). A \
+                 troubleshooting report contains its log: send it to whoever helps you.",
+            )
+            .color(WARN),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Create troubleshooting report").clicked() {
+                self.start_report(ui.ctx());
+                self.previous_crashed = false;
+            }
+            if ui.button("Dismiss").clicked() {
+                self.previous_crashed = false;
+            }
+        });
+    }
+
+    /// Troubleshooting archive: logs, machine, audio setup and session in one file.
+    fn troubleshooting_card(&mut self, ui: &mut Ui) {
+        label(ui, "Troubleshooting");
+        ui.horizontal_wrapped(|ui| {
+            let writing = matches!(self.report, Some(ReportState::Writing(_)));
+            if ui
+                .add_enabled(!writing, egui::Button::new("Create troubleshooting report"))
+                .on_hover_text(
+                    "Writes a .zip with the client's log files, this machine's \
+                     description, your audio setup and settings (no password) and the \
+                     session's statistics, to send to whoever helps you.",
+                )
+                .clicked()
+            {
+                self.start_report(ui.ctx());
+            }
+            let mut reveal = None;
+            match &self.report {
+                None => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Logs: {}",
+                            crate::support::log_target().dir().display()
+                        ))
+                        .size(12.0)
+                        .color(DIM),
+                    );
+                }
+                Some(ReportState::Writing(_)) => {
+                    ui.spinner();
+                }
+                Some(ReportState::Done(path)) => {
+                    ui.label(
+                        RichText::new(format!("Saved: {}", path.display()))
+                            .size(12.0)
+                            .color(OK),
+                    );
+                    if ui.button("Show in folder").clicked() {
+                        reveal = Some(path.clone());
+                    }
+                }
+                Some(ReportState::Failed(e)) => {
+                    ui.label(RichText::new(e).size(12.0).color(BAD));
+                }
+            }
+            if let Some(path) = reveal {
+                crate::support::reveal(&path);
+            }
+        });
     }
 
     fn diagnosis_card(&self, ui: &mut Ui) {
@@ -1176,7 +1440,13 @@ impl eframe::App for ClientApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_connection();
         self.poll_diagnosis();
+        self.poll_report();
         self.update_meters();
+        if let Some(s) = self.session().map(Session::status) {
+            if let Some(window) = self.history.update(Instant::now(), s.totals()) {
+                crate::log_dropout_window(window, &s);
+            }
+        }
         if !matches!(self.state, State::Idle)
             || matches!(self.diagnosis, Some(Diagnosis::Running { .. }))
         {
@@ -1188,6 +1458,9 @@ impl eframe::App for ClientApp {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.header(ui);
+                    if self.previous_crashed {
+                        bento_row(ui, &[1.0], 0.0, |_, ui| self.crash_card(ui));
+                    }
                     // Session over Audio interface, next to the taller Levels card: no
                     // hole under a short card.
                     bento_columns(ui, &[1.0, 1.0], |col, ui, width| match col {
@@ -1223,6 +1496,7 @@ impl eframe::App for ClientApp {
                     if self.diagnosis.is_some() {
                         bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
                     }
+                    bento_row(ui, &[1.0], 0.0, |_, ui| self.troubleshooting_card(ui));
                     ui.label(
                         RichText::new(
                             "Tips: wired Ethernet · headphones · ASIO driver · close other uploads",
@@ -1524,6 +1798,53 @@ fn meter(ui: &mut Ui, peak: f32) {
         format!("{db:.0} dB")
     };
     ui.label(RichText::new(text).size(11.0).color(MUTED));
+}
+
+/// Dropouts of each second (oldest first), newest on the right; a line marks the
+/// recent window.
+fn sparkline(ui: &mut Ui, per_second: &VecDeque<u32>) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 22.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), INSET);
+    let bar = rect.width() / SPAN_S as f32;
+    let peak = per_second.iter().copied().max().unwrap_or(0).max(4) as f32;
+    let first = SPAN_S - per_second.len();
+    for (i, &n) in per_second.iter().enumerate().filter(|(_, n)| **n > 0) {
+        let x = rect.left() + (first + i) as f32 * bar;
+        // Square root: a single dropout stays visible next to a burst.
+        let h = (rect.height() - 2.0) * ((n as f32).sqrt() / peak.sqrt()).clamp(0.2, 1.0);
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x, rect.bottom() - 1.0 - h),
+                egui::pos2(x + bar.max(1.5), rect.bottom() - 1.0),
+            ),
+            CornerRadius::ZERO,
+            if n >= 10 { BAD } else { WARN },
+        );
+    }
+    let window = rect.right() - WINDOW_S as f32 * bar;
+    p.line_segment(
+        [
+            egui::pos2(window, rect.top()),
+            egui::pos2(window, rect.bottom()),
+        ],
+        Stroke::new(1.0, LINE),
+    );
+    response.on_hover_text(format!(
+        "Dropouts per second over the last {} minutes, newest on the right. The line \
+         marks the last {WINDOW_S} s.",
+        SPAN_S / 60
+    ));
+}
+
+/// `part` as a percentage of `whole` (0 when `whole` is 0).
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
 }
 
 fn quality_color(value: f64, warn: f64, bad: f64) -> Color32 {

@@ -21,6 +21,11 @@
 //! [r: u8][block seq][block seq-1]...[block seq-r]      (r <= MAX_REDUNDANCY)
 //! block = per channel: [first sample: i16 LE][step index: u8][(n-1) 4-bit codes]
 //! ```
+//!
+//! Silence ([`CodecId::Silence`], [`CodecId::SilenceStereo`]) has an empty payload:
+//! a frame of zeros, sent instead of a quiet frame (see `crate::link::SilenceGate`).
+//! Packets keep their rate and sequence numbers, so receivers treat it as any
+//! received frame (no loss, no change in the jitter buffer or the drift estimate).
 
 use std::fmt;
 
@@ -37,6 +42,10 @@ pub enum CodecId {
     Adpcm = 3,
     /// IMA ADPCM, stereo (one block per channel).
     AdpcmStereo = 4,
+    /// A mono frame of silence (empty payload).
+    Silence = 5,
+    /// A stereo frame of silence (empty payload).
+    SilenceStereo = 6,
 }
 
 impl CodecId {
@@ -46,6 +55,8 @@ impl CodecId {
             2 => Some(Self::Pcm16Stereo),
             3 => Some(Self::Adpcm),
             4 => Some(Self::AdpcmStereo),
+            5 => Some(Self::Silence),
+            6 => Some(Self::SilenceStereo),
             _ => None,
         }
     }
@@ -53,8 +64,8 @@ impl CodecId {
     /// Audio channels carried by one packet.
     pub fn channels(self) -> usize {
         match self {
-            Self::Pcm16 | Self::Adpcm => 1,
-            Self::Pcm16Stereo | Self::AdpcmStereo => 2,
+            Self::Pcm16 | Self::Adpcm | Self::Silence => 1,
+            Self::Pcm16Stereo | Self::AdpcmStereo | Self::SilenceStereo => 2,
         }
     }
 }
@@ -382,6 +393,31 @@ impl<const CH: usize> AudioDecoder for AdpcmDecoder<CH> {
     }
 }
 
+/// Silence: an empty payload decodes to zeros (`CH` = 1 or 2 channels).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SilenceDecoder<const CH: usize>;
+
+impl<const CH: usize> AudioDecoder for SilenceDecoder<CH> {
+    fn id(&self) -> CodecId {
+        if CH == 2 {
+            CodecId::SilenceStereo
+        } else {
+            CodecId::Silence
+        }
+    }
+
+    fn decode(&mut self, data: &[u8], out: &mut [f32]) -> Result<(), CodecError> {
+        if !data.is_empty() {
+            return Err(CodecError::BadLength {
+                expected: 0,
+                got: data.len(),
+            });
+        }
+        out.fill(0.0);
+        Ok(())
+    }
+}
+
 /// Factory: builds a decoder for a codec id received from the network.
 /// Every decoder is zero-sized: the `Box` does not allocate.
 pub fn decoder_for(id: u8) -> Result<Box<dyn AudioDecoder>, CodecError> {
@@ -390,6 +426,8 @@ pub fn decoder_for(id: u8) -> Result<Box<dyn AudioDecoder>, CodecError> {
         Some(CodecId::Pcm16Stereo) => Ok(Box::new(Pcm16Stereo)),
         Some(CodecId::Adpcm) => Ok(Box::new(AdpcmDecoder::<1>)),
         Some(CodecId::AdpcmStereo) => Ok(Box::new(AdpcmDecoder::<2>)),
+        Some(CodecId::Silence) => Ok(Box::new(SilenceDecoder::<1>)),
+        Some(CodecId::SilenceStereo) => Ok(Box::new(SilenceDecoder::<2>)),
         None => Err(CodecError::UnknownCodec(id)),
     }
 }

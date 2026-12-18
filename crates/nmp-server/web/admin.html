@@ -32,6 +32,14 @@
     </form>
   </section>
   <section class="card s12">
+    <div class="label">Troubleshooting <span class="hint">to send to whoever helps you with a problem</span></div>
+    <p class="sub">Downloads a .zip with the server's log files (current and previous runs), its version and
+      configuration (no password), this machine's description and the live state: connected musicians,
+      link statistics, late ticks. Musicians create theirs with the <b>Create troubleshooting report</b>
+      button of their client.</p>
+    <a href="/api/admin/report" download><button>Download troubleshooting archive</button></a>
+  </section>
+  <section class="card s12">
     <div class="label">Server <span class="hint" id="server-hint"></span></div>
     <p class="sub">Stops the audio engine and this control room for everyone (a recording in progress is
       finished first). It does not start again by itself: see <a href="/help#admin">Help › Administration</a>.</p>

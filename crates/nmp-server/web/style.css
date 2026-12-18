@@ -193,6 +193,11 @@ body.is-admin .strip .trim .knob { cursor: ns-resize; }
 .meter .lvl { position: absolute; left: 0; right: 0; bottom: 0; height: 0;
               background: linear-gradient(to top, #2fbf71 0%, #3ecf8e 70%, #f5a623 82%, #ff5c5c 95%);
               background-size: 100% 240px; background-position: bottom; transition: height .09s linear; }
+/* Held peak value over the fader zone: takes over the margin that pins the zone down. */
+.strip .pk { margin-top: auto; height: 14px; text-align: center; font-size: 10.5px; color: var(--muted); cursor: pointer; }
+.strip .pk + .fz { margin-top: 0; }
+.strip .pk.hot { color: var(--warn); }
+.strip .pk.clip { color: var(--bad); font-weight: 700; }
 .meter .hold { position: absolute; left: 0; right: 0; height: 2px; background: var(--fg); opacity: .8; bottom: 0; }
 .readout { text-align: center; font-size: 12px; background: #0c0e12; border: 1px solid var(--line); border-radius: 6px;
            padding: 2px 0; }

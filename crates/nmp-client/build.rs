@@ -1,8 +1,19 @@
-//! Records the build time (UTC) so the client can show which build it is.
+//! Records the build time (UTC) so the client can show which build it is, and gives
+//! the Windows executable its icon (`build_icon.rs`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod build_icon;
+#[path = "src/icon.rs"]
+mod icon;
+
 fn main() {
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if windows && msvc {
+        let out = std::env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo");
+        build_icon::embed(std::path::Path::new(&out));
+    }
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

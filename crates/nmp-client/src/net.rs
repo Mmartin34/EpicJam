@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth;
+use nmp_core::codec::CodecId;
 use nmp_core::diag::ServerDiag;
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::protocol::{
@@ -66,6 +67,15 @@ pub struct NetStats {
     pub rtt_us: AtomicU32,
     pub tx_packets: AtomicU64,
     pub rx_packets: AtomicU64,
+    /// Audio datagram bytes sent / received (UDP payload, headers of the IP stack not
+    /// counted).
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    /// Frames sent / received as silence (see `nmp_core::link::SilenceGate`).
+    pub tx_silent: AtomicU64,
+    pub rx_silent: AtomicU64,
+    /// Send every frame as it is, even when quiet (read by the sender each frame).
+    pub no_silence_frames: AtomicBool,
     /// `now_us()` of the last mix packet received (meaningful once `rx_packets > 0`).
     pub last_rx_us: AtomicU64,
     /// The server currently sends a stereo mix (else mono, duplicated on both sides).
@@ -358,9 +368,14 @@ impl AudioSender {
         let start = Instant::now();
         self.payload.clear();
         let channels = if self.stereo { 2 } else { 1 };
+        self.encoder
+            .set_silence_frames(!self.stats.no_silence_frames.load(Ordering::Relaxed));
         let codec = self
             .encoder
             .encode(frame, channels, self.stats.up_mode(), &mut self.payload);
+        if matches!(codec, CodecId::Silence | CodecId::SilenceStereo) {
+            self.stats.tx_silent.fetch_add(1, Ordering::Relaxed);
+        }
         let packet = Packet::Audio {
             token: self.token,
             seq: self.seq,
@@ -372,6 +387,9 @@ impl AudioSender {
             && self.socket.send(&self.packet).is_ok()
         {
             self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .tx_bytes
+                .fetch_add(self.packet.len() as u64, Ordering::Relaxed);
         }
         self.seq = self.seq.wrapping_add(1);
         let elapsed = start.elapsed().as_secs_f32() * 1e6;
@@ -484,6 +502,12 @@ pub fn spawn_receiver<S: FrameSink>(
                         payload,
                     }) if t == token => {
                         stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+                        stats.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                        if CodecId::from_u8(codec)
+                            .is_some_and(|c| matches!(c, CodecId::Silence | CodecId::SilenceStereo))
+                        {
+                            stats.rx_silent.fetch_add(1, Ordering::Relaxed);
+                        }
                         stats.last_rx_us.store(now, Ordering::Relaxed);
                         jitter.update(seq, now, FRAME_DURATION_US);
                         stats

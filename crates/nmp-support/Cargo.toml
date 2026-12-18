@@ -1,0 +1,15 @@
+[package]
+name = "nmp-support"
+description = "Troubleshooting support shared by client and server: log files, crash notes, system information, report archives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nmp-core = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Signal handlers (crash notes, real-time CPU limit). Pure FFI bindings, no C library.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

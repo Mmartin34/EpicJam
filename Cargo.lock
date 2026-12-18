@@ -2208,14 +2208,15 @@ dependencies = [
  "ctrlc",
  "eframe",
  "getrandom 0.4.3",
+ "miniz_oxide 0.8.9",
  "nmp-core",
  "nmp-netprobe",
+ "nmp-support",
  "rtrb",
  "serde",
  "socket2",
  "thread-priority",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2224,6 +2225,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "hmac",
+ "miniz_oxide 0.8.9",
  "serde",
  "sha2",
 ]
@@ -2248,6 +2250,7 @@ dependencies = [
  "http-body-util",
  "nmp-core",
  "nmp-netprobe",
+ "nmp-support",
  "rcgen",
  "rtrb",
  "rustls",
@@ -2256,6 +2259,15 @@ dependencies = [
  "socket2",
  "thread-priority",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nmp-support"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nmp-core",
  "tracing",
  "tracing-subscriber",
 ]

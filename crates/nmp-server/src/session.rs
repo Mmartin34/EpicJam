@@ -147,7 +147,11 @@ impl ClientSession {
             tx_seq: 0,
             frame: vec![0.0; 2 * FRAME_SIZE],
             decoder: LinkDecoder::new(FRAME_SIZE),
-            encoder: LinkEncoder::new(FRAME_SIZE),
+            encoder: {
+                let mut enc = LinkEncoder::new(FRAME_SIZE);
+                enc.set_silence_frames(cfg.silence_frames);
+                enc
+            },
             jitter: {
                 let mut jb =
                     JitterBuffer::new(2 * FRAME_SIZE, 2, cfg.jitter_capacity, cfg.jitter_target);

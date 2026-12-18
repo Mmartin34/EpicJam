@@ -8,5 +8,7 @@ license.workspace = true
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 hmac = "0.13"
+# Pure Rust deflate for troubleshooting archives (archive module): no C library.
+miniz_oxide = "0.8"
 serde = { workspace = true }
 sha2 = "0.11"
