@@ -94,6 +94,9 @@ struct Settings {
     /// "Mixer" in the Channels menu: mix several inputs here before sending (interfaces
     /// with more than 2 inputs); the result is sent in `input_mode` ("Send as").
     mixer: bool,
+    /// The Input mixer card shows only its title and a summary (room for the rest
+    /// of the page while playing). The mix itself is unchanged.
+    mixer_collapsed: bool,
     mixer_strips: [MixerStrip; MIXER_STRIPS],
     /// Instrument of each mixer strip (`Instrument::key`): a label for the musician
     /// only, the server shows the track instruments (`instruments`).
@@ -152,6 +155,7 @@ impl Default for Settings {
             input_channel_2: 1,
             input_mode: InputMode::Mono,
             mixer: false,
+            mixer_collapsed: false,
             mixer_strips: [MixerStrip::default(); MIXER_STRIPS],
             strip_instruments: Default::default(),
             buffer: 128,
@@ -1195,7 +1199,24 @@ impl ClientApp {
         let count = self.mixer_strip_count();
         let channels = self.input_channels();
         let idle = matches!(self.state, State::Idle);
-        label(ui, "Input mixer");
+        if collapsible_title(ui, "Input mixer", &mut self.settings.mixer_collapsed) {
+            let strips = &self.settings.mixer_strips[..count];
+            let muted = strips.iter().filter(|s| s.mute).count();
+            let muted = match muted {
+                0 => String::new(),
+                n => format!(" · {n} muted"),
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{count} inputs mixed, sent as {}{muted}. Still mixing: open it to \
+                     see the faders.",
+                    input_mode_label(self.settings.input_mode)
+                ))
+                .size(12.0)
+                .color(MUTED),
+            );
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Send as").color(MUTED));
             // Fixed for the session, like the Channels choice (it changes the stream).
@@ -1259,7 +1280,7 @@ impl ClientApp {
     /// that the whole page fits, within the screen; when the mixer disappears the
     /// window goes back to its previous size and place. `content` is the page's size.
     fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) {
-        let shown = self.mixer_strip_count() > 0;
+        let shown = self.mixer_strip_count() > 0 && !self.settings.mixer_collapsed;
         if self.fitted_at_launch && shown == self.mixer_shown {
             return;
         }
@@ -1281,6 +1302,9 @@ impl ClientApp {
             self.window_restore = None;
         } else if shown {
             self.grow_window(ctx, content, inner, outer, monitor);
+        } else if self.settings.mixer_collapsed {
+            // Folded to make room for the rest of the page: keep the window as it is.
+            self.window_restore = None;
         } else if let Some(r) = self.window_restore.take() {
             // Only if the user did not resize it meanwhile: their size wins.
             if (inner.size() - r.grown).length() < 2.0 {
@@ -1304,7 +1328,12 @@ impl ClientApp {
     ) {
         // Big enough already: nothing to undo when the mixer goes.
         self.window_restore = None;
-        let count = self.mixer_strip_count() as f32;
+        // A folded mixer needs no width.
+        let count = if self.settings.mixer_collapsed {
+            0.0
+        } else {
+            self.mixer_strip_count() as f32
+        };
         // Strips at full width, plus the card and window margins.
         let strips = count * STRIP_MAX_WIDTH + (count - 1.0).max(0.0) * STRIP_GAP;
         let wanted = vec2(
@@ -1868,6 +1897,59 @@ fn label(ui: &mut Ui, text: &str) {
             .extra_letter_spacing(1.2),
     );
     ui.add_space(4.0);
+}
+
+/// Card title (as [`label`]) with a chevron at the right: a click on the row folds or
+/// unfolds the card. Returns true when folded. The chevron is painted: egui's bundled
+/// fonts have no arrow glyphs.
+fn collapsible_title(ui: &mut Ui, text: &str, collapsed: &mut bool) -> bool {
+    let row = ui
+        .horizontal(|ui| {
+            ui.label(
+                RichText::new(text.to_uppercase())
+                    .size(11.0)
+                    .color(MUTED)
+                    .extra_letter_spacing(1.2),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                rect
+            })
+            .inner
+        })
+        .inner;
+    let header = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), row.y_range());
+    let response = ui
+        .interact(
+            header,
+            egui::Id::unique((text, "fold")),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if *collapsed { "Show" } else { "Hide" });
+    if response.clicked() {
+        *collapsed = !*collapsed;
+    }
+    // Down when open, right when folded.
+    let c = row.center();
+    let points = if *collapsed {
+        vec![
+            c + vec2(-2.5, -5.0),
+            c + vec2(2.5, 0.0),
+            c + vec2(-2.5, 5.0),
+        ]
+    } else {
+        vec![
+            c + vec2(-5.0, -2.5),
+            c + vec2(0.0, 2.5),
+            c + vec2(5.0, -2.5),
+        ]
+    };
+    let color = if response.hovered() { FG } else { MUTED };
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.8, color)));
+    ui.add_space(4.0);
+    *collapsed
 }
 
 /// Bento stat tile: label, big number with unit, sub-line.
