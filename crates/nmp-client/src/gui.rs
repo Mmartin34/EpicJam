@@ -1276,9 +1276,10 @@ impl ClientApp {
             });
     }
 
-    /// At launch, and when the mixer appears (chosen in Channels), the window grows so
-    /// that the whole page fits, within the screen; when the mixer disappears the
-    /// window goes back to its previous size and place. `content` is the page's size.
+    /// At launch, and when the mixer appears (chosen in Channels, or unfolded), the window
+    /// grows so that the whole page fits, within the screen; when the mixer disappears
+    /// the window goes back to its previous size and place, when it is folded the window
+    /// fits the page. `content` is the page's size.
     fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) {
         let shown = self.mixer_strip_count() > 0 && !self.settings.mixer_collapsed;
         if self.fitted_at_launch && shown == self.mixer_shown {
@@ -1303,8 +1304,7 @@ impl ClientApp {
         } else if shown {
             self.grow_window(ctx, content, inner, outer, monitor);
         } else if self.settings.mixer_collapsed {
-            // Folded to make room for the rest of the page: keep the window as it is.
-            self.window_restore = None;
+            self.shrink_to_folded(ctx, content, inner, outer, monitor);
         } else if let Some(r) = self.window_restore.take() {
             // Only if the user did not resize it meanwhile: their size wins.
             if (inner.size() - r.grown).length() < 2.0 {
@@ -1313,6 +1313,35 @@ impl ClientApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
                 }
             }
+        }
+    }
+
+    /// Mixer folded: the window fits the page's height (no empty space under it) and
+    /// gets back the width it had before growing for the strips, unless the user
+    /// resized it meanwhile. Unfolding grows it again.
+    fn shrink_to_folded(
+        &mut self,
+        ctx: &egui::Context,
+        content: egui::Vec2,
+        inner: egui::Rect,
+        outer: egui::Rect,
+        monitor: egui::Vec2,
+    ) {
+        let width = match self.window_restore.take() {
+            Some(r) if (inner.size() - r.grown).length() < 2.0 => {
+                // Moved up or left to fit the strips on screen: back where it was.
+                if r.moved_to.is_some_and(|p| (outer.min - p).length() < 2.0) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
+                }
+                r.size.x
+            }
+            _ => inner.width(),
+        };
+        let frame = outer.size() - inner.size();
+        let screen = monitor - vec2(0.0, TASKBAR);
+        let size = vec2(width, (content.y + 40.0).min(screen.y - frame.y));
+        if (size - inner.size()).length() > 2.0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
     }
 
