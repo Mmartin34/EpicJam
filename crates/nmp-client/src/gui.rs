@@ -225,6 +225,8 @@ pub struct ClientApp {
     /// The mixer was shown at the last window fit: the window grows when it appears
     /// and goes back to its size when it disappears.
     mixer_shown: bool,
+    /// The window was fitted to the page once at launch.
+    fitted_at_launch: bool,
     /// How to undo the last growth for the mixer.
     window_restore: Option<WindowRestore>,
     diagnosis: Option<Diagnosis>,
@@ -335,6 +337,7 @@ impl ClientApp {
             mixer_meters: [0.0; MIXER_STRIPS],
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
             mixer_shown: false,
+            fitted_at_launch: false,
             window_restore: None,
             diagnosis: None,
             history: History::default(),
@@ -1252,12 +1255,12 @@ impl ClientApp {
             });
     }
 
-    /// When the mixer appears (chosen in Channels, or open at launch) the window grows
-    /// so that the whole page fits, within the screen; when it disappears the window
-    /// goes back to its previous size and place. `content` is the page's size.
+    /// At launch, and when the mixer appears (chosen in Channels), the window grows so
+    /// that the whole page fits, within the screen; when the mixer disappears the
+    /// window goes back to its previous size and place. `content` is the page's size.
     fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) {
         let shown = self.mixer_strip_count() > 0;
-        if shown == self.mixer_shown {
+        if self.fitted_at_launch && shown == self.mixer_shown {
             return;
         }
         let (inner, outer, monitor) = ctx.input(|i| {
@@ -1270,7 +1273,13 @@ impl ClientApp {
             return;
         };
         self.mixer_shown = shown;
-        if shown {
+        if !self.fitted_at_launch {
+            // The default size cannot know the page's height (cards, mixer): fit it
+            // once. Nothing to undo afterwards: this is the window's starting size.
+            self.fitted_at_launch = true;
+            self.grow_window(ctx, content, inner, outer, monitor);
+            self.window_restore = None;
+        } else if shown {
             self.grow_window(ctx, content, inner, outer, monitor);
         } else if let Some(r) = self.window_restore.take() {
             // Only if the user did not resize it meanwhile: their size wins.
@@ -1283,8 +1292,8 @@ impl ClientApp {
         }
     }
 
-    /// Grows the window for the mixer (never shrinks one the user enlarged) and
-    /// remembers how to undo it.
+    /// Grows the window for the page and its mixer (never shrinks one the user
+    /// enlarged) and remembers how to undo it.
     fn grow_window(
         &mut self,
         ctx: &egui::Context,
