@@ -231,6 +231,8 @@ pub struct ClientApp {
     mixer_shown: bool,
     /// The window was fitted to the page once at launch.
     fitted_at_launch: bool,
+    /// Page size at the last frame: the window follows the page when it grows.
+    last_content: egui::Vec2,
     /// How to undo the last growth for the mixer.
     window_restore: Option<WindowRestore>,
     diagnosis: Option<Diagnosis>,
@@ -342,6 +344,7 @@ impl ClientApp {
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
             mixer_shown: false,
             fitted_at_launch: false,
+            last_content: egui::Vec2::ZERO,
             window_restore: None,
             diagnosis: None,
             history: History::default(),
@@ -1190,6 +1193,14 @@ impl ClientApp {
                 ui.label(RichText::new("Local click").color(MUTED));
                 self.local_click_row(ui);
                 ui.end_row();
+                // Its own row: next to the controls, a status that appears once
+                // connected would widen the grid's column, and the whole page, past
+                // the window.
+                if let Some((text, color)) = self.local_click_status() {
+                    ui.label("");
+                    ui.label(RichText::new(text).color(color).size(12.0));
+                    ui.end_row();
+                }
             });
     }
 
@@ -1316,6 +1327,50 @@ impl ClientApp {
         }
     }
 
+    /// When the page grows (stat tiles once connected, a soundcheck or diagnosis card)
+    /// and no longer fits, the window grows with it, within the screen. Only on growth
+    /// of the page: a window the user made smaller stays as they made it.
+    fn follow_content(&mut self, ctx: &egui::Context, content: egui::Vec2) {
+        let grew = content.x > self.last_content.x + 1.0 || content.y > self.last_content.y + 1.0;
+        self.last_content = content;
+        if !grew {
+            return;
+        }
+        let (inner, outer, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.monitor_size)
+        });
+        let (Some(inner), Some(outer), Some(monitor)) = (inner, outer, monitor) else {
+            // Not known yet: measure again at the next frame.
+            self.last_content = egui::Vec2::ZERO;
+            return;
+        };
+        let frame = outer.size() - inner.size();
+        let screen = monitor - vec2(0.0, TASKBAR);
+        // The page's margins (20 on each side), as in `grow_window`.
+        let size = inner
+            .size()
+            .max((content + vec2(40.0, 40.0)).min(screen - frame));
+        if size.x <= inner.width() + 4.0 && size.y <= inner.height() + 4.0 {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // Past the right or bottom edge of the screen: move it back in.
+        if outer.left() >= 0.0 && outer.top() >= 0.0 && outer.left() < monitor.x {
+            let end = outer.min + size + frame;
+            let mut pos = outer.min;
+            if end.x > screen.x {
+                pos.x = (screen.x - size.x - frame.x).max(0.0);
+            }
+            if end.y > screen.y {
+                pos.y = (screen.y - size.y - frame.y).max(0.0);
+            }
+            if pos != outer.min {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+    }
+
     /// Mixer folded: the window fits the page's height (no empty space under it) and
     /// gets back the width it had before growing for the strips, unless the user
     /// resized it meanwhile. Unfolding grows it again.
@@ -1435,7 +1490,7 @@ impl ClientApp {
         }
     }
 
-    /// Latency-compensated metronome: toggle, fine tuning and what it is doing.
+    /// Latency-compensated metronome: toggle and fine tuning (status: ocal_click_status).
     fn local_click_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let mut changed = toggle(ui, &mut self.settings.local_click, "Ahead of time")
@@ -1462,16 +1517,17 @@ impl ClientApp {
                     s.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
                 }
             }
-            if let Some(s) = self.session() {
-                let (text, color) = match s.status().local_click {
-                    LocalClickState::Off => (String::new(), DIM),
-                    LocalClickState::Waiting => ("waiting for the server".into(), WARN),
-                    LocalClickState::MetronomeOff => ("metronome off".into(), DIM),
-                    LocalClickState::Playing { lead_ms } => (format!("{lead_ms:.1} ms ahead"), OK),
-                };
-                ui.label(RichText::new(text).color(color).size(12.0));
-            }
         });
+    }
+
+    /// What the latency-compensated click is doing, while connected with it on.
+    fn local_click_status(&self) -> Option<(String, Color32)> {
+        Some(match self.session()?.status().local_click {
+            LocalClickState::Off => return None,
+            LocalClickState::Waiting => ("waiting for the server".into(), WARN),
+            LocalClickState::MetronomeOff => ("metronome off".into(), DIM),
+            LocalClickState::Playing { lead_ms } => (format!("{lead_ms:.1} ms ahead"), OK),
+        })
     }
 
     fn stat_tiles(&self, ui: &mut Ui, s: &SessionStatus) {
@@ -1821,6 +1877,7 @@ impl eframe::App for ClientApp {
                     .content_size
             });
         self.fit_window_to(ui.ctx(), page.inner);
+        self.follow_content(ui.ctx(), page.inner);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
