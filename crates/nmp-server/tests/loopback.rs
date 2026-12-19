@@ -958,6 +958,10 @@ fn adpcm_link_recovers_losses_and_diagnosis_reaches_the_panel() {
         // Alice's N-1 mix is silent: without this it would go out as silence frames
         // (no ADPCM copies to check) once the 200 ms hangover is over.
         silence_frames: false,
+        // Fixed, and deeper than the lost packet's number: playout starts only once its
+        // copy is in, so a scheduling stall on a busy machine cannot make it late.
+        jitter_target: 24,
+        jitter_auto: false,
         ..config()
     })
     .unwrap();

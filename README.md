@@ -446,8 +446,12 @@ for half the download), local monitor (prefer your interface's
 direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode
 (it then shows the size it chose; off: a fixed size of your choice),
 test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
-channels as left and right) or **2 tracks** (two channels sent as separate tracks,
-each with its own strip on the server, e.g. voice + guitar), buffer). The version and
+channels as left and right), **2 tracks** (two channels sent as separate tracks,
+each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered on
+interfaces with more than 2 inputs: mixes its first 8 inputs in the client, one
+strip each — instrument picture, fader, input meter, pan or track, mute — and sends the result in
+mono, stereo or 2 tracks, its **Send as** choice; no added latency, no extra upload; the input gain becomes the
+master; the chevron on its title folds the card, the mixing goes on), buffer). The version and
 build id are shown at the top right. **Local click → Ahead of time** (on by default) plays the
 server's metronome here, early by your latency (sound card, network, server buffer),
 so that what you play reaches the band exactly on the beat; the server then stops
