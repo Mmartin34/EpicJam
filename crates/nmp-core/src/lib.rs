@@ -18,6 +18,7 @@
 //! - [`loudness`]: K-weighted loudness of each track for the soundcheck.
 //! - [`tempo`]: tempo and beat detection of a sequence's click track.
 //! - [`instrument`]: instrument chosen per track, shown on the server console.
+//! - [`tuner`]: pitch detection and target notes of the client's instrument tuner.
 //!
 //! Everything here is deterministic and allocation-free on the hot path so it can be
 //! unit-tested in isolation and called from real-time audio callbacks.
@@ -44,6 +45,7 @@ pub mod protocol;
 pub mod resample;
 pub mod stats;
 pub mod tempo;
+pub mod tuner;
 
 /// Global audio parameters shared by every participant of a session.
 ///

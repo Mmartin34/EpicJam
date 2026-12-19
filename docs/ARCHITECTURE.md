@@ -395,6 +395,23 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
   the console, `instrument_pictures.rs`) is a label for the musician only: the server
   shows the track instruments.
+* **Tuner (client only).** While it is open on an input, the input callback copies that
+  input's raw samples (before any gain) into a lock-free ring and zeroes its level in
+  what is sent (`audio::Router::tune`): its mixer strip, its track, or both sides of a
+  stereo pair. The band then gets silence from it (silence frames if nothing else is
+  sent), at the same packet rate, and the local monitor does not play it either. The
+  sent samples never go through the ring: no added latency, and nothing is copied while
+  the tuner is closed. A `tuner` thread (parked while closed) reads the ring every 40 ms
+  and publishes the pitch in an atomic for the window; a full ring drops samples of the
+  copy only. Detection is YIN (`nmp_core::tuner`) on ~100 ms low-passed at 1.5 kHz and
+  decimated to ~24 kHz: unlike a spectrum peak it finds a low bass string whose
+  fundamental is weaker than its harmonics. The median of 5 detections hides stray
+  octave errors. "Half step down" only lowers the target notes by one semitone. The
+  session closes the tuner when it ends, so an input is never left silenced. The GUI
+  offers it for guitars and basses: the input's instrument gives the strings, the
+  pitches searched and the headstock drawn (`gui/tuner_head.rs`: an SVG generated from
+  the geometry of the strings). The target is the string nearest to the pitch, or the
+  one the musician clicked; the 12th fret harmonic of a string counts as that string.
 * **GAIN knob = the client's input gain.** Level differences between musicians come
   from upstream of the software (instrument output, interface preamp, input gain),
   so the fix is the input gain, applied by the **client** before sending: its meters

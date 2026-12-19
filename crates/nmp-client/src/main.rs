@@ -29,6 +29,7 @@ mod probe;
 mod rt;
 mod session;
 mod support;
+mod tuner;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};

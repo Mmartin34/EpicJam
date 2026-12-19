@@ -32,6 +32,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tuner_panel::OpenTuner;
+
+mod tuner_head;
+mod tuner_panel;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Redraw rate while audio is running (meters, counters).
@@ -120,6 +124,10 @@ struct Settings {
     /// Instrument of tracks 1 and 2 (`Instrument::key`, "" = not set), shown on the
     /// server console.
     instruments: [String; 2],
+    /// Tuner: strings tuned one semitone lower (E flat tuning).
+    tuner_half_step_down: bool,
+    /// Tuner: the bass has 5 strings (low B).
+    tuner_five_string_bass: bool,
 }
 
 impl Settings {
@@ -169,6 +177,8 @@ impl Default for Settings {
             click_offset_ms: 0.0,
             stereo_mix: true,
             instruments: Default::default(),
+            tuner_half_step_down: false,
+            tuner_five_string_bass: false,
         }
     }
 }
@@ -298,6 +308,8 @@ pub struct ClientApp {
     /// How to undo the last growth for the mixer.
     window_restore: Option<WindowRestore>,
     diagnosis: Option<Diagnosis>,
+    /// The tuner window, while open (only while connected).
+    tuner: Option<OpenTuner>,
     /// Per-second dropouts and traffic of the current session.
     history: History,
     report: Option<ReportState>,
@@ -410,6 +422,7 @@ impl ClientApp {
             last_content: egui::Vec2::ZERO,
             window_restore: None,
             diagnosis: None,
+            tuner: None,
             history: History::default(),
             report: None,
             previous_crashed,
@@ -1097,6 +1110,9 @@ impl ClientApp {
                 let two = self.settings.input_mode == InputMode::Split;
                 let mixer = self.mixer_strip_count() > 0;
                 self.instrument_rows(ui, two);
+                if !mixer {
+                    self.tuner_row(ui, two);
+                }
                 for t in 0..if two { 2 } else { 1 } {
                     // With the input mixer this gain is its master fader (per track).
                     let name = match (two, mixer) {
@@ -1334,6 +1350,9 @@ impl ClientApp {
         ui.add_space(4.0);
         // Strips share the card's width; they only scroll on a very narrow window.
         let width = strip_width(ui.available_width(), count);
+        let connected = self.session().is_some();
+        let tuned = self.tuner.as_ref().map(|t| t.input);
+        let mut tune = None;
         egui::ScrollArea::horizontal()
             .id_salt("mixer-strips")
             .show(ui, |ui| {
@@ -1344,10 +1363,16 @@ impl ClientApp {
                         .zip(&mut self.settings.strip_instruments);
                     for (i, (strip, instrument)) in strips.enumerate() {
                         let level = (self.mixer_meters[i], self.mixer_holds[i].0);
-                        mixer_strip(ui, i, (strip, instrument), level, mode, width);
+                        let tuning = connected.then_some(tuned == Some(i));
+                        if mixer_strip(ui, i, (strip, instrument), level, mode, width, tuning) {
+                            tune = Some(i);
+                        }
                     }
                 });
             });
+        if let Some(i) = tune {
+            self.toggle_tuner(i, format!("Input {}", i + 1));
+        }
     }
 
     /// At launch, and when the mixer appears (chosen in Channels, or unfolded), the window
@@ -1523,6 +1548,44 @@ impl ClientApp {
             if let State::Connected(s) = &self.state {
                 s.set_instruments(self.settings.instruments());
             }
+        }
+    }
+
+    /// Tune button of each track that carries a guitar or a bass; with the input mixer
+    /// they are on its strips instead.
+    fn tuner_row(&mut self, ui: &mut Ui, two: bool) {
+        ui.label(RichText::new("Tuner").color(MUTED));
+        let connected = self.session().is_some();
+        let instruments = self.settings.instruments();
+        let tunable: Vec<usize> = (0..if two { 2 } else { 1 })
+            .filter(|&t| tuner_panel::is_tunable(instruments[t]))
+            .collect();
+        let mut clicked = None;
+        ui.horizontal(|ui| {
+            for &t in &tunable {
+                let text = if tunable.len() > 1 {
+                    format!("Tune track {}", t + 1)
+                } else {
+                    "Tune".to_owned()
+                };
+                let on = self.tuner.as_ref().is_some_and(|o| o.input == t);
+                if tune_button(ui, 86.0, &text, on, connected).clicked() {
+                    clicked = Some(t);
+                }
+            }
+            if tunable.is_empty() {
+                ui.label(RichText::new("for a guitar or a bass").color(DIM))
+                    .on_hover_text("Choose a guitar or a bass as your instrument to tune it.");
+            }
+        });
+        ui.end_row();
+        if let Some(t) = clicked {
+            let name = if two {
+                format!("Track {}", t + 1)
+            } else {
+                "Your input".to_owned()
+            };
+            self.toggle_tuner(t, name);
         }
     }
 
@@ -1912,6 +1975,7 @@ impl eframe::App for ClientApp {
                     })
                     .content_size
             });
+        self.tuner_window(ui.ctx());
         if self.fit_window_to(ui.ctx(), page.inner) {
             self.last_content = page.inner;
         } else {
@@ -2339,6 +2403,14 @@ fn strip_button(ui: &mut Ui, width: f32, text: &str, on: bool, on_fill: Color32)
     )
 }
 
+/// Opens or closes the tuner on an input.
+fn tune_button(ui: &mut Ui, width: f32, text: &str, on: bool, connected: bool) -> egui::Response {
+    ui.add_enabled_ui(connected, |ui| strip_button(ui, width, text, on, ACCENT))
+        .inner
+        .on_hover_text("Tune your instrument. The band does not hear this input meanwhile.")
+        .on_disabled_hover_text("Tuner: connect first.")
+}
+
 /// Vertical fader (web console look). Dragging moves it from where it is (a click
 /// never makes it jump); double-click: 0 dB.
 fn fader(ui: &mut Ui, id: egui::Id, gain: &mut f32, height: f32) -> egui::Response {
@@ -2490,7 +2562,9 @@ fn pan_control(ui: &mut Ui, id: egui::Id, pan: &mut f32, width: f32) -> egui::Re
 }
 
 /// One input mixer strip (input `index`), as on the server's web console: mute, pan
-/// (stereo) or track (2 tracks), dB scale, fader, meter, readout, name.
+/// (stereo) or track (2 tracks), dB scale, fader, meter, readout, name. `tuning`: the
+/// tuner is open on this input (`None`: not connected). Returns true on a click on Tune
+/// (guitars and basses only).
 fn mixer_strip(
     ui: &mut Ui,
     index: usize,
@@ -2498,8 +2572,10 @@ fn mixer_strip(
     level: (f32, f32),
     mode: InputMode,
     width: f32,
-) {
+    tuning: Option<bool>,
+) -> bool {
     let inner = width - 18.0;
+    let mut tune = false;
     egui::Frame::new()
         .fill(CARD_2)
         .stroke(Stroke::new(1.0, LINE))
@@ -2524,14 +2600,25 @@ fn mixer_strip(
                 );
 
                 let half = (inner - 4.0) / 2.0;
+                let tunable = Instrument::from_key(instrument).is_some_and(tuner_panel::is_tunable);
                 ui.horizontal(|ui| {
-                    // Centred: the only button of the strip.
-                    ui.add_space((inner - half) / 2.0);
+                    if !tunable {
+                        // Centred: the only button of the strip.
+                        ui.add_space((inner - half) / 2.0);
+                    }
+                    // "Tune" fits half a strip at its narrowest.
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    // The height of the buttons: a taller row would stagger them.
+                    ui.spacing_mut().interact_size.y = 22.0;
                     if strip_button(ui, half, "M", s.mute, BAD)
                         .on_hover_text("Mute")
                         .clicked()
                     {
                         s.mute = !s.mute;
+                    }
+                    if tunable {
+                        let on = tuning == Some(true);
+                        tune = tune_button(ui, half, "Tune", on, tuning.is_some()).clicked();
                     }
                 });
 
@@ -2622,6 +2709,7 @@ fn mixer_strip(
                 );
             });
         });
+    tune
 }
 
 /// Instrument menu with pictures, as on the server console: `key` is an

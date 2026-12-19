@@ -21,6 +21,10 @@
 //! can be mixed here, sample by sample in the input callback, into the one or two
 //! channels that are sent (mono, stereo or "2 tracks"). No buffering, so no added
 //! latency, and the protocol, the upload and the server are unchanged.
+//!
+//! Tuner: while it is open, the input callback copies the tuned input into a lock-free
+//! ring read by the `tuner` thread, and silences that input in what is sent. The sent
+//! samples never go through the ring, so no added latency.
 
 use crate::net::{now_us, AudioSender, NetStats};
 use crate::playback::JitterPlayer;
@@ -213,6 +217,8 @@ pub struct AudioControls {
     /// level (before the fader).
     mixer_mix: [[AtomicU32; 2]; MIXER_STRIPS],
     mixer_peak: [AtomicU32; MIXER_STRIPS],
+    /// Input being tuned + 1; 0 = tuner closed.
+    tuned_input: AtomicU32,
     /// Samples per callback actually delivered by the driver (may differ from the request).
     input_block: AtomicU32,
     output_block: AtomicU32,
@@ -238,6 +244,7 @@ impl AudioControls {
             output_peak: AtomicU32::new(0),
             mixer_mix: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
             mixer_peak: std::array::from_fn(|_| AtomicU32::new(0)),
+            tuned_input: AtomicU32::new(0),
             input_block: AtomicU32::new(0),
             output_block: AtomicU32::new(0),
             input_latency_us: AtomicU32::new(0),
@@ -319,6 +326,19 @@ impl AudioControls {
         self.mixer_peak
             .get(strip)
             .map_or(0.0, |a| f32::from_bits(a.swap(0, Ordering::Relaxed)))
+    }
+
+    /// Opens the tuner on an input, or closes it (`None`); applied at the next callback.
+    /// `input`: a strip of the input mixer, else the track (0 or 1). The input is not
+    /// sent to the band meanwhile. Use `tuner::Tuner::set`, which also wakes its thread.
+    pub fn set_tuned_input(&self, input: Option<usize>) {
+        let v = input.map_or(0, |i| i as u32 + 1);
+        self.tuned_input.store(v, Ordering::Relaxed);
+    }
+
+    pub fn tuned_input(&self) -> Option<usize> {
+        let v = self.tuned_input.load(Ordering::Relaxed);
+        v.checked_sub(1).map(|i| i as usize)
     }
 
     /// A fatal driver error (e.g. an ASIO reset request), if one happened. The session
@@ -423,6 +443,8 @@ pub struct AudioStreams {
     _input: Stream,
     _output: Stream,
     pub info: StreamInfo,
+    /// The tuned input at the device's rate (`info.input_rate`), for the tuner's thread.
+    pub tuner: Option<rtrb::Consumer<f32>>,
 }
 
 /// A device as shown to the user.
@@ -685,6 +707,8 @@ pub fn start(
     // in the 48 kHz domain so it works whatever the two device rates are.
     // Always created so the level can be changed live; nothing is pushed while it is 0.
     let (monitor_tx, monitor_rx) = rtrb::RingBuffer::new(MONITOR_RING);
+    // Same for the tuner: nothing is pushed while it is closed.
+    let (tuner_tx, tuner_rx) = rtrb::RingBuffer::new(crate::tuner::ring_capacity(in_rate));
 
     let capture = Capture {
         resampler: (in_rate != SAMPLE_RATE).then(|| PushResampler::new(in_rate, SAMPLE_RATE)),
@@ -699,6 +723,7 @@ pub fn start(
         },
         limit: matches!(router, Router::Mixer { .. }),
         router,
+        tuner: tuner_tx,
         channels: in_open,
         controls: controls.clone(),
     };
@@ -732,6 +757,7 @@ pub fn start(
         _input: input_stream,
         _output: output_stream,
         info,
+        tuner: Some(tuner_rx),
     })
 }
 
@@ -908,6 +934,10 @@ where
                         .get(ch)
                         .map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
                 };
+                if let Some(ch) = block.tuned_channel {
+                    // Raw input, before any gain. Ring full -> drop: the tuner is late.
+                    let _ = capture.tuner.push(read(ch));
+                }
                 let x = capture.router.route(read, &block.mix, &mut strip_peak);
                 capture.process(x, &block, &mut peak);
             }
@@ -987,6 +1017,8 @@ struct BlockSettings {
     gain: [f32; 2],
     /// Input mixer coefficients (unused without the mixer).
     mix: [[f32; 2]; MIXER_STRIPS],
+    /// Device channel to copy to the tuner.
+    tuned_channel: Option<usize>,
     tone: bool,
     monitor: bool,
 }
@@ -1004,6 +1036,38 @@ enum Router {
 }
 
 impl Router {
+    /// Tuner open on `input` (mixer strip, or track without the mixer): silences it in
+    /// the levels of this block and returns the device channel to listen to. The other
+    /// mixer strips, or the other track (`split`), are still sent. A stereo pair is one
+    /// source: both sides are silenced, the left one is tuned. `None`: no such input.
+    fn tune(
+        &self,
+        input: usize,
+        split: bool,
+        gain: &mut [f32; 2],
+        mix: &mut [[f32; 2]; MIXER_STRIPS],
+    ) -> Option<usize> {
+        match self {
+            Self::Mixer { sources, len } => {
+                let channel = *sources[..*len].get(input)?;
+                mix[input] = [0.0; 2];
+                Some(channel)
+            }
+            Self::Pair { channel, channel_2 } if split => {
+                let channel = *[channel, channel_2].get(input)?;
+                gain[input] = 0.0;
+                Some(*channel)
+            }
+            Self::Pair { channel, .. } => {
+                if input > 0 {
+                    return None;
+                }
+                *gain = [0.0; 2];
+                Some(*channel)
+            }
+        }
+    }
+
     /// The two sent channels of one device frame; `sample(ch)` reads device channel
     /// `ch`. Mixer: `peaks` gets each strip's input level.
     #[inline]
@@ -1035,6 +1099,8 @@ struct Capture {
     resampler: Option<PushResampler<2>>,
     sink: CaptureSink,
     router: Router,
+    /// Copy of the tuned input, for the tuner's thread.
+    tuner: rtrb::Producer<f32>,
     /// Input mixer: limit the sent channels above [`MIXER_LIMIT_KNEE`] (`limit_mix`).
     limit: bool,
     channels: usize,
@@ -1049,9 +1115,16 @@ impl Capture {
         } else {
             g1
         };
+        let mut gain = [g1, g2];
+        let mut mix = self.controls.mixer_mix();
+        let tuned_channel = self
+            .controls
+            .tuned_input()
+            .and_then(|i| self.router.tune(i, self.sink.split, &mut gain, &mut mix));
         BlockSettings {
-            gain: [g1, g2],
-            mix: self.controls.mixer_mix(),
+            gain,
+            mix,
+            tuned_channel,
             tone: self.controls.test_tone.load(Ordering::Relaxed),
             monitor: load_f32(&self.controls.monitor_gain) > 0.0,
         }
@@ -1449,6 +1522,45 @@ mod tests {
         let out = mixer.route(sample, &mix, &mut peaks);
         assert!((out[0] - 0.0).abs() < 1e-6 && (out[1] - 0.25).abs() < 1e-6);
         assert_eq!(&peaks[..4], &[0.25, 0.5, 0.8, 0.0]);
+    }
+
+    #[test]
+    fn tuner_silences_only_the_tuned_input() {
+        let pair = Router::Pair {
+            channel: 3,
+            channel_2: 1,
+        };
+        let run = |router: &Router, input, split| {
+            let (mut gain, mut mix) = ([0.5; 2], [[1.0; 2]; MIXER_STRIPS]);
+            let channel = router.tune(input, split, &mut gain, &mut mix);
+            (channel, gain, mix)
+        };
+        let full = [[1.0; 2]; MIXER_STRIPS];
+        // Mono or stereo: one source.
+        assert_eq!(run(&pair, 0, false), (Some(3), [0.0; 2], full));
+        assert_eq!(run(&pair, 1, false), (None, [0.5; 2], full));
+        // 2 tracks: the other one is still sent.
+        assert_eq!(run(&pair, 0, true), (Some(3), [0.0, 0.5], full));
+        assert_eq!(run(&pair, 1, true), (Some(1), [0.5, 0.0], full));
+        assert_eq!(run(&pair, 2, true), (None, [0.5; 2], full));
+
+        let mut sources = [0; MIXER_STRIPS];
+        sources[..3].copy_from_slice(&[4, 5, 6]);
+        let mixer = Router::Mixer { sources, len: 3 };
+        let mut muted = full;
+        muted[1] = [0.0; 2];
+        assert_eq!(run(&mixer, 1, false), (Some(5), [0.5; 2], muted));
+        assert_eq!(run(&mixer, 3, false), (None, [0.5; 2], full));
+    }
+
+    #[test]
+    fn tuned_input_round_trips_through_the_controls() {
+        let c = AudioControls::new([0.0; 2], 0.0, false);
+        assert_eq!(c.tuned_input(), None);
+        c.set_tuned_input(Some(0));
+        assert_eq!(c.tuned_input(), Some(0));
+        c.set_tuned_input(None);
+        assert_eq!(c.tuned_input(), None);
     }
 
     #[test]
