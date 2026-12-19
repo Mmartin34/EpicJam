@@ -2,6 +2,7 @@
 //!
 //! Shared, I/O-free building blocks used by both the server and the client:
 //!
+//! - [`archive`]: in-memory ZIP writer for troubleshooting archives.
 //! - [`auth`]: password key derivation and the UDP challenge/response.
 //! - [`protocol`]: binary UDP wire format (zero-copy decoding).
 //! - [`fingerprint`]: short SHA-256 identifier of a binary (client version check).
@@ -28,6 +29,7 @@ pub const VERSION: &str = match option_env!("EPICJAM_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+pub mod archive;
 pub mod auth;
 pub mod codec;
 pub mod diag;

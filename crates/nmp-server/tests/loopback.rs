@@ -305,6 +305,117 @@ fn pulse_reaches_other_musician_but_not_sender() {
     );
 }
 
+/// Quiet senders go out as silence frames in both directions (a few bytes instead of
+/// the frame), received like any frame (no loss), and the first note after a silence
+/// reaches the band as fast as any other frame.
+#[test]
+fn silence_frames_save_bytes_without_delaying_the_next_note() {
+    let engine = engine::spawn(config()).unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    wait_for_clients(&engine, 2);
+
+    // Bob notes each mix packet: arrival, codec, payload size, loudest sample.
+    let stop = Arc::new(AtomicBool::new(false));
+    let bob_hears = Arc::new(Mutex::new(Vec::<(Instant, u8, usize, f32)>::new()));
+    {
+        let (socket, stop, out) = (
+            bob.socket.try_clone().unwrap(),
+            stop.clone(),
+            bob_hears.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut rx = [0u8; 2048];
+            let mut pcm = vec![0.0f32; 2 * FRAME_SIZE];
+            while !stop.load(Ordering::Relaxed) {
+                let Ok(n) = socket.recv(&mut rx) else {
+                    continue;
+                };
+                if let Ok(Packet::Audio { payload, codec, .. }) = Packet::decode(&rx[..n]) {
+                    let mut dec = decoder_for(codec).unwrap();
+                    let pcm = &mut pcm[..dec.channels() * FRAME_SIZE];
+                    dec.decode(payload, pcm).unwrap();
+                    let max = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    out.lock()
+                        .unwrap()
+                        .push((Instant::now(), codec, payload.len(), max));
+                }
+            }
+        });
+    }
+
+    // Alice is quiet for 0.4 s (twice the hangover), then plays: her encoder sends
+    // silence frames meanwhile, and the note's first frame as PCM.
+    const NOTE_FRAME: u32 = 300;
+    let quiet = vec![0.0f32; FRAME_SIZE];
+    let note = vec![0.5f32; FRAME_SIZE];
+    let mut enc = LinkEncoder::new(FRAME_SIZE);
+    let mut payload = Vec::new();
+    let (mut alice_silent, mut note_sent_at) = (0, None);
+    let start = Instant::now();
+    for seq in 0..NOTE_FRAME + 100 {
+        let frame = if seq >= NOTE_FRAME { &note } else { &quiet };
+        payload.clear();
+        let codec = enc.encode(frame, 1, LinkMode::Pcm, &mut payload);
+        if codec == CodecId::Silence {
+            alice_silent += 1;
+        }
+        if seq == NOTE_FRAME {
+            assert_eq!(codec, CodecId::Pcm16, "the note goes out at once");
+            note_sent_at = Some(Instant::now());
+        }
+        alice.send_packet(&Packet::Audio {
+            token: alice.token,
+            seq,
+            codec: codec as u8,
+            payload: &payload,
+        });
+        bob.send(seq, &quiet);
+        if let Some(wait) =
+            (start + frames_to_duration(seq as u64 + 1)).checked_duration_since(Instant::now())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let snapshot = engine.control.snapshot();
+    stop.store(true, Ordering::Relaxed);
+    engine.stop();
+
+    assert!(
+        alice_silent > 100,
+        "only {alice_silent} silence frames sent"
+    );
+    let alice_stats = snapshot.clients.iter().find(|c| c.name == "alice").unwrap();
+    assert_eq!(
+        alice_stats.lost, 0,
+        "silence frames are received frames, not losses"
+    );
+
+    let note_sent_at = note_sent_at.unwrap();
+    let heard = bob_hears.lock().unwrap();
+    assert!(
+        heard.iter().any(|&(t, codec, len, _)| t < note_sent_at
+            && codec == CodecId::SilenceStereo as u8
+            && len == 0),
+        "Bob's quiet mix never went out as silence frames"
+    );
+    let &(t, codec, _, _) = heard
+        .iter()
+        .find(|&&(_, _, _, level)| level > 0.2)
+        .expect("Bob never heard the note");
+    assert_eq!(codec, CodecId::Pcm16Stereo as u8);
+    let latency = t - note_sent_at;
+    println!(
+        "first note after a silence, server-side latency on localhost: {:.2} ms",
+        latency.as_secs_f64() * 1000.0
+    );
+    assert!(
+        latency < Duration::from_millis(40),
+        "latency too high: {latency:?}"
+    );
+}
+
 /// Waits until `n` clients appear in the snapshot; returns their `(id, name)`.
 fn wait_for_clients(engine: &engine::RunningEngine, n: usize) -> Vec<(u16, String)> {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -844,6 +955,9 @@ fn token_without_session_key_cannot_hijack_or_inject() {
 fn adpcm_link_recovers_losses_and_diagnosis_reaches_the_panel() {
     let engine = engine::spawn(EngineConfig {
         snapshot_interval: Duration::from_millis(10),
+        // Alice's N-1 mix is silent: without this it would go out as silence frames
+        // (no ADPCM copies to check) once the 200 ms hangover is over.
+        silence_frames: false,
         ..config()
     })
     .unwrap();

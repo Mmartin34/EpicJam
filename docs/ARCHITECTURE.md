@@ -73,6 +73,7 @@ flowchart LR
 |--------------|-------------------------------------------------------------------------|-----|
 | `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, soundcheck loudness, click-track tempo detection, DSP, stats estimators | none (pure, unit-tested) |
 | `nmp-netprobe` | First-hop (local link) RTT probe used by the latency diagnosis on both sides | ICMP |
+| `nmp-support` | Troubleshooting on both sides: rotating log files written by a non-blocking writer thread, crash notes (panic backtrace, fatal signal, native exception, Linux `SIGXCPU` guard), system description, ZIP report assembly (`nmp_core::archive`) | files |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
 | `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe and diagnosis | audio, UDP |
 
@@ -130,7 +131,7 @@ no audio latency. Tick deadlines are computed from an exact frame counter
 Defined in `nmp-core/src/protocol.rs`. 4-byte header (`"NM"`, version, kind), little
 endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation).
 
-Protocol version 7 (64-sample frames). Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
+Protocol version 8 (64-sample frames, silence frames). Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
 [one audio frame](SEQUENCES.md#2-one-audio-frame-mouth-to-ear-no-added-latency),
 [pings, link adaptation and GAIN](SEQUENCES.md#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick).
 
@@ -296,9 +297,26 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   block size.
 * **ASIO driver robustness**: the client activates only the channels it uses and
   closes the session cleanly on a fatal driver error (e.g. reset request) instead of
-  streaming on. Startup steps are logged at debug level (`RUST_LOG=debug`), so the
-  last log line locates a crash inside a driver. Some old drivers (seen: Line 6 POD
-  X3) crash in `ASIOCreateBuffers`: use WASAPI with those.
+  streaming on. Startup steps are logged at debug level in the client's log file, so
+  the last log line locates a crash inside a driver (a native exception is noted
+  there too). Some old drivers (seen: Line 6 POD X3) crash in `ASIOCreateBuffers`:
+  use WASAPI with those.
+* **ASIO buffer size**: many drivers report min == max == the size of their control
+  panel, and cpal refuses any other size (`UnsupportedConfig`) before opening the
+  streams. That setting can change under us (the panel, or another application using
+  the driver), so a size that worked minutes before fails. The client therefore asks
+  for the user's size brought into the range the driver reports right now, and shows
+  when it differs (`StreamInfo::buffer_note`).
+* **Linux real-time limit**: cpal promotes its PipeWire threads to real-time with an
+  `RLIMIT_RTTIME` budget of a few ms (rtkit); a thread that runs longer without
+  blocking gets `SIGXCPU`, whose default action kills the process (e.g. a stream
+  teardown freeing memory on the real-time thread, RustAudio/cpal#1447). The client
+  catches `SIGXCPU` (counted, noted in the log): the hard limit still stops a truly
+  runaway thread.
+* **Logging stays off the audio path**: nothing logs from the audio callbacks; the
+  engine logs a few events (joins, leaves), and log lines go through a bounded queue
+  to a writer thread, so a slow disk or console never delays a tick (a full queue
+  drops lines and counts them).
 * **Device sample rate**: the network is always 48 kHz. Devices that cannot run at
   48 kHz (many guitar multi-effects are 44.1 kHz only) are converted inside the audio
   callbacks by `nmp_core::resample`: polyphase windowed sinc (48 taps, Blackman,
@@ -315,6 +333,7 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
 | PCM16 (uplink, mono) | 0            | ~1.1 Mbit/s w/ headers | negligible |
 | PCM16 stereo (return mix) | 0       | ~1.8 Mbit/s w/ headers (mono: ~1.0) | negligible |
 | IMA ADPCM + 2 copies (bad links, codecs 3/4) | 0 | ~0.9 Mbit/s mono, ~1.5 Mbit/s stereo w/ headers | negligible |
+| Silence frames (quiet senders, codecs 5/6) | 0 | ~0.3 Mbit/s up, ~0.25 Mbit/s down w/ headers | negligible |
 | Opus CELT 2.5 ms| +2.5 ms look-ahead| 64–128 kbit/s       | low        |
 
 PCM16 is the right start: zero delay, bit-exact (tests and latency probe rely on it),
@@ -325,6 +344,19 @@ Custom for our 64-sample frames). Codecs sit behind the `AudioEncoder` /
 `AudioDecoder` traits (with optional redundant frames per payload) and every packet
 carries a codec id; all decoders are zero-sized, so switching codec never allocates
 on the audio thread.
+
+**Silence frames** (DTX-like, in every link mode, both directions): once a sender's
+frames have stayed below -70 dBFS for 200 ms (`link::SilenceGate`: below the hiss
+of most interfaces; the hangover keeps note and reverb tails), it sends packets with
+codec 5/6 and an empty payload, which decode to zeros. A musician between songs, or
+a return mix while nobody plays, then costs ~49 (up) / ~41 (down) bytes per packet
+instead of ~177 (mono PCM16 up) / ~297 (stereo PCM16 down), IP/UDP included.
+Deliberately **not** "send nothing": the packet rate and sequence numbers stay the
+same, so the jitter buffers, loss statistics, drift estimate, link adapter and the
+client's "connection lost" timer see an ordinary received frame. No latency is
+added: the decision uses only the frame's own samples, so the first loud sample goes
+out in its own frame (measured end to end in `loopback.rs`). Disabled with
+`--no-silence-frames` (server: `NMP_NO_SILENCE_FRAMES`, client CLI option).
 
 ## 8. Mixing and monitoring
 
@@ -361,8 +393,8 @@ on the audio thread.
   still shows above 0 dBFS. Sample by sample, no buffer: no added latency, and the
   protocol, the upload and the server are unchanged. The band hears the musician's
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
-  the console, `icons.rs`) is a label for the musician only: the server shows the
-  track instruments.
+  the console, `instrument_pictures.rs`) is a label for the musician only: the server
+  shows the track instruments.
 * **GAIN knob = the client's input gain.** Level differences between musicians come
   from upstream of the software (instrument output, interface preamp, input gain),
   so the fix is the input gain, applied by the **client** before sending: its meters

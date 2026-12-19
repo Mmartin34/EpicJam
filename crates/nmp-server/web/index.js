@@ -40,7 +40,7 @@ const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 // browser), otherwise a small inline SVG. Unicode has a single guitar (🎸, kept for the
 // electric guitar): the acoustic guitar and the bass are SVGs, drawn upright then tilted
 // like the emoji. Only the SVGs listed in SVG_ICONS are ever inserted as markup.
-// The native client shows the same pictures (crates/nmp-client/src/icons.rs): keep in sync.
+// The native client shows the same pictures (crates/nmp-client/src/instrument_pictures.rs): keep in sync.
 const ICON_ACOUSTIC_GUITAR = `<svg viewBox="3 3 26 26" aria-hidden="true">
   <g transform="rotate(45 16 16)">
     <rect x="14.2" y="-2" width="3.6" height="4" rx=".8" fill="#5a3415"/>
@@ -128,6 +128,7 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
     <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Pan (double-click: centre)">
       <input type="range" min="-100" max="100" step="1" value="0"><b class="num">C</b></div>
     <div class="jb"${onJb ? '' : ' style="visibility:hidden"'}>JB <span><button data-d="-1">−</button> <b class="num">0</b> <button data-d="1">+</button></span></div>
+    <div class="pk num" title="Peak level (dBFS) held by the white mark, then falling. Click: reset."></div>
     <div class="fz"><div class="scale"></div><div class="fader"><div class="cap"></div></div>
       <div class="meter"><div class="lvl"></div><div class="hold"></div></div></div>
     <div class="readout num"></div>
@@ -151,8 +152,17 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
   const readout = el.querySelector('.readout');
   const lvl = el.querySelector('.lvl');
   const hold = el.querySelector('.hold');
+  const pk = el.querySelector('.pk');
   const st = { gain: 0, trim: 0, trimEditedAt: 0, trimSent: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
 
+  // Numeric value of the held peak, coloured like the meter's top zones.
+  const showPeak = () => {
+    const on = st.holdDb > METER_FLOOR_DB;
+    pk.textContent = on ? `peak ${st.holdDb > -0.05 ? '0.0' : st.holdDb.toFixed(1)}` : '';
+    pk.classList.toggle('hot', on && st.holdDb > -12);
+    pk.classList.toggle('clip', on && st.holdDb > -1);
+  };
+  pk.addEventListener('click', () => { st.holdDb = -Infinity; st.holdAt = 0; showPeak(); });
   const render = () => {
     cap.style.top = `${(1 - gainToPos(st.gain, maxGain)) * 100}%`;
     readout.textContent = fmtDb(st.gain);
@@ -275,6 +285,7 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
       if (db >= st.holdDb || now - st.holdAt > HOLD_PEAK_MS) { st.holdDb = db; st.holdAt = now; }
       hold.style.bottom = `calc(${meterFrac(st.holdDb) * 100}% - 2px)`;
       hold.style.opacity = st.holdDb > METER_FLOOR_DB ? 0.85 : 0;
+      showPeak();
       if (info !== undefined) el.querySelector('.info').textContent = info;
     },
   };

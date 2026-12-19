@@ -8,6 +8,7 @@
 //! - `run`:     play with the band (capture instrument, play back the server mix).
 //! - `diagnose`: same as `run` for a few seconds, then print where the latency goes.
 //! - `probe`:   headless network/server latency measurement (no audio hardware needed).
+//! - `report`:  write a troubleshooting archive (logs, machine, audio devices).
 //! - `version`: version, build time and executable fingerprint.
 
 // Release builds on Windows are GUI-subsystem programs: no console window when the
@@ -19,12 +20,15 @@ mod build_info;
 mod console;
 mod diag;
 mod gui;
-mod icons;
+mod history;
+mod icon;
+mod instrument_pictures;
 mod net;
 mod playback;
 mod probe;
 mod rt;
 mod session;
+mod support;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -34,8 +38,7 @@ use nmp_core::protocol::{FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use session::{LocalClickState, Session};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tracing_subscriber::EnvFilter;
+use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Playing time before a `diagnose` measurement, so buffers reach their steady state.
@@ -62,6 +65,13 @@ enum Command {
     Diagnose(RunArgs),
     /// Measure network + server latency without audio hardware.
     Probe(ProbeArgs),
+    /// Write a troubleshooting archive (log files, machine, audio devices) to send to
+    /// whoever helps you.
+    Report {
+        /// Folder of the archive. Default: your Downloads folder.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// Print version, build time and fingerprint (compare with the server's download page).
     Version,
 }
@@ -140,6 +150,10 @@ struct RunArgs {
     /// download: ~0.8 instead of ~1.6 Mbit/s).
     #[arg(long)]
     mono_mix: bool,
+    /// Send every frame as it is. By default, after 200 ms below -70 dBFS (not playing),
+    /// frames go out as silence frames of a few bytes (no added latency).
+    #[arg(long)]
+    no_silence_frames: bool,
     /// Instrument shown on your strip(s) of the server console, e.g. `voice` or, with
     /// `--split-tracks`, `voice,acoustic-guitar`. Keys: voice, electric-guitar,
     /// acoustic-guitar, bass, guitar-voice, drums, percussion, piano, keyboard,
@@ -184,21 +198,27 @@ fn main() -> Result<()> {
     if std::env::args_os().len() > 1 {
         console::attach_parent_console();
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let command = Cli::parse().command.unwrap_or(Command::Gui);
     if matches!(command, Command::Version) {
         println!("EpicJam client {}", build_info::summary());
         return Ok(());
     }
+    let previous_crashed = support::init_logging();
     tracing::info!("EpicJam client {}", build_info::summary());
+    let result = run_command(command, previous_crashed);
+    if let Err(e) = &result {
+        tracing::error!("{e:#}");
+    }
+    nmp_support::logs::mark_clean_exit();
+    result
+}
+
+fn run_command(command: Command, previous_crashed: bool) -> Result<()> {
     if matches!(command, Command::Gui) {
         // The window handles its own lifecycle; no Ctrl+C handler needed.
-        if let Err(e) = gui::run() {
+        if let Err(e) = gui::run(previous_crashed) {
+            tracing::error!("{e:#}");
+            nmp_support::logs::mark_clean_exit();
             console::report_fatal(&format!("{e:#}"));
             std::process::exit(1);
         }
@@ -214,6 +234,12 @@ fn main() -> Result<()> {
     match command {
         Command::Gui | Command::Version => unreachable!("handled above"),
         Command::Devices => audio::list_devices(),
+        Command::Report { out } => {
+            let audio = audio::describe_all_devices();
+            let path = support::write_report(&[("audio.txt", audio)], out.as_deref())?;
+            println!("Troubleshooting archive written: {}", path.display());
+            Ok(())
+        }
         Command::Run(args) => run(args, shutdown),
         Command::Diagnose(args) => {
             let session = start_session(args)?;
@@ -300,6 +326,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
     )?;
     session.set_local_click(local_click, click_offset_ms);
     session.set_mono_mix(mono_mix);
+    session.set_silence_frames(!args.no_silence_frames);
     session.set_instruments(instruments);
     if let Some(i) = session.stream_info() {
         println!(
@@ -316,17 +343,25 @@ fn start_session(args: RunArgs) -> Result<Session> {
             }
         );
     }
-    println!("Connected as #{}.", session.client_id());
+    println!(
+        "Connected as {} (session #{} on the server).",
+        args.credentials.user,
+        session.client_id()
+    );
     Ok(session)
 }
 
 fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
     let session = start_session(args)?;
     println!("Press Ctrl+C to leave.");
+    let mut history = history::History::default();
     // Status line once per second; the real work happens in the audio/network threads.
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         let s = session.status();
+        if let Some(window) = history.update(Instant::now(), s.totals()) {
+            log_dropout_window(window, &s);
+        }
         if let Some(e) = s.audio_error {
             // Close the driver cleanly right away (drop) instead of streaming on.
             drop(session);
@@ -337,7 +372,7 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             bail!("{why}. Session closed.");
         }
         println!(
-            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | lost {} late {} underruns {} recovered {} dropped {}{}",
+            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | dropouts {} in {} s | lost {} late {} underruns {} recovered {} dropped {}{}",
             s.rtt_ms.unwrap_or(0.0),
             if s.stereo { "stereo" } else { "mono" },
             s.up_codec,
@@ -346,6 +381,8 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             s.jb_target,
             s.jb_target_ms(),
             if s.jb_auto { ", auto" } else { "" },
+            history.recent(history::WINDOW_S),
+            history::WINDOW_S,
             s.jitter.lost,
             s.jitter.late,
             s.jitter.underruns,
@@ -372,4 +409,25 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
     // Dropping the session stops audio, sends Bye and joins the network threads.
     drop(session);
     Ok(())
+}
+
+/// Logs a [`history::WINDOW_S`] window that had dropouts, with what explains them:
+/// the log then shows when the audio broke up, not just a total at the end.
+pub(crate) fn log_dropout_window(dropouts: u64, s: &session::SessionStatus) {
+    if dropouts == 0 {
+        return;
+    }
+    tracing::warn!(
+        dropouts,
+        window_s = history::WINDOW_S,
+        rtt_ms = s.rtt_ms.unwrap_or(0.0),
+        jb_target = s.jb_target,
+        jb_depth = s.jb_depth,
+        lost_total = s.jitter.lost,
+        late_total = s.jitter.late,
+        underruns_total = s.jitter.underruns,
+        up = s.up_codec,
+        down = s.down_codec,
+        "dropouts"
+    );
 }

@@ -90,7 +90,7 @@ participant "Client B\noutput callback\n(cpal, real-time)" as BOUT
 
 activate AIN
 AIN -> AIN : 64 samples captured (+ resampling if the\ndevice is not at 48 kHz), input gain, meters
-AIN -> AIN : encode PCM16 (or ADPCM + 2 redundant\ncopies on a bad uplink), seal with the tag\npreallocated buffers, no allocation
+AIN -> AIN : encode PCM16 (or ADPCM + 2 redundant\ncopies on a bad uplink; an empty silence frame\nafter 200 ms below -70 dBFS), seal with the tag\npreallocated buffers, no allocation
 AIN ->> E : Audio(token, seq, codec, payload, tag)\nDSCP EF, right from the callback
 deactivate AIN
 
@@ -108,7 +108,7 @@ activate SJB
 SJB --> E : frame, or concealment if missing\n(rebuilt from a redundant copy when possible)
 deactivate SJB
 E -> E : render metronome and sequence for this tick
-E -> E : bus = sum of every source (gain, pan)\nmix for B = bus - B's own signal (N-1, O(N))\nsoft clip, encode stereo or mono
+E -> E : bus = sum of every source (gain, pan)\nmix for B = bus - B's own signal (N-1, O(N))\nsoft clip, encode stereo or mono\n(silence frame when quiet for 200 ms)
 E ->> BRX : Audio(token, seq, codec, mix)
 E -> E : recording tap: push into lock-free ring\n(after the live mixes, never delays them)
 deactivate E

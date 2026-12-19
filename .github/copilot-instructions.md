@@ -28,8 +28,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
 ## Workspace layout
 
 - `crates/nmp-core` — pure, I/O-free logic: `protocol` (wire format), `codec`
-  (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames),
-  `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`), `diag`
+  (`AudioEncoder`/`AudioDecoder` traits, PCM16, IMA ADPCM with redundant frames, empty
+  silence frames), `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`;
+  `SilenceGate` turns quiet frames into silence frames at the same packet rate), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
@@ -40,6 +41,12 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
 - `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,
   shared by client and server; blocking, so never call it from the engine or a callback
   (the server runs it on `lanprobe`'s helper thread).
+- `crates/nmp-support` — troubleshooting shared by client and server: `logs` (rotating
+  log files, `tracing` setup; lines go through a bounded queue to a writer thread so
+  logging never blocks the engine), `crash` (panic backtrace, fatal signal / native
+  exception notes, Linux `SIGXCPU` guard), `system`, `report` (ZIP via
+  `nmp_core::archive`). Server: `GET /api/admin/report`; client: report button and
+  `nmp-client report`. Never log from audio callbacks.
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
   `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
   `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
@@ -67,8 +74,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   trait), `audio` (cpal streams, input mixer of up to 8 inputs mixed in the input
   callback, `AudioControls` atomics shared with the UI), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
-  launched without arguments), `icons` (instrument pictures, same as `web/index.js`
-  `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
+  launched without arguments), `instrument_pictures` (instrument pictures, same as
+  `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
   (on-demand latency diagnosis on a helper thread), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card

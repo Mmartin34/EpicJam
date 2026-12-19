@@ -5,6 +5,7 @@
 
 use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
 use crate::diag::DiagHandle;
+use crate::history::Totals;
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
 use crate::playback::{self, JitterHandle};
 use anyhow::Result;
@@ -44,6 +45,12 @@ pub struct SessionStatus {
     pub jitter: JitterStats,
     pub tx_packets: u64,
     pub rx_packets: u64,
+    /// Audio bytes sent / received since the start.
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    /// Frames sent / received as silence frames since the start.
+    pub tx_silent: u64,
+    pub rx_silent: u64,
     /// Time since the last mix packet; `None` if nothing was received yet.
     pub since_last_rx: Option<Duration>,
     /// Link modes in use (see `nmp_core::link`): what we send / what we receive.
@@ -77,6 +84,19 @@ pub enum LocalClickState {
 impl SessionStatus {
     pub fn jb_target_ms(&self) -> f64 {
         self.jb_target as f64 * FRAME_DURATION_MS
+    }
+
+    /// Frames played as concealment (lost or not there in time).
+    pub fn dropouts(&self) -> u64 {
+        self.jitter.underruns + self.jitter.lost
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals {
+            dropouts: self.dropouts(),
+            tx_bytes: self.tx_bytes,
+            rx_bytes: self.rx_bytes,
+        }
     }
 }
 
@@ -162,6 +182,13 @@ impl Session {
             player,
             session.stats.clone(),
         )?);
+        tracing::info!(
+            client_id = session.conn.client_id,
+            input_mode = ?audio_opts.input_mode,
+            jitter_frames,
+            auto_jitter,
+            "session started"
+        );
         Ok(session)
     }
 
@@ -214,6 +241,10 @@ impl Session {
             jitter,
             tx_packets: self.stats.tx_packets.load(Ordering::Relaxed),
             rx_packets,
+            tx_bytes: self.stats.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.stats.rx_bytes.load(Ordering::Relaxed),
+            tx_silent: self.stats.tx_silent.load(Ordering::Relaxed),
+            rx_silent: self.stats.rx_silent.load(Ordering::Relaxed),
             since_last_rx,
             up_codec: self.stats.up_mode().label(),
             down_codec: self.stats.down_mode().label(),
@@ -254,6 +285,11 @@ impl Session {
     /// server at the next ping (≤ 0.5 s).
     pub fn set_mono_mix(&self, mono: bool) {
         self.stats.mono_mix.store(mono, Ordering::Relaxed);
+    }
+
+    /// Quiet frames sent as silence frames (default) or as they are.
+    pub fn set_silence_frames(&self, on: bool) {
+        self.stats.no_silence_frames.store(!on, Ordering::Relaxed);
     }
 
     /// Instrument of each track, shown on the server console. Sent at the next ping.
@@ -345,6 +381,17 @@ pub fn soundcheck_text(info: &SoundcheckInfo) -> Vec<String> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let s = self.status();
+        tracing::info!(
+            client_id = s.client_id,
+            minutes = self.started.elapsed().as_secs() / 60,
+            sent = %crate::history::format_bytes(s.tx_bytes),
+            received = %crate::history::format_bytes(s.rx_bytes),
+            lost = s.jitter.lost,
+            late = s.jitter.late,
+            underruns = s.jitter.underruns,
+            "session closed"
+        );
         // Stop the audio callbacks first: they use the socket and the jitter buffer.
         self.streams.take();
         self.conn.bye();

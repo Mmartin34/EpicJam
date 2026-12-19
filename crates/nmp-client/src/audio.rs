@@ -27,7 +27,8 @@ use crate::playback::JitterPlayer;
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
+    BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig,
 };
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::dsp::soft_clip_from;
@@ -159,12 +160,38 @@ pub struct StreamInfo {
     pub output: String,
     pub input_rate: u32,
     pub output_rate: u32,
+    /// Device buffer asked by the user / requested from the driver (`None` = driver
+    /// default). They differ when the driver did not accept the user's size.
+    pub buffer_wanted: Option<u32>,
+    pub buffer_requested: Option<u32>,
+    /// Buffer sizes the driver accepted when the streams were opened.
+    pub buffer_range: Option<(u32, u32)>,
 }
 
 impl StreamInfo {
     /// True when at least one direction goes through the sample-rate converter.
     pub fn resampling(&self) -> bool {
         self.input_rate != SAMPLE_RATE || self.output_rate != SAMPLE_RATE
+    }
+
+    /// Why the buffer is not the one the user chose, if it is not.
+    pub fn buffer_note(&self) -> Option<String> {
+        if self.buffer_wanted == self.buffer_requested {
+            return None;
+        }
+        let (min, max) = self.buffer_range?;
+        let accepted = if min == max {
+            format!("only {min} samples")
+        } else {
+            format!("{min} to {max} samples")
+        };
+        let used = self
+            .buffer_requested
+            .map_or("its default".to_owned(), |b| format!("{b}"));
+        Some(format!(
+            "The driver accepts {accepted} right now, so {used} is used. Its own \
+             control panel, or another audio application using it, sets that."
+        ))
     }
 }
 
@@ -404,6 +431,29 @@ pub struct DeviceInfo {
     pub name: String,
     /// Channel count of the device's default configuration.
     pub channels: u16,
+    /// Buffer sizes the driver accepted when the list was made (frames).
+    pub buffer_range: Option<(u32, u32)>,
+    /// Default configuration, or why it could not be read (troubleshooting).
+    pub config: String,
+}
+
+impl DeviceInfo {
+    fn of(name: String, config: Result<SupportedStreamConfig, cpal::Error>, channels: u16) -> Self {
+        match config {
+            Ok(c) => Self {
+                name,
+                channels: c.channels(),
+                buffer_range: accepted_buffers(&[c.buffer_size()]),
+                config: describe(&c),
+            },
+            Err(e) => Self {
+                name,
+                channels,
+                buffer_range: None,
+                config: e.to_string(),
+            },
+        }
+    }
 }
 
 /// Available input and output devices of one host.
@@ -413,6 +463,20 @@ pub struct DeviceList {
     pub outputs: Vec<DeviceInfo>,
 }
 
+impl DeviceList {
+    /// One line per device with its default configuration.
+    pub fn describe(&self) -> String {
+        let mut s = String::from("  Input devices:\n");
+        for d in &self.inputs {
+            s += &format!("    - {}  [{}]\n", d.name, d.config);
+        }
+        s += "  Output devices:\n";
+        for d in &self.outputs {
+            s += &format!("    - {}  [{}]\n", d.name, d.config);
+        }
+        s
+    }
+}
 /// Names of the audio hosts available on this machine (e.g. ["ASIO", "WASAPI"]).
 pub fn host_names() -> Vec<String> {
     cpal::available_hosts()
@@ -476,59 +540,41 @@ pub fn enumerate_devices(host: Option<&str>) -> Result<DeviceList> {
     let host = open_host(host)?;
     let inputs = host
         .input_devices()?
-        .map(|d| DeviceInfo {
-            channels: d.default_input_config().map(|c| c.channels()).unwrap_or(1),
-            name: d.to_string(),
-        })
+        .map(|d| DeviceInfo::of(d.to_string(), d.default_input_config(), 1))
         .collect();
     let outputs = host
         .output_devices()?
-        .map(|d| DeviceInfo {
-            channels: d.default_output_config().map(|c| c.channels()).unwrap_or(2),
-            name: d.to_string(),
-        })
+        .map(|d| DeviceInfo::of(d.to_string(), d.default_output_config(), 2))
         .collect();
     Ok(DeviceList { inputs, outputs })
 }
 
-/// Prints every available host with its devices and default configuration.
-pub fn list_devices() -> Result<()> {
+/// Every available host with its devices and default configuration. Opens each
+/// driver in turn: not while a session is running.
+pub fn describe_all_devices() -> String {
     let preferred = preferred_host();
+    let mut s = String::new();
     for name in host_names() {
         let mark = if name == preferred {
             " (preferred)"
         } else {
             ""
         };
-        println!("Audio host: {name}{mark}");
-        let host = match open_host(Some(&name)) {
-            Ok(h) => h,
-            Err(e) => {
-                println!("  unavailable: {e}");
-                continue;
-            }
-        };
-        println!("  Input devices:");
-        for d in host.input_devices()? {
-            let cfg = d
-                .default_input_config()
-                .map(describe)
-                .unwrap_or_else(|e| e.to_string());
-            println!("    - {d}  [{cfg}]");
-        }
-        println!("  Output devices:");
-        for d in host.output_devices()? {
-            let cfg = d
-                .default_output_config()
-                .map(describe)
-                .unwrap_or_else(|e| e.to_string());
-            println!("    - {d}  [{cfg}]");
+        s += &format!("Audio host: {name}{mark}\n");
+        match enumerate_devices(Some(&name)) {
+            Ok(list) => s += &list.describe(),
+            Err(e) => s += &format!("  unavailable: {e}\n"),
         }
     }
-    Ok(())
+    s
 }
 
-fn describe(c: SupportedStreamConfig) -> String {
+/// Prints [`describe_all_devices`].
+pub fn list_devices() -> Result<()> {
+    print!("{}", describe_all_devices());
+    Ok(())
+}
+fn describe(c: &SupportedStreamConfig) -> String {
     format!(
         "{} ch, {} Hz, {:?}, buffer {:?}",
         c.channels(),
@@ -558,6 +604,16 @@ pub fn start(
 
     let in_supported = input.default_input_config()?;
     let out_supported = output.default_output_config()?;
+    let buffer_range = accepted_buffers(&[in_supported.buffer_size(), out_supported.buffer_size()]);
+    let buffer = fit_buffer(opts.buffer_frames, buffer_range);
+    if buffer != opts.buffer_frames {
+        tracing::warn!(
+            wanted = ?opts.buffer_frames,
+            used = ?buffer,
+            range = ?buffer_range,
+            "buffer size not accepted by the driver right now"
+        );
+    }
     let in_channels = in_supported.channels() as usize;
     let two = opts.input_mode.two_channels();
     let second = if two {
@@ -619,6 +675,9 @@ pub fn start(
         output: output.to_string(),
         input_rate: in_rate,
         output_rate: out_rate,
+        buffer_wanted: opts.buffer_frames,
+        buffer_requested: buffer,
+        buffer_range,
     };
     tracing::info!(?info, "audio devices");
 
@@ -655,31 +714,15 @@ pub fn start(
         click: ClickPlayer::new(stats, controls.clone()),
         controls,
         // Allow at most ~2 device buffers of backlog in the monitor path (L/R pairs).
-        monitor_backlog: 2 * opts
-            .buffer_frames
-            .map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
+        monitor_backlog: 2 * buffer.map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
     };
 
     // Step-by-step debug logs: if a native driver crashes the process, the last line
     // printed tells which call killed it.
-    tracing::debug!(buffer = ?opts.buffer_frames, "opening input stream");
-    let input_stream = build_input(
-        &input,
-        &in_supported,
-        in_rate,
-        in_open,
-        opts.buffer_frames,
-        capture,
-    )?;
+    tracing::debug!(?buffer, "opening input stream");
+    let input_stream = build_input(&input, &in_supported, in_rate, in_open, buffer, capture)?;
     tracing::debug!("opening output stream");
-    let output_stream = build_output(
-        &output,
-        &out_supported,
-        out_rate,
-        out_open,
-        opts.buffer_frames,
-        playout,
-    )?;
+    let output_stream = build_output(&output, &out_supported, out_rate, out_open, buffer, playout)?;
     tracing::debug!("starting input stream");
     input_stream.play()?;
     tracing::debug!("starting output stream");
@@ -738,6 +781,37 @@ fn pick_rate(device: &cpal::Device, default: &SupportedStreamConfig, input: bool
         SAMPLE_RATE
     } else {
         default.sample_rate()
+    }
+}
+
+/// Buffer sizes (frames) every given range accepts; `None` if a driver does not say.
+fn accepted_buffers(ranges: &[&SupportedBufferSize]) -> Option<(u32, u32)> {
+    let mut accepted: Option<(u32, u32)> = None;
+    for r in ranges {
+        let SupportedBufferSize::Range { min, max } = r else {
+            return None;
+        };
+        if *min == 0 || min > max {
+            return None;
+        }
+        accepted = Some(accepted.map_or((*min, *max), |(lo, hi)| (lo.max(*min), hi.min(*max))));
+    }
+    accepted
+}
+
+/// The user's buffer size, brought into what the driver accepts right now.
+///
+/// Many ASIO drivers accept a single size, the one set in their control panel
+/// (min == max), which the panel or another application using the driver can change
+/// at any time: asking for anything else then fails as "not supported", although the
+/// same size worked minutes before. A size out of range would fail the same way, so
+/// the nearest accepted one is used instead; no common size: the driver's default.
+fn fit_buffer(wanted: Option<u32>, accepted: Option<(u32, u32)>) -> Option<u32> {
+    let wanted = wanted?;
+    match accepted {
+        None => Some(wanted),
+        Some((lo, hi)) if lo <= hi => Some(wanted.clamp(lo, hi)),
+        Some(_) => None,
     }
 }
 
@@ -1236,6 +1310,31 @@ impl Tone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_follows_what_the_driver_accepts_now() {
+        let range = |min, max| SupportedBufferSize::Range { min, max };
+        // ASIO driver locked to its control panel setting (min == max).
+        let locked = accepted_buffers(&[&range(128, 128), &range(128, 128)]);
+        assert_eq!(fit_buffer(Some(64), locked), Some(128));
+        assert_eq!(
+            fit_buffer(Some(128), accepted_buffers(&[&range(32, 2048)])),
+            Some(128)
+        );
+        // Input and output accept different sizes: the common part.
+        let both = accepted_buffers(&[&range(64, 256), &range(128, 1024)]);
+        assert_eq!(
+            (both, fit_buffer(Some(64), both)),
+            (Some((128, 256)), Some(128))
+        );
+        // Nothing in common: the driver's default.
+        let disjoint = accepted_buffers(&[&range(32, 64), &range(128, 256)]);
+        assert_eq!(fit_buffer(Some(64), disjoint), None);
+        // Unknown range, or the driver default asked: unchanged.
+        let unknown = accepted_buffers(&[&SupportedBufferSize::Unknown]);
+        assert_eq!(fit_buffer(Some(64), unknown), Some(64));
+        assert_eq!(fit_buffer(None, locked), None);
+    }
 
     #[test]
     fn peak_meter_keeps_maximum_until_taken() {
