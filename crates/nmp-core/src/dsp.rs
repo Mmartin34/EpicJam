@@ -1,17 +1,24 @@
 //! Small real-time-safe DSP helpers.
 
-/// Smooth limiter: linear below `KNEE`, then a tanh curve that asymptotically
+/// Smooth limiter: linear below 0.8 (-1.9 dBFS), then a tanh curve that asymptotically
 /// approaches ±1. Prevents harsh digital clipping when several loud musicians
 /// sum up in the mix, without colouring normal-level signals.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    const RANGE: f32 = 1.0 - KNEE;
+    soft_clip_from(x, 0.8)
+}
+
+/// [`soft_clip`] with its own knee (`0 < knee < 1`): bit-exact below `knee`, then the
+/// same tanh curve towards ±1. A knee close to 1 only touches what would otherwise
+/// clip hard at full scale. Memoryless: no latency.
+#[inline]
+pub fn soft_clip_from(x: f32, knee: f32) -> f32 {
+    let range = 1.0 - knee;
     let a = x.abs();
-    if a <= KNEE {
+    if a <= knee {
         x
     } else {
-        x.signum() * (KNEE + RANGE * ((a - KNEE) / RANGE).tanh())
+        x.signum() * (knee + range * ((a - knee) / range).tanh())
     }
 }
 
@@ -105,5 +112,24 @@ mod tests {
             let y = soft_clip(x);
             assert!(y.abs() <= 1.0 && y.abs() > 0.8, "{x} -> {y}");
         }
+    }
+
+    #[test]
+    fn soft_clip_from_keeps_everything_below_its_knee() {
+        assert_eq!(soft_clip_from(0.89, 0.95), 0.89, "-1 dBFS untouched");
+        assert_eq!(soft_clip_from(-0.95, 0.95), -0.95);
+        // Continuous at the knee, non-decreasing and bounded above it (tanh saturates in f32).
+        assert!((soft_clip_from(0.950_01, 0.95) - 0.95).abs() < 1e-4);
+        let mut last = 0.95;
+        for x in [0.96f32, 1.0, 1.2, 2.0, 8.0] {
+            let y = soft_clip_from(x, 0.95);
+            assert!(y >= last && y > 0.95 && y <= 1.0, "{x} -> {y}");
+            last = y;
+        }
+        assert_eq!(
+            soft_clip(0.9),
+            soft_clip_from(0.9, 0.8),
+            "server mix unchanged"
+        );
     }
 }

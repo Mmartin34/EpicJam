@@ -3,8 +3,27 @@
 EpicJam is a low-latency networked music performance system in Rust: a central
 server mixes musicians' audio over UDP and serves a web control panel; a native
 client captures/plays audio with cpal. Read `docs/ARCHITECTURE.md` before
-structural changes. **Latency is the primary constraint**: justify any change that
-adds buffering, copying or a hop on the audio path.
+structural changes.
+
+These instructions are shared by every AI assistant working on the repository
+(GitHub Copilot reads this file; `CLAUDE.md` imports it for Claude Code): edit them
+here only.
+
+**Latency is the primary constraint.** EpicJam exists so that musicians can play
+together in real time: every millisecond on the audio path counts. Before
+implementing a change that could add latency, stop and ask first: say what it does
+to the audio path, its estimated cost (samples or ms, per direction) and a
+lower-latency alternative if there is one. This includes:
+
+- buffering or queuing audio: device buffer, jitter buffer target or minimum, ring
+  sizes, frame size, and defaults for any of them;
+- processing with delay or lookahead: filters, resampling, codecs with algorithmic
+  delay, look-ahead limiters;
+- an extra thread hop, copy, lock or allocation between capture, network and playback;
+- the engine tick, packet pacing, redundancy or the wire format.
+
+UI, web panel and helper-thread changes need no confirmation. When in doubt, ask.
+After such a change, report `nmp-client probe` / loopback latency before and after.
 
 ## Workspace layout
 
@@ -52,9 +71,11 @@ adds buffering, copying or a hop on the audio path.
   stateless (cookie nonce) and no reply may be larger than its request (`Hello` and
   `DiagRequest` are padded for that).
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
-  trait), `audio` (cpal streams, `AudioControls` atomics shared with the UI), `session`
+  trait), `audio` (cpal streams, input mixer of up to 8 inputs mixed in the input
+  callback, `AudioControls` atomics shared with the UI), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
-  launched without arguments), `probe` (headless latency measurement), `diag`
+  launched without arguments), `instrument_pictures` (instrument pictures, same as
+  `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
   (on-demand latency diagnosis on a helper thread), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card
