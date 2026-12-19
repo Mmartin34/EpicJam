@@ -184,6 +184,66 @@ struct WindowRestore {
     moved_to: Option<egui::Pos2>,
 }
 
+/// Frames to wait for the window's geometry before giving up on fitting it.
+const FIT_ATTEMPTS: u8 = 10;
+
+/// The window's geometry, from the viewport info.
+#[derive(Clone, Copy)]
+struct WindowGeometry {
+    inner: egui::Rect,
+    outer: egui::Rect,
+    /// Size of the window's current monitor. egui gives no origin for it.
+    monitor: egui::Vec2,
+}
+
+impl WindowGeometry {
+    /// `None` when the platform does not tell: on the first frames, while minimized,
+    /// and always on Wayland (where a window cannot know its position).
+    fn read(ctx: &egui::Context) -> Option<Self> {
+        let (inner, outer, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.monitor_size)
+        });
+        Some(Self {
+            inner: inner?,
+            outer: outer?,
+            monitor: monitor?,
+        })
+    }
+
+    /// Title bar and borders.
+    fn frame(&self) -> egui::Vec2 {
+        self.outer.size() - self.inner.size()
+    }
+
+    /// Largest inner size that fits the monitor, with the taskbar kept clear.
+    fn max_inner(&self) -> egui::Vec2 {
+        self.monitor - vec2(0.0, TASKBAR) - self.frame()
+    }
+
+    /// Where to move the window so that it ends above the taskbar with an inner
+    /// `size`, if it would go past it. Vertical only, and only while its top is within
+    /// the monitor's height: the window's position is in desktop coordinates but egui
+    /// gives the monitor's size, not its origin. Monitors side by side share their top
+    /// edge in usual setups, so moving up stays on the same monitor; moving sideways
+    /// could throw the window onto the neighbour (a 2560 px screen right of a 1920 px
+    /// one), so the window is never moved sideways.
+    fn keep_bottom_on_screen(&self, size: egui::Vec2) -> Option<egui::Pos2> {
+        let top = self.outer.top();
+        if top < 0.0 || top >= self.monitor.y {
+            return None;
+        }
+        let limit = self.monitor.y - TASKBAR;
+        let bottom = top + size.y + self.frame().y;
+        (bottom > limit).then(|| {
+            egui::pos2(
+                self.outer.left(),
+                (limit - size.y - self.frame().y).max(0.0),
+            )
+        })
+    }
+}
+
 enum State {
     Idle,
     Connecting(Receiver<Result<Connection>>),
@@ -231,6 +291,8 @@ pub struct ClientApp {
     mixer_shown: bool,
     /// The window was fitted to the page once at launch.
     fitted_at_launch: bool,
+    /// Frames the window geometry has been unknown while a fit is pending.
+    fit_attempts: u8,
     /// Page size at the last frame: the window follows the page when it grows.
     last_content: egui::Vec2,
     /// How to undo the last growth for the mixer.
@@ -344,6 +406,7 @@ impl ClientApp {
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
             mixer_shown: false,
             fitted_at_launch: false,
+            fit_attempts: 0,
             last_content: egui::Vec2::ZERO,
             window_restore: None,
             diagnosis: None,
@@ -1290,126 +1353,118 @@ impl ClientApp {
     /// At launch, and when the mixer appears (chosen in Channels, or unfolded), the window
     /// grows so that the whole page fits, within the screen; when the mixer disappears
     /// the window goes back to its previous size and place, when it is folded the window
-    /// fits the page. `content` is the page's size.
-    fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) {
+    /// fits the page. `content` is the page's size. Returns true when it sent a size or
+    /// position this frame.
+    fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) -> bool {
         let shown = self.mixer_strip_count() > 0 && !self.settings.mixer_collapsed;
         if self.fitted_at_launch && shown == self.mixer_shown {
-            return;
+            return false;
         }
-        let (inner, outer, monitor) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.inner_rect, v.outer_rect, v.monitor_size)
-        });
-        // Not known yet on the very first frames: try again at the next one.
-        let (Some(inner), Some(outer), Some(monitor)) = (inner, outer, monitor) else {
-            ctx.request_repaint();
-            return;
+        let Some(g) = WindowGeometry::read(ctx) else {
+            // Unknown on the first frames: try again a few times. Never known on
+            // Wayland (nor while minimized): then give up and keep the window as it
+            // is, rather than repaint at every frame on the machine running the audio.
+            self.fit_attempts += 1;
+            if self.fit_attempts < FIT_ATTEMPTS {
+                ctx.request_repaint();
+                return false;
+            }
+            self.fit_attempts = 0;
+            self.fitted_at_launch = true;
+            self.mixer_shown = shown;
+            self.window_restore = None;
+            return false;
         };
+        self.fit_attempts = 0;
         self.mixer_shown = shown;
         if !self.fitted_at_launch {
             // The default size cannot know the page's height (cards, mixer): fit it
             // once. Nothing to undo afterwards: this is the window's starting size.
             self.fitted_at_launch = true;
-            self.grow_window(ctx, content, inner, outer, monitor);
+            let sent = self.grow_window(ctx, content, g);
             self.window_restore = None;
+            sent
         } else if shown {
-            self.grow_window(ctx, content, inner, outer, monitor);
+            self.grow_window(ctx, content, g)
         } else if self.settings.mixer_collapsed {
-            self.shrink_to_folded(ctx, content, inner, outer, monitor);
+            self.shrink_to_folded(ctx, content, g)
         } else if let Some(r) = self.window_restore.take() {
             // Only if the user did not resize it meanwhile: their size wins.
-            if (inner.size() - r.grown).length() < 2.0 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size));
-                if r.moved_to.is_some_and(|p| (outer.min - p).length() < 2.0) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
-                }
+            if (g.inner.size() - r.grown).length() >= 2.0 {
+                return false;
             }
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size));
+            if r.moved_to.is_some_and(|p| (g.outer.min - p).length() < 2.0) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
+            }
+            true
+        } else {
+            false
         }
     }
 
     /// When the page grows (stat tiles once connected, a soundcheck or diagnosis card)
     /// and no longer fits, the window grows with it, within the screen. Only on growth
-    /// of the page: a window the user made smaller stays as they made it.
+    /// of the page: a window the user made smaller stays as they made it. Not called
+    /// in a frame where `fit_window_to` sent a size: the page's width does not include
+    /// the strips (they scroll), so this would undo the width asked for them.
     fn follow_content(&mut self, ctx: &egui::Context, content: egui::Vec2) {
         let grew = content.x > self.last_content.x + 1.0 || content.y > self.last_content.y + 1.0;
         self.last_content = content;
         if !grew {
             return;
         }
-        let (inner, outer, monitor) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.inner_rect, v.outer_rect, v.monitor_size)
-        });
-        let (Some(inner), Some(outer), Some(monitor)) = (inner, outer, monitor) else {
-            // Not known yet: measure again at the next frame.
-            self.last_content = egui::Vec2::ZERO;
+        // Unknown geometry (Wayland, minimized): leave the window alone.
+        let Some(g) = WindowGeometry::read(ctx) else {
             return;
         };
-        let frame = outer.size() - inner.size();
-        let screen = monitor - vec2(0.0, TASKBAR);
         // The page's margins (20 on each side), as in `grow_window`.
-        let size = inner
+        let size = g
+            .inner
             .size()
-            .max((content + vec2(40.0, 40.0)).min(screen - frame));
-        if size.x <= inner.width() + 4.0 && size.y <= inner.height() + 4.0 {
+            .max((content + vec2(40.0, 40.0)).min(g.max_inner()));
+        if size.x <= g.inner.width() + 4.0 && size.y <= g.inner.height() + 4.0 {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        // Past the right or bottom edge of the screen: move it back in.
-        if outer.left() >= 0.0 && outer.top() >= 0.0 && outer.left() < monitor.x {
-            let end = outer.min + size + frame;
-            let mut pos = outer.min;
-            if end.x > screen.x {
-                pos.x = (screen.x - size.x - frame.x).max(0.0);
-            }
-            if end.y > screen.y {
-                pos.y = (screen.y - size.y - frame.y).max(0.0);
-            }
-            if pos != outer.min {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            }
+        if let Some(pos) = g.keep_bottom_on_screen(size) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         }
     }
 
     /// Mixer folded: the window fits the page's height (no empty space under it) and
     /// gets back the width it had before growing for the strips, unless the user
-    /// resized it meanwhile. Unfolding grows it again.
+    /// resized it meanwhile. Unfolding grows it again. Returns true when it sent a
+    /// size or position.
     fn shrink_to_folded(
         &mut self,
         ctx: &egui::Context,
         content: egui::Vec2,
-        inner: egui::Rect,
-        outer: egui::Rect,
-        monitor: egui::Vec2,
-    ) {
+        g: WindowGeometry,
+    ) -> bool {
+        let mut sent = false;
         let width = match self.window_restore.take() {
-            Some(r) if (inner.size() - r.grown).length() < 2.0 => {
-                // Moved up or left to fit the strips on screen: back where it was.
-                if r.moved_to.is_some_and(|p| (outer.min - p).length() < 2.0) {
+            Some(r) if (g.inner.size() - r.grown).length() < 2.0 => {
+                // Moved up to fit the strips on screen: back where it was.
+                if r.moved_to.is_some_and(|p| (g.outer.min - p).length() < 2.0) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.position));
+                    sent = true;
                 }
                 r.size.x
             }
-            _ => inner.width(),
+            _ => g.inner.width(),
         };
-        let frame = outer.size() - inner.size();
-        let screen = monitor - vec2(0.0, TASKBAR);
-        let size = vec2(width, (content.y + 40.0).min(screen.y - frame.y));
-        if (size - inner.size()).length() > 2.0 {
+        let size = vec2(width, (content.y + 40.0).min(g.max_inner().y));
+        if (size - g.inner.size()).length() > 2.0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            sent = true;
         }
+        sent
     }
 
     /// Grows the window for the page and its mixer (never shrinks one the user
-    /// enlarged) and remembers how to undo it.
-    fn grow_window(
-        &mut self,
-        ctx: &egui::Context,
-        content: egui::Vec2,
-        inner: egui::Rect,
-        outer: egui::Rect,
-        monitor: egui::Vec2,
-    ) {
+    /// enlarged) and remembers how to undo it. Returns true when it sent a size.
+    fn grow_window(&mut self, ctx: &egui::Context, content: egui::Vec2, g: WindowGeometry) -> bool {
         // Big enough already: nothing to undo when the mixer goes.
         self.window_restore = None;
         // A folded mixer needs no width.
@@ -1424,41 +1479,22 @@ impl ClientApp {
             strips + 2.0 * (20.0 + PAD as f32 + 1.0) + 12.0,
             content.y + 40.0,
         );
-        // Window frame (title bar, borders) and room for the taskbar.
-        let frame = outer.size() - inner.size();
-        let screen = monitor - vec2(0.0, TASKBAR);
-        let size = inner.size().max(wanted.min(screen - frame));
-        if size.x <= inner.width() + 1.0 && size.y <= inner.height() + 1.0 {
-            return;
+        let size = g.inner.size().max(wanted.min(g.max_inner()));
+        if size.x <= g.inner.width() + 1.0 && size.y <= g.inner.height() + 1.0 {
+            return false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        let mut restore = WindowRestore {
-            size: inner.size(),
-            position: outer.min,
-            grown: size,
-            moved_to: None,
-        };
-        // Grown past the bottom or right edge of the screen: move it back in. Only on
-        // the monitor whose size is known (a window on another one is left alone).
-        let on_this_monitor = outer.left() >= 0.0
-            && outer.top() >= 0.0
-            && outer.left() < monitor.x
-            && outer.top() < monitor.y;
-        if on_this_monitor {
-            let end = (size + frame).to_pos2() + outer.min.to_vec2();
-            let mut pos = outer.min;
-            if end.x > screen.x {
-                pos.x = (screen.x - size.x - frame.x).max(0.0);
-            }
-            if end.y > screen.y {
-                pos.y = (screen.y - size.y - frame.y).max(0.0);
-            }
-            if pos != outer.min {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                restore.moved_to = Some(pos);
-            }
+        let moved_to = g.keep_bottom_on_screen(size);
+        if let Some(pos) = moved_to {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         }
-        self.window_restore = Some(restore);
+        self.window_restore = Some(WindowRestore {
+            size: g.inner.size(),
+            position: g.outer.min,
+            grown: size,
+            moved_to,
+        });
+        true
     }
 
     /// Instrument of each track: a picture on the musician's strip in the server console.
@@ -1876,8 +1912,11 @@ impl eframe::App for ClientApp {
                     })
                     .content_size
             });
-        self.fit_window_to(ui.ctx(), page.inner);
-        self.follow_content(ui.ctx(), page.inner);
+        if self.fit_window_to(ui.ctx(), page.inner) {
+            self.last_content = page.inner;
+        } else {
+            self.follow_content(ui.ctx(), page.inner);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
