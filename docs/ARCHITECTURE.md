@@ -72,6 +72,7 @@ flowchart LR
 | Crate        | Responsibility                                                         | I/O |
 |--------------|-------------------------------------------------------------------------|-----|
 | `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, soundcheck loudness, click-track tempo detection, DSP, stats estimators | none (pure, unit-tested) |
+| `nmp-icon` | Icons drawn in code: client window, and Windows executables of the client (violet) and the server (green), embedded by their build scripts | none |
 | `nmp-netprobe` | First-hop (local link) RTT probe used by the latency diagnosis on both sides | ICMP |
 | `nmp-support` | Troubleshooting on both sides: rotating log files written by a non-blocking writer thread, crash notes (panic backtrace, fatal signal, native exception, Linux `SIGXCPU` guard), system description, ZIP report assembly (`nmp_core::archive`) | files |
 | `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
@@ -81,10 +82,11 @@ flowchart LR
 generation) are deterministic and tested without sockets or sound cards.
 
 On the client, `session.rs` owns one live connection (cpal streams + network
-threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`)
+threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`; its
+levels and Mixer view in `gui/levels.rs` and `gui/mixer_view.rs`)
 never touches samples: live settings (gains, test tone) and meters go through
 `AudioControls` atomics read once per audio callback; the blocking handshake runs on
-a helper thread so the window stays responsive. Its cards follow a user layout
+a helper thread so the window stays responsive. The cards of its Setup and Diagnostics views follow a user layout
 (`gui/layout.rs`: two top columns and a full-width list, folded cards; saved with the
 settings). `launcher.rs` registers the client as the handler of `epicjam://` links
 (Windows registry under HKCU, Linux `.desktop` + `xdg-mime`, on a helper thread) so

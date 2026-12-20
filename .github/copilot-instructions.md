@@ -39,6 +39,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   audio constants live in `nmp_core::audio` (48 kHz, 64-sample frames; uplink and return mix each mono or stereo;
   a split uplink carries two mono tracks in its stereo frame). `nmp_core::VERSION` is the
   release version (`EPICJAM_VERSION` at build time) shown by both UIs.
+- `crates/nmp-icon` — the icons, drawn in code (`App::Client` violet, `App::Server` green):
+  client's window icon, and icons of the Windows executables written by both `build.rs`.
 - `crates/nmp-netprobe` — first-hop (local link) ICMP RTT probe for the diagnosis,
   shared by client and server; blocking, so never call it from the engine or a callback
   (the server runs it on `lanprobe`'s helper thread).
@@ -84,6 +86,10 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (user arrangement of the window's cards), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,
   headstocks in `gui/tuner_head`), `main` (CLI).
+  The GUI has three views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
+  Mixer (`gui/mixer_view`, strips in `gui/mixer_strip`; only open while the input mixer is
+  chosen in Setup) and Diagnostics. Setup and Mixer must fit the default window without
+  scrolling (`gui/fit_tests`).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card
   `#14171c`, accent `#8b7cff`, ok/warn/bad `#3ecf8e`/`#f5a623`/`#ff5c5c`), defined in

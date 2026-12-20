@@ -1,9 +1,9 @@
-//! Windows executable icon: a `.res` file with the icon of `src/icon.rs`, written
-//! here (no resource compiler needed) and handed to the MSVC linker, which accepts
-//! compiled resources directly.
+//! Icon of a Windows executable: a `.res` file written here (no resource compiler
+//! needed) and handed to the MSVC linker, which accepts compiled resources directly.
+//! For build scripts only.
 
-use crate::icon;
-use std::path::Path;
+use crate::App;
+use std::path::PathBuf;
 
 /// Sizes of the icon images (Explorer and the taskbar pick the closest).
 const SIZES: [u32; 7] = [16, 20, 24, 32, 48, 64, 256];
@@ -12,13 +12,20 @@ const RT_GROUP_ICON: u16 = 14;
 /// U.S. English: the neutral choice of resource compilers.
 const LANGUAGE: u16 = 0x0409;
 
-pub fn embed(out_dir: &Path) {
-    let res = out_dir.join("epicjam-icon.res");
-    std::fs::write(&res, resource_file()).expect("cannot write the icon resource");
+/// Gives the binaries of the package being built the icon of `app`, when they are built
+/// for Windows with MSVC. To call from `build.rs`.
+pub fn embed(app: App) {
+    let target = |name: &str| std::env::var(name).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "windows" || target("CARGO_CFG_TARGET_ENV") != "msvc" {
+        return;
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo"));
+    let res = out.join("epicjam-icon.res");
+    std::fs::write(&res, resource_file(app)).expect("cannot write the icon resource");
     println!("cargo:rustc-link-arg-bins={}", res.display());
 }
 
-fn resource_file() -> Vec<u8> {
+fn resource_file(app: App) -> Vec<u8> {
     let mut res = Vec::new();
     // A .res file starts with an empty entry.
     entry(&mut res, 0, 0, 0, &[]);
@@ -28,7 +35,11 @@ fn resource_file() -> Vec<u8> {
     put16(&mut group, SIZES.len() as u16);
     for (i, &size) in SIZES.iter().enumerate() {
         let id = i as u16 + 1;
-        let image = if size >= 256 { png(size) } else { dib(size) };
+        let image = if size >= 256 {
+            png(app, size)
+        } else {
+            dib(app, size)
+        };
         entry(&mut res, RT_ICON, id, 0x1010, &image);
         // 0 stands for 256 in the one-byte width and height.
         group.push(size as u8);
@@ -62,8 +73,8 @@ fn entry(res: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8]) {
 }
 
 /// Icon image as a bottom-up 32-bit BGRA bitmap plus its (empty) 1-bit mask.
-fn dib(size: u32) -> Vec<u8> {
-    let rgba = icon::rgba(size);
+fn dib(app: App, size: u32) -> Vec<u8> {
+    let rgba = crate::rgba(app, size);
     let mut out = Vec::new();
     put32(&mut out, 40); // BITMAPINFOHEADER
     put32(&mut out, size);
@@ -84,8 +95,8 @@ fn dib(size: u32) -> Vec<u8> {
 }
 
 /// Large images are PNG-compressed inside icons (Windows Vista and later).
-fn png(size: u32) -> Vec<u8> {
-    let rgba = icon::rgba(size);
+fn png(app: App, size: u32) -> Vec<u8> {
+    let rgba = crate::rgba(app, size);
     let mut raw = Vec::with_capacity(rgba.len() + size as usize);
     for row in rgba.chunks(size as usize * 4) {
         raw.push(0); // no filter

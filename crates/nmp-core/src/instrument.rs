@@ -3,8 +3,8 @@
 //!
 //! On the wire it is one byte per track at the end of `Ping` (see
 //! [`crate::protocol::Packet::Ping`]); the web panel maps [`Instrument::key`] to a
-//! picture. Wire values are fixed forever: add new instruments at the end, never
-//! renumber. An unknown value (from a newer client) reads as [`Instrument::None`].
+//! picture. Wire values are fixed forever: give a new instrument the next free value, never
+//! renumber (its place in [`Instrument::ALL`], the menu order, is free). An unknown value (from a newer client) reads as [`Instrument::None`].
 
 /// What a track carries. `None` = not chosen (no picture).
 #[repr(u8)]
@@ -27,11 +27,15 @@ pub enum Instrument {
     Winds = 13,
     Electronics = 14,
     Other = 15,
+    KickDrum = 16,
+    SnareDrum = 17,
+    Toms = 18,
+    Overheads = 19,
 }
 
 impl Instrument {
     /// Every instrument, in menu order (`None` first).
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 20] = [
         Self::None,
         Self::Voice,
         Self::ElectricGuitar,
@@ -39,6 +43,10 @@ impl Instrument {
         Self::Bass,
         Self::GuitarVoice,
         Self::Drums,
+        Self::KickDrum,
+        Self::SnareDrum,
+        Self::Toms,
+        Self::Overheads,
         Self::Percussion,
         Self::Piano,
         Self::Keyboard,
@@ -55,7 +63,10 @@ impl Instrument {
     }
 
     pub fn from_wire(v: u8) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|i| i.to_wire() == v)
+            .unwrap_or_default()
     }
 
     /// Stable identifier for the web panel (picture lookup) and the CLI; `""` for `None`.
@@ -68,6 +79,10 @@ impl Instrument {
             Self::Bass => "bass",
             Self::GuitarVoice => "guitar-voice",
             Self::Drums => "drums",
+            Self::KickDrum => "kick-drum",
+            Self::SnareDrum => "snare-drum",
+            Self::Toms => "toms",
+            Self::Overheads => "overheads",
             Self::Percussion => "percussion",
             Self::Piano => "piano",
             Self::Keyboard => "keyboard",
@@ -95,6 +110,10 @@ impl Instrument {
             Self::Bass => "Bass",
             Self::GuitarVoice => "Guitar + voice",
             Self::Drums => "Drums",
+            Self::KickDrum => "Kick drum",
+            Self::SnareDrum => "Snare drum",
+            Self::Toms => "Toms",
+            Self::Overheads => "Overheads",
             Self::Percussion => "Percussion",
             Self::Piano => "Piano",
             Self::Keyboard => "Keyboard / synth",
@@ -114,8 +133,13 @@ mod tests {
 
     #[test]
     fn wire_and_key_round_trip_and_unknown_values_read_as_none() {
-        for (i, inst) in Instrument::ALL.into_iter().enumerate() {
-            assert_eq!(inst.to_wire() as usize, i, "ALL is in wire order");
+        let mut values: Vec<u8> = Instrument::ALL.iter().map(|i| i.to_wire()).collect();
+        values.sort_unstable();
+        assert!(values.into_iter().eq(0..20), "each value once, no gap");
+        // Fixed forever: clients and servers of other versions use them.
+        assert_eq!(Instrument::Drums.to_wire(), 6);
+        assert_eq!(Instrument::Other.to_wire(), 15);
+        for inst in Instrument::ALL {
             assert_eq!(Instrument::from_wire(inst.to_wire()), inst);
             if inst != Instrument::None {
                 assert_eq!(Instrument::from_key(inst.key()), Some(inst));

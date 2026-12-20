@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nmp-core = { workspace = true }
+nmp-icon = { workspace = true }
 nmp-netprobe = { workspace = true }
 nmp-support = { workspace = true }
 serde = { workspace = true }
@@ -28,9 +29,9 @@ epaint = { version = "0.38", default-features = false, features = ["color_fonts"
 [dev-dependencies]
 serde_json = { workspace = true }
 
-# Icon of the Windows executable, compressed in build.rs (pure Rust).
+# Icon of the Windows executable.
 [build-dependencies]
-miniz_oxide = "0.8"
+nmp-icon = { workspace = true }
 
 # ASIO (low-latency audio interface drivers) on Windows. Build-time requirement:
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.

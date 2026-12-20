@@ -2270,8 +2270,8 @@ dependencies = [
  "egui_extras",
  "epaint",
  "getrandom 0.4.3",
- "miniz_oxide 0.8.9",
  "nmp-core",
+ "nmp-icon",
  "nmp-netprobe",
  "nmp-support",
  "rtrb",
@@ -2294,6 +2294,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nmp-icon"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "nmp-netprobe"
 version = "0.1.0"
 dependencies = [
@@ -2312,6 +2319,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "nmp-core",
+ "nmp-icon",
  "nmp-netprobe",
  "nmp-support",
  "rcgen",

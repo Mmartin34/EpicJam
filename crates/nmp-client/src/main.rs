@@ -23,7 +23,6 @@ mod console;
 mod diag;
 mod gui;
 mod history;
-mod icon;
 mod instrument_pictures;
 mod launcher;
 mod net;
@@ -160,8 +159,8 @@ struct RunArgs {
     no_silence_frames: bool,
     /// Instrument shown on your strip(s) of the server console, e.g. `voice` or, with
     /// `--split-tracks`, `voice,acoustic-guitar`. Keys: voice, electric-guitar,
-    /// acoustic-guitar, bass, guitar-voice, drums, percussion, piano, keyboard,
-    /// saxophone, brass, strings, winds, electronics, other.
+    /// acoustic-guitar, bass, guitar-voice, drums, kick-drum, snare-drum, toms,
+    /// overheads, percussion, piano, keyboard, saxophone, brass, strings, winds, electronics, other.
     #[arg(long, value_delimiter = ',', num_args = 1..=2, value_parser = parse_instrument)]
     instrument: Vec<Instrument>,
 }
