@@ -96,6 +96,10 @@ const MIN_HEADER_WIDTH: f32 = 620.0;
 const MIN_STATUS_WIDTH: f32 = 640.0;
 /// How long the results of a soundcheck stay in the header.
 const SOUNDCHECK_SHOWN: Duration = Duration::from_secs(60);
+/// Connect, Cancel and Disconnect share one place in the header: clicks are ignored this
+/// long (seconds) after one replaced another, or the second click of a double-click
+/// would undo the first.
+const CONNECTION_BUTTON_GUARD: f64 = 0.5;
 /// Below this width per column, the second one goes under the first.
 const MIN_CARD_WIDTH: f32 = 380.0;
 /// Height of the stat tiles: that of the tallest one (dropouts), so that they line up.
@@ -282,6 +286,8 @@ pub struct ClientApp {
     card_heights: HashMap<Card, f32>,
     /// Server and user came from an `epicjam://` link (until the first connection).
     invited: bool,
+    /// State shown by the connection button, and when it changed (egui time, seconds).
+    connection_shown: (std::mem::Discriminant<State>, f64),
 }
 
 /// Window icon size (the window manager scales it down for the title bar).
@@ -419,6 +425,7 @@ impl ClientApp {
             drop_slots: Vec::new(),
             card_heights: HashMap::new(),
             invited: false,
+            connection_shown: (std::mem::discriminant(&State::Idle), f64::NEG_INFINITY),
         }
     }
 
@@ -762,19 +769,25 @@ impl ClientApp {
     fn connection(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let size = vec2(104.0, HEADER_H);
+        let now = ui.input(|i| i.time);
+        let shown = std::mem::discriminant(&self.state);
+        if shown != self.connection_shown.0 {
+            self.connection_shown = (shown, now);
+        }
+        let armed = now - self.connection_shown.1 >= CONNECTION_BUTTON_GUARD;
         let (text, color) = match &self.state {
             State::Idle => {
                 let connect = egui::Button::new(RichText::new("Connect").strong().color(BG))
                     .fill(ACCENT)
                     .corner_radius(CornerRadius::same(10))
                     .min_size(size);
-                if ui.add(connect).clicked() {
+                if ui.add(connect).clicked() && armed {
                     self.connect(&ctx);
                 }
                 ("offline".to_owned(), DIM)
             }
             State::Connecting(_) => {
-                if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() {
+                if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() && armed {
                     self.state = State::Idle;
                 }
                 ui.spinner();
@@ -784,6 +797,7 @@ impl ClientApp {
                 if ui
                     .add(egui::Button::new("Disconnect").min_size(size))
                     .clicked()
+                    && armed
                 {
                     self.state = State::Idle;
                 }

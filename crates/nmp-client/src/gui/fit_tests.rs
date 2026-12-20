@@ -3,7 +3,7 @@
 
 use super::layout::{Card, Zone};
 use super::widgets::EDGE;
-use super::{mixer_strip, ClientApp, Settings, View, MARGIN, MIN_WINDOW, WINDOW};
+use super::{mixer_strip, ClientApp, Settings, State, View, MARGIN, MIN_WINDOW, WINDOW};
 use crate::audio::{DeviceInfo, InputMode};
 use eframe::egui::{self, vec2, Rect, Vec2};
 use std::cell::RefCell;
@@ -193,4 +193,45 @@ fn cards_side_by_side_line_up_in_every_mode() {
             }
         }
     }
+}
+
+#[test]
+fn a_double_click_on_connect_does_not_cancel_the_connection() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let ctx = egui::Context::default();
+    super::apply_style(&ctx);
+    crate::instrument_pictures::install(&ctx);
+    let pos = egui::pos2(WINDOW.x - 60.0, 26.0);
+    let frame = |app: &mut ClientApp, time: f64, pressed: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, WINDOW)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.page(ui);
+        });
+        output.textures_delta.clear();
+    };
+    let click = |app: &mut ClientApp, time: f64| {
+        frame(app, time, Some(true));
+        frame(app, time + 0.05, Some(false));
+    };
+    frame(&mut app, 1.0, None);
+    // As the first click on Connect leaves it (no network in this test).
+    let (_server, answer) = std::sync::mpsc::channel();
+    app.state = State::Connecting(answer);
+    frame(&mut app, 1.1, None);
+    click(&mut app, 1.2);
+    assert!(matches!(app.state, State::Connecting(_)), "second click");
+    click(&mut app, 2.0);
+    assert!(matches!(app.state, State::Idle), "Cancel still works");
 }
