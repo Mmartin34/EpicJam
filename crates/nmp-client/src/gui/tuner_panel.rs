@@ -118,7 +118,7 @@ impl ClientApp {
     }
 
     /// Instrument of a mixer strip, or of a track without the mixer.
-    fn input_instrument(&self, input: usize) -> Instrument {
+    pub(super) fn input_instrument(&self, input: usize) -> Instrument {
         let keys: &[String] = if self.mixer_strip_count() > 0 {
             &self.settings.strip_instruments
         } else {

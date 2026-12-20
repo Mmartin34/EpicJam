@@ -481,7 +481,9 @@ result in mono, stereo or 2 tracks, its **sent as** choice; no added latency, no
 upload).
 
 *You send*: **Instrument** (one per track in "2 tracks" mode, shown with a picture on your
-strip in the console), **Input gain** (one per track in "2 tracks" mode; it is also your
+strip in the console; with the mixer it follows from the instruments of its strips: pieces
+of a drum kit show as Drums, a guitar and a voice as Guitar + voice, other mixes as
+Other), **Input gain** (one per track in "2 tracks" mode; it is also your
 strip's GAIN knob in the console, which an admin or a soundcheck may set: the slider
 follows), the level sent, and a test tone.
 
@@ -494,8 +496,8 @@ so that what you play reaches the band exactly on the beat; the server then stop
 sending you its click, and the client shows how far ahead it plays (fine tuning in
 ms, usually 0). No added latency. During a soundcheck the top of the window tells you to
 play and then shows the result. **Tune** (once connected; shown for each track, or
-strip of the input mixer, whose **Instrument** is a guitar or a bass; a tuning fork on
-narrow strips) opens a tuner on
+input of the mixer, whose **Instrument** is a guitar or a bass: in *You send*, with the
+input's number, and on its strip, as a tuning fork when narrow) opens a tuner on
 that input, with the head of that instrument: it lights the string you play and says
 which way to turn the peg. **Auto** finds the string; click a note to tune that string
 only. **Half step down** is for E flat tuning, **Chromatic** takes any note, and a bass

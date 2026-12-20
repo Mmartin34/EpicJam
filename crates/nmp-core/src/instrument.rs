@@ -100,6 +100,46 @@ impl Instrument {
         Self::ALL.into_iter().find(|i| i.key() == key)
     }
 
+    /// What stands for several instruments mixed into one track: the instrument they all
+    /// are, the whole kit for pieces of it, guitar and voice, else `Other`. Inputs
+    /// without an instrument do not count; `None` when none has one.
+    pub fn of_mix(inputs: impl IntoIterator<Item = Self>) -> Self {
+        use Instrument::*;
+        let mut inputs = inputs.into_iter().filter(|i| *i != None);
+        let Option::Some(first) = inputs.next() else {
+            return None;
+        };
+        let (mut same, mut kit) = (true, first.is_drum_kit());
+        let (mut guitar, mut voice, mut rest) = (false, false, false);
+        for i in std::iter::once(first).chain(inputs) {
+            same &= i == first;
+            kit &= i.is_drum_kit();
+            match i {
+                ElectricGuitar | AcousticGuitar => guitar = true,
+                Voice => voice = true,
+                GuitarVoice => (guitar, voice) = (true, true),
+                _ => rest = true,
+            }
+        }
+        if same {
+            first
+        } else if kit {
+            Drums
+        } else if guitar && voice && !rest {
+            GuitarVoice
+        } else {
+            Other
+        }
+    }
+
+    /// The drum kit or one of its pieces.
+    fn is_drum_kit(self) -> bool {
+        matches!(
+            self,
+            Self::Drums | Self::KickDrum | Self::SnareDrum | Self::Toms | Self::Overheads
+        )
+    }
+
     /// Display name.
     pub fn label(self) -> &'static str {
         match self {
@@ -147,5 +187,29 @@ mod tests {
         }
         assert_eq!(Instrument::from_wire(200), Instrument::None);
         assert_eq!(Instrument::from_key("kazoo"), None);
+    }
+
+    #[test]
+    fn a_mix_is_named_after_what_it_contains() {
+        use Instrument::*;
+        for (inputs, expected) in [
+            (&[][..], None),
+            (&[None, None], None),
+            (&[None, Bass, None], Bass),
+            (&[KickDrum], KickDrum),
+            (&[Voice, Voice], Voice),
+            (&[KickDrum, SnareDrum, Toms, Overheads, Overheads], Drums),
+            (&[Voice, None, AcousticGuitar], GuitarVoice),
+            (&[ElectricGuitar, GuitarVoice], GuitarVoice),
+            (&[ElectricGuitar, AcousticGuitar], Other),
+            (&[ElectricGuitar, Voice, Bass], Other),
+            (&[KickDrum, Voice], Other),
+        ] {
+            assert_eq!(
+                Instrument::of_mix(inputs.iter().copied()),
+                expected,
+                "{inputs:?}"
+            );
+        }
     }
 }

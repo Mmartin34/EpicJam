@@ -235,3 +235,43 @@ fn a_double_click_on_connect_does_not_cancel_the_connection() {
     click(&mut app, 2.0);
     assert!(matches!(app.state, State::Idle), "Cancel still works");
 }
+
+#[test]
+fn the_tuner_row_fits_with_the_mixer() {
+    // From no guitar at all to one on every strip.
+    for guitars in [0, 1, 2, 3, 4, 5, 8] {
+        for width in [WINDOW.x, MIN_WINDOW.x] {
+            let mut app = app(View::Setup, 8, InputMode::Stereo, true);
+            for (i, key) in app.settings.strip_instruments.iter_mut().enumerate() {
+                let guitar = i < guitars;
+                *key = if guitar { "electric-guitar" } else { "voice" }.to_owned();
+            }
+            excess_height(&mut app, vec2(width, WINDOW.y));
+            let overflows = OVERFLOWS.take();
+            assert!(
+                overflows.is_empty(),
+                "{guitars} guitars, {width}: {overflows:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_band_sees_the_instruments_chosen_on_the_strips() {
+    use nmp_core::instrument::Instrument;
+    let mut app = app(View::Setup, 3, InputMode::Stereo, true);
+    // Strip 4 has no input on this interface: its old choice must not count.
+    let keys = ["kick-drum", "snare-drum", "voice", "bass"];
+    for (key, k) in app.settings.strip_instruments.iter_mut().zip(keys) {
+        *key = k.to_owned();
+    }
+    assert_eq!(app.sent_instruments()[0], Instrument::Other);
+    app.settings.input_mode = InputMode::Split;
+    app.settings.mixer_strips[2].track = 1;
+    app.settings.mixer_strips[2].mute = true;
+    let split = [Instrument::Drums, Instrument::Voice];
+    assert_eq!(app.sent_instruments(), split);
+    app.settings.mixer = false;
+    let chosen = [Instrument::AcousticGuitar, Instrument::ElectricGuitar];
+    assert_eq!(app.sent_instruments(), chosen);
+}

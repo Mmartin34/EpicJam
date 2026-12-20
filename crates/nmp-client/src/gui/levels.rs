@@ -4,11 +4,13 @@
 use super::mixer_strip::{instrument_menu, tune_button};
 use super::palette::*;
 use super::widgets::{meter, row, row_text};
-use super::{toggle, tuner_panel, ClientApp, State, MAX_JITTER_FRAMES};
+use super::{toggle, tuner_panel, ClientApp, State, View, MAX_JITTER_FRAMES};
 use crate::audio::InputMode;
+use crate::instrument_pictures as pictures;
 use crate::session::{LocalClickState, Session};
-use eframe::egui::{self, Color32, Ui};
+use eframe::egui::{self, Color32, RichText, Ui};
 use nmp_core::audio::FRAME_DURATION_MS;
+use nmp_core::instrument::Instrument;
 use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 
 impl ClientApp {
@@ -22,10 +24,7 @@ impl ClientApp {
         let two = self.two_tracks();
         ui.spacing_mut().item_spacing.y = 0.0;
         self.instrument_rows(ui, two);
-        // With the input mixer, the tuners are on its strips.
-        if self.mixer_strip_count() == 0 {
-            self.tuner_row(ui, two);
-        }
+        self.tuner_row(ui);
         self.gain_rows(ui);
         self.sent_meters(ui);
         row(ui, "Test tone", |ui| {
@@ -216,67 +215,109 @@ impl ClientApp {
     }
 
     /// Instrument of each track: a picture on the musician's strip in the server console.
-    /// Live: sent with the next ping.
+    /// With the input mixer it is only shown: the instruments are chosen on the strips.
     fn instrument_rows(&mut self, ui: &mut Ui, two: bool) {
-        let mut changed = false;
-        let tracks = if two { 2 } else { 1 };
-        for (t, key) in self.settings.instruments[..tracks].iter_mut().enumerate() {
+        let mixer = self.mixer_strip_count() > 0;
+        let sent = self.sent_instruments();
+        for (t, instrument) in sent.into_iter().take(if two { 2 } else { 1 }).enumerate() {
             let name = if two {
                 format!("Instrument {}", t + 1)
             } else {
                 "Instrument".to_owned()
             };
             row(ui, &name, |ui| {
-                changed |= instrument_menu(
-                    ui,
-                    ("instrument", t),
-                    key,
-                    ui.available_width().min(220.0),
-                    false,
-                    "Shown with this picture on your strip in the server's console.",
-                );
+                if mixer {
+                    mixed_instrument(ui, instrument);
+                } else {
+                    // Live: sent with the next ping.
+                    instrument_menu(
+                        ui,
+                        ("instrument", t),
+                        &mut self.settings.instruments[t],
+                        ui.available_width().min(220.0),
+                        false,
+                        "Shown with this picture on your strip in the server's console.",
+                    );
+                }
             });
-        }
-        if changed {
-            if let State::Connected(s) = &self.state {
-                s.set_instruments(self.settings.instruments());
-            }
         }
     }
 
-    /// Tune button of each track that carries a guitar or a bass; with the input mixer
-    /// they are on its strips instead.
-    fn tuner_row(&mut self, ui: &mut Ui, two: bool) {
+    /// Tune button of each input that carries a guitar or a bass: the tracks sent, or the
+    /// mixer's strips (which have the same button).
+    fn tuner_row(&mut self, ui: &mut Ui) {
         let connected = self.session().is_some();
-        let instruments = self.settings.instruments();
-        let tunable: Vec<usize> = (0..if two { 2 } else { 1 })
-            .filter(|&t| tuner_panel::is_tunable(instruments[t]))
+        let strips = self.mixer_strip_count();
+        let (inputs, what) = match (strips, self.two_tracks()) {
+            (0, false) => (1, ""),
+            (0, true) => (2, "Track"),
+            _ => (strips, "Input"),
+        };
+        let tunable: Vec<usize> = (0..inputs)
+            .filter(|&i| tuner_panel::is_tunable(self.input_instrument(i)))
             .collect();
         let mut clicked = None;
         row(ui, "Tuner", |ui| {
-            for &t in &tunable {
-                let text = if tunable.len() > 1 {
-                    format!("Tune track {}", t + 1)
-                } else {
+            // Up to 8 buttons: the numbers alone when the words do not fit.
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (width, word) = match tunable.len() {
+                0..=2 => (86.0, "Tune "),
+                3..=4 => (62.0, "Tune "),
+                _ => (30.0, ""),
+            };
+            for &i in &tunable {
+                let text = if inputs == 1 && strips == 0 {
                     "Tune".to_owned()
+                } else if strips == 0 && tunable.len() > 1 {
+                    format!("Tune track {}", i + 1)
+                } else {
+                    format!("{word}{}", i + 1)
                 };
-                let on = self.tuner.as_ref().is_some_and(|o| o.input == t);
-                if tune_button(ui, 86.0, &text, on, connected).clicked() {
-                    clicked = Some(t);
+                let on = self.tuner.as_ref().is_some_and(|o| o.input == i);
+                if tune_button(ui, width, &text, on, connected).clicked() {
+                    clicked = Some(i);
                 }
             }
-            if tunable.is_empty() {
+            if tunable.is_empty() && strips == 0 {
                 row_text(ui, "for a guitar or a bass", DIM)
                     .on_hover_text("Choose a guitar or a bass as your instrument to tune it.");
+            } else if tunable.is_empty()
+                && ui
+                    .link("choose a guitar or a bass in Mixer")
+                    .on_hover_text(
+                        "Each input is tuned on its own: choose its instrument at the top of \
+                         its strip, in the Mixer tab.",
+                    )
+                    .clicked()
+            {
+                self.view = View::Mixer;
             }
         });
-        if let Some(t) = clicked {
-            let name = if two {
-                format!("Track {}", t + 1)
-            } else {
+        if let Some(i) = clicked {
+            let name = if what.is_empty() {
                 "Your input".to_owned()
+            } else {
+                format!("{what} {}", i + 1)
             };
-            self.toggle_tuner(t, name);
+            self.toggle_tuner(i, name);
         }
     }
+}
+
+/// The picture the band sees for a track of the input mixer.
+fn mixed_instrument(ui: &mut Ui, instrument: Instrument) {
+    const HINT: &str = "Picture of your strip in the server's console: it follows from the \
+                        instruments chosen on the strips, in the Mixer tab.";
+    let color = if instrument == Instrument::None {
+        MUTED
+    } else {
+        FG
+    };
+    let name = RichText::new(instrument.label()).size(12.5).color(color);
+    ui.add(egui::WidgetAtom::new((
+        pictures::atom(instrument, 16.0),
+        name,
+    )))
+    .on_hover_text(HINT);
+    row_text(ui, "from the Mixer tab", DIM).on_hover_text(HINT);
 }

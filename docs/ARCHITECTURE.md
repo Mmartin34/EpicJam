@@ -411,8 +411,8 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   still shows above 0 dBFS. Sample by sample, no buffer: no added latency, and the
   protocol, the upload and the server are unchanged. The band hears the musician's
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
-  the console, `instrument_pictures.rs`) is a label for the musician only: the server
-  shows the track instruments.
+  the console, `instrument_pictures.rs`) is a label for the musician: the server
+  shows one instrument per track, deduced from them (`Instrument::of_mix`).
 * **Tuner (client only).** While it is open on an input, the input callback copies that
   input's raw samples (before any gain) into a lock-free ring and zeroes its level in
   what is sent (`audio::Router::tune`): its mixer strip, its track, or both sides of a

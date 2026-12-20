@@ -135,8 +135,8 @@ struct Settings {
     /// Place of each card in the window, and the folded ones.
     layout: CardLayout,
     mixer_strips: [MixerStrip; MIXER_STRIPS],
-    /// Instrument of each mixer strip (`Instrument::key`): a label for the musician
-    /// only, the server shows the track instruments (`instruments`).
+    /// Instrument of each mixer strip (`Instrument::key`): the server shows what
+    /// stands for them all (`ClientApp::sent_instruments`).
     strip_instruments: [String; MIXER_STRIPS],
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
@@ -629,7 +629,7 @@ impl ClientApp {
             Ok(session) => {
                 session.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
                 session.set_mono_mix(!self.settings.stereo_mix);
-                session.set_instruments(self.settings.instruments());
+                session.set_instruments(self.sent_instruments());
                 self.history = History::default();
                 State::Connected(Box::new(session))
             }
@@ -673,6 +673,27 @@ impl ClientApp {
         mixer_strips_for(self.settings.mixer, self.input_channels())
     }
 
+    /// Instrument of each track, as the server's console shows it. With the input mixer
+    /// it follows from the instruments of the strips sent to that track, muted or not (a
+    /// mute must not change the musician's picture).
+    fn sent_instruments(&self) -> [Instrument; 2] {
+        let count = self.mixer_strip_count();
+        if count == 0 {
+            return self.settings.instruments();
+        }
+        let split = self.settings.input_mode == InputMode::Split;
+        let strips = &self.settings.mixer_strips[..count];
+        [0, 1].map(|track| {
+            let sent = |s: &MixerStrip| !split || usize::from(s.track == 1) == track;
+            let inputs = strips.iter().zip(&self.settings.strip_instruments);
+            Instrument::of_mix(
+                inputs
+                    .filter(|(s, _)| sent(s))
+                    .map(|(_, key)| Instrument::from_key(key).unwrap_or_default()),
+            )
+        })
+    }
+
     fn update_meters(&mut self) {
         self.input_meter = (self.input_meter * METER_DECAY).max(self.controls.take_input_peak());
         self.input_meter_2 =
@@ -695,6 +716,10 @@ impl ClientApp {
         let strips = &self.settings.mixer_strips[..self.mixer_strip_count()];
         self.controls
             .set_mixer(&audio::mixer_coefficients(strips, self.settings.input_mode));
+        // What the band sees follows the strips and their tracks.
+        if let Some(session) = self.session() {
+            session.set_instruments(self.sent_instruments());
+        }
         // The gains may be set remotely (console GAIN knob, soundcheck): show and save
         // what is actually applied.
         for t in 0..2 {
