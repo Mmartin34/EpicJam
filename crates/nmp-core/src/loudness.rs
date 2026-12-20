@@ -34,7 +34,7 @@ pub const WARN_NO_SIGNAL: u8 = 0b100;
 
 /// Biquad, transposed direct form II.
 #[derive(Debug, Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b: [f32; 3],
     a: [f32; 2],
     z: [f32; 2],
@@ -45,8 +45,21 @@ impl Biquad {
         Self { b, a, z: [0.0; 2] }
     }
 
+    /// Butterworth low-pass at `cutoff` Hz (below half of `rate`).
+    pub(crate) fn lowpass(cutoff: f32, rate: f32) -> Self {
+        let w = std::f32::consts::TAU * (cutoff / rate).min(0.49);
+        let alpha = w.sin() * std::f32::consts::FRAC_1_SQRT_2;
+        let (cos, a0) = (w.cos(), 1.0 + alpha);
+        let b = (1.0 - cos) / (2.0 * a0);
+        Self::new([b, 2.0 * b, b], [-2.0 * cos / a0, (1.0 - alpha) / a0])
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.z = [0.0; 2];
+    }
+
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;

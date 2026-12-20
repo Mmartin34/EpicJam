@@ -34,7 +34,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
-  `instrument` (per-track instrument, wire value + key shown by the panel). Global
+  `instrument` (per-track instrument, wire value + key shown by the panel), `tuner` (YIN
+  pitch detection, target notes of the client's tuner). Global
   audio constants live in `nmp_core::audio` (48 kHz, 64-sample frames; uplink and return mix each mono or stereo;
   a split uplink carries two mono tracks in its stereo frame). `nmp_core::VERSION` is the
   release version (`EPICJAM_VERSION` at build time) shown by both UIs.
@@ -76,7 +77,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
-  (on-demand latency diagnosis on a helper thread), `main` (CLI).
+  (on-demand latency diagnosis on a helper thread), `tuner` (pitch detection thread, fed by
+  a lock-free copy of the tuned input; window in `gui/tuner_panel`,
+  headstocks in `gui/tuner_head`), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card
   `#14171c`, accent `#8b7cff`, ok/warn/bad `#3ecf8e`/`#f5a623`/`#ff5c5c`), defined in

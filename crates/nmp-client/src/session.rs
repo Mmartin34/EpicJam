@@ -8,6 +8,7 @@ use crate::diag::DiagHandle;
 use crate::history::Totals;
 use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
 use crate::playback::{self, JitterHandle};
+use crate::tuner::Tuner;
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
 use nmp_core::instrument::Instrument;
@@ -15,6 +16,7 @@ use nmp_core::jitter::{JitterBuffer, JitterStats};
 use nmp_core::protocol::{
     closed_reason_text, gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED,
 };
+use nmp_core::tuner::TunerMode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -107,6 +109,7 @@ pub struct Session {
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     streams: Option<AudioStreams>,
+    tuner: Option<Tuner>,
     controls: Arc<AudioControls>,
     started: Instant,
 }
@@ -135,6 +138,7 @@ impl Session {
             shutdown: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
             streams: None,
+            tuner: None,
             controls: controls.clone(),
             started: Instant::now(),
         };
@@ -175,13 +179,18 @@ impl Session {
             audio_opts.input_mode.two_channels(),
         )?;
         controls.clear_stream_error();
-        session.streams = Some(audio::start(
+        let mut streams = audio::start(
             audio_opts,
-            controls,
+            controls.clone(),
             sender,
             player,
             session.stats.clone(),
-        )?);
+        )?;
+        let (tuner, input_rate) = (streams.tuner.take(), streams.info.input_rate);
+        session.streams = Some(streams);
+        if let Some(samples) = tuner {
+            session.tuner = Some(Tuner::spawn(samples, input_rate, controls)?);
+        }
         tracing::info!(
             client_id = session.conn.client_id,
             input_mode = ?audio_opts.input_mode,
@@ -297,6 +306,19 @@ impl Session {
         for (slot, i) in self.stats.instruments.iter().zip(instruments) {
             slot.store(i.to_wire(), Ordering::Relaxed);
         }
+    }
+
+    /// Opens the tuner on an input (mixer strip, else track 0 or 1) or closes it. The
+    /// input is not sent to the band while it is tuned.
+    pub fn set_tuner(&self, input: Option<usize>, mode: TunerMode) {
+        if let Some(t) = &self.tuner {
+            t.set(input, mode);
+        }
+    }
+
+    /// Pitch of the tuned input (Hz); `None` when nothing clear is played.
+    pub fn tuner_pitch(&self) -> Option<f32> {
+        self.tuner.as_ref().and_then(Tuner::pitch)
     }
 
     /// Latency-compensated local click on/off, with a fine tuning (ms, + = later).

@@ -457,7 +457,14 @@ server's metronome here, early by your latency (sound card, network, server buff
 so that what you play reaches the band exactly on the beat; the server then stops
 sending you its click, and the client shows how far ahead it plays (fine tuning in
 ms, usually 0). No added latency. During a soundcheck the client tells you to play
-and then shows the result. Tiles show round trip (with the link mode of each direction),
+and then shows the result. **Tune** (once connected; shown for each track, or
+strip of the input mixer, whose **Instrument** is a guitar or a bass) opens a tuner on
+that input, with the head of that instrument: it lights the string you play and says
+which way to turn the peg. **Auto** finds the string; click a note to tune that string
+only. **Half step down** is for E flat tuning, **Chromatic** takes any note, and a bass
+has **4** or **5 strings**. The band does not hear that input until you close the tuner;
+your other inputs are still sent.
+Tiles show round trip (with the link mode of each direction),
 jitter buffer, device block and **dropouts of the last 20 s** with a per-second curve
 of the last 2 minutes (a transient problem shows as a burst, not as a total that
 never goes down). The session card shows the data sent and received (MB) and the
