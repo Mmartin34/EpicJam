@@ -23,8 +23,8 @@
 
 use crate::config::EngineConfig;
 use crate::control::{
-    self, ControlCommand, ControlHandle, EngineControl, RecordSnapshot, SequenceSnapshot,
-    ServerSnapshot,
+    self, ControlCommand, ControlHandle, EngineControl, RecentDiagnosis, RecordSnapshot,
+    SequenceSnapshot, ServerSnapshot,
 };
 use crate::lanprobe::LanProbe;
 use crate::mixer::Mixer;
@@ -41,8 +41,8 @@ use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
 use nmp_core::protocol::{self, session_token, split_tag};
 use nmp_core::protocol::{
-    ClickInfo, Packet, RejectReason, SoundcheckInfo, GAIN_UNCHANGED, MAX_PACKET_SIZE,
-    SOUNDCHECK_CANCELLED, SOUNDCHECK_RUNNING,
+    ClickInfo, Packet, RejectReason, SoundcheckInfo, VersionNotice, GAIN_UNCHANGED, MAX_NAME_LEN,
+    MAX_PACKET_SIZE, SOUNDCHECK_CANCELLED, SOUNDCHECK_RUNNING,
 };
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
@@ -208,6 +208,23 @@ struct Engine {
     next_tick_us: u64,
     /// Server first-hop RTT, measured off-thread for diagnoses.
     lan_probe: Arc<LanProbe>,
+    /// Last diagnoses received (ring, fixed size, no allocation when one arrives),
+    /// published so that the web side saves them even after their session ended.
+    recent_diags: [Option<ReceivedDiag>; RECENT_DIAGS],
+    diag_seq: u64,
+}
+
+/// Diagnoses kept by the engine until the web side saves them (it looks every second).
+const RECENT_DIAGS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct ReceivedDiag {
+    seq: u64,
+    client_id: u16,
+    name: [u8; MAX_NAME_LEN],
+    name_len: u8,
+    report: LatencyReport,
+    at: Instant,
 }
 
 impl Engine {
@@ -255,6 +272,8 @@ impl Engine {
             send_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             payload_buf: Vec::with_capacity(FRAME_SIZE * 4),
             diag_buf: Vec::with_capacity(ServerDiag::WIRE_LEN),
+            recent_diags: [None; RECENT_DIAGS],
+            diag_seq: 0,
             mix_time_us: 0.0,
             late_ticks: 0,
             last_snapshot: Instant::now(),
@@ -344,6 +363,13 @@ impl Engine {
                 Some((Err(e), ..)) => debug!(%from, "dropping invalid datagram: {e}"),
                 None => debug!(%from, "dropping untagged datagram"),
             }
+        } else if let Some(version) = VersionNotice::foreign_hello(datagram) {
+            // A client of another version would otherwise wait for an answer that never
+            // comes: tell it which server this is. Smaller than its Hello, from the
+            // preallocated send buffer.
+            debug!(%from, version, "Hello of another protocol version");
+            VersionNotice::encode(nmp_core::VERSION, len, &mut self.send_buf);
+            let _ = self.socket.send_to(&self.send_buf, from);
         } else {
             match Packet::decode(datagram) {
                 Ok(Packet::Hello { flags, name }) => self.on_hello(flags, name, from),
@@ -439,7 +465,22 @@ impl Engine {
                 self.diag_buf = report;
             }
             Packet::DiagResult { report, .. } => match LatencyReport::decode(report) {
-                Some(r) => s.set_report(r),
+                Some(r) => {
+                    s.set_report(r);
+                    self.diag_seq += 1;
+                    let mut name = [0; MAX_NAME_LEN];
+                    let len = s.name.len().min(MAX_NAME_LEN);
+                    name[..len].copy_from_slice(&s.name.as_bytes()[..len]);
+                    self.recent_diags[(self.diag_seq as usize) % RECENT_DIAGS] =
+                        Some(ReceivedDiag {
+                            seq: self.diag_seq,
+                            client_id: s.id,
+                            name,
+                            name_len: len as u8,
+                            report: r,
+                            at: now,
+                        });
+                }
                 None => debug!(client = s.id, "ignoring malformed diagnosis report"),
             },
             Packet::Bye { .. } => {
@@ -1029,6 +1070,18 @@ impl Engine {
                 include_sequence_click: src.sequence_click,
             },
             clients: self.sessions.iter().map(ClientSession::snapshot).collect(),
+            recent_diagnoses: self
+                .recent_diags
+                .iter()
+                .flatten()
+                .map(|d| RecentDiagnosis {
+                    seq: d.seq,
+                    client_id: d.client_id,
+                    user: String::from_utf8_lossy(&d.name[..d.name_len as usize]).into_owned(),
+                    report: d.report,
+                    age_s: d.at.elapsed().as_secs_f64(),
+                })
+                .collect(),
         }
     }
 

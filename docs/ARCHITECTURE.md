@@ -84,7 +84,12 @@ On the client, `session.rs` owns one live connection (cpal streams + network
 threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`)
 never touches samples: live settings (gains, test tone) and meters go through
 `AudioControls` atomics read once per audio callback; the blocking handshake runs on
-a helper thread so the window stays responsive.
+a helper thread so the window stays responsive. Its cards follow a user layout
+(`gui/layout.rs`: two top columns and a full-width list, folded cards; saved with the
+settings). `launcher.rs` registers the client as the handler of `epicjam://` links
+(Windows registry under HKCU, Linux `.desktop` + `xdg-mime`, on a helper thread) so
+that the control room can open it with the server and user filled in; a link never
+carries a password nor connects by itself.
 
 ## 4. Two planes: real-time audio vs control
 
@@ -104,7 +109,11 @@ The server never lets anything slow touch the audio path.
 
 Any future feature (video, recording, chat, auth) goes on the control-plane side.
 The client download service (`downloads.rs`, `/api/downloads`, `/download/{file}`)
-is an example: it only reads a folder of prebuilt binaries, never the engine.
+is an example: it only reads a folder of prebuilt binaries, never the engine. So are
+the panel preferences (`prefs.rs`): each account's layout (`/api/me/layout`,
+`<data>/layouts.json`, applied by `web/layout.js`) and the public audio port an admin
+sets for "Join the jam" (`PUT /api/join`, `<data>/join.json`), plain files written
+from blocking tasks.
 
 The engine thread asks for **real-time scheduling** (`rt.rs`: SCHED_FIFO 70 on Linux,
 highest priority on Windows; best effort). In Docker this only needs the `rtprio`
@@ -142,6 +151,7 @@ Protocol version 8 (64-sample frames, silence frames). Sequence diagrams: [joini
 | Auth      | C -> S  | user, flags, nonce + HMAC-SHA256(Argon2id(password, salt), nonce) |
 | Welcome   | S -> C  | session token, client id, audio format check         |
 | Reject    | S -> C  | server full / bad credentials                        |
+| VersionNotice | S -> C | answer to a `Hello` of another protocol version: server protocol version + release. Frozen format (`'N' 'M' <version> 0xFF <len> <release>`, `Hello` stays kind 1) so that any client version reads it; never larger than the `Hello` |
 | Audio   | both      | token, sequence number, codec id, payload (+ tag C -> S) |
 | Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + flags (local click, mono mix) + input gain of each track + GainSet acknowledgement + instrument of each track (optional trailing bytes, see below) + tag |
 | Pong    | S -> C    | ping echo + server clock + uplink mode wanted        |
@@ -269,7 +279,13 @@ behind a VPN whose tunnel is the default route it probes the physical router the
 tunnel runs over. In a Docker bridge network the server's first hop is the bridge.
 The client sends the complete report to the server (`DiagResult`), and the web panel
 shows the last one per musician; the analysis is built while serializing the
-snapshot, on the web side, never on the engine thread.
+snapshot, on the web side, never on the engine thread. The engine also keeps its last
+16 reports, numbered, in a fixed ring (no allocation when one arrives) published with
+the snapshot (`recent_diagnoses`, not sent to browsers), so that a web task
+(`diaglog.rs`) saves each one to `<data>/diagnoses.json` (newest 500, with their
+analysis), also when the client disconnects right after (`nmp-client diagnose`). The
+panel's **Diagnosis history** card lists them (`GET /api/diagnoses`); admins remove
+some or all (`DELETE /api/diagnoses`).
 
 * **Clock drift compensation**: each sound card runs at its own rate (±100 ppm ≈ one
   1.33 ms frame every ~13 s). The server clock is the master. Each jitter buffer runs
@@ -380,9 +396,9 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   tracks anywhere (4 multiply-adds per sample instead of 2), and the N−1 subtraction
   uses the same matrix. More than two tracks would need a protocol change and
   multiply the upload; two covers "voice + instrument" for the price of stereo.
-* **Input mixer (client only).** Interfaces with more inputs than channels sent (a
-  band member with several mics, a drum kit) mix their first 8 inputs (one strip
-  each) in the client before sending: the input callback reads each strip's input
+* **Input mixer (client only).** On demand, whatever the number of inputs (it pays
+  off with more inputs than channels sent: a band member with several mics, a drum
+  kit), the client mixes up to its first 8 inputs (one strip each) before sending: the input callback reads each strip's input
   and accumulates it into the two sent channels with per-strip coefficients
   (`audio::mixer_coefficients`: fader, mute, then the server's balance pan law in
   stereo, or a track choice in "2 tracks" mode). The coefficients are atomics

@@ -57,7 +57,9 @@ use crate::control::{
     ClientUpdate, ControlCommand, ControlHandle, RecordSourcesUpdate, SequenceMixUpdate,
     SequenceTransport, ServerSnapshot,
 };
+use crate::diaglog::DiagnosisLog;
 use crate::downloads::{ClientBinary, ClientDir};
+use crate::prefs::{JoinPort, Layout, LayoutStore};
 use crate::recorder::{self, ActiveRecording, RecordSettings};
 use crate::sequence::{self, ChannelMap, Library};
 use crate::users::{UserInfo, UserStore, WebSessions};
@@ -95,6 +97,7 @@ const INDEX_JS: &str = include_str!("../web/index.js");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const LOGIN_JS: &str = include_str!("../web/login.js");
 const CHAT_JS: &str = include_str!("../web/chat.js");
+const LAYOUT_JS: &str = include_str!("../web/layout.js");
 /// Largest chat/signaling message from a browser (an SDP offer is a few KB).
 const CHAT_MAX_MESSAGE: usize = 64 * 1024;
 /// Scripts are external files (no inline JS), so the policy can forbid inline
@@ -125,6 +128,8 @@ pub struct JoinInfo {
     pub audio_port: u16,
     /// Explicit public audio address (`NMP_PUBLIC_AUDIO_ADDR`), if configured.
     pub public_audio_addr: Option<String>,
+    /// Port shown instead, set by an admin (NAT box forwarding another public port).
+    pub port: Mutex<JoinPort>,
 }
 
 /// Sequences and recordings (both need ffmpeg).
@@ -142,6 +147,10 @@ pub struct WebContext {
     pub control: ControlHandle,
     pub join: JoinInfo,
     pub users: UserStore,
+    /// Each account's control room layout.
+    pub layouts: LayoutStore,
+    /// Saved latency diagnoses.
+    pub diagnoses: DiagnosisLog,
     pub media: Media,
     /// Mark cookies `Secure` (true when serving HTTPS).
     pub secure_cookies: bool,
@@ -166,6 +175,8 @@ struct AppState {
     control: ControlHandle,
     join: Arc<JoinInfo>,
     users: Arc<Mutex<UserStore>>,
+    layouts: Arc<Mutex<LayoutStore>>,
+    diagnoses: Arc<Mutex<DiagnosisLog>>,
     sessions: Arc<Mutex<WebSessions>>,
     media: Arc<Media>,
     recording: Arc<Mutex<Option<ActiveRecording>>>,
@@ -245,6 +256,8 @@ pub fn router(ctx: WebContext) -> Router {
         control: ctx.control,
         join: Arc::new(ctx.join),
         users: Arc::new(Mutex::new(ctx.users)),
+        layouts: Arc::new(Mutex::new(ctx.layouts)),
+        diagnoses: Arc::new(Mutex::new(ctx.diagnoses)),
         sessions: Arc::default(),
         media: Arc::new(ctx.media),
         recording: Arc::default(),
@@ -259,12 +272,28 @@ pub fn router(ctx: WebContext) -> Router {
         stop: ctx.stop,
         support: Arc::new(ctx.support),
     };
+    // Saves the clients' diagnoses as they arrive (absent in tests without a runtime).
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(crate::diaglog::archive(
+            state.control.clone(),
+            state.diagnoses.clone(),
+        ));
+    }
     let protected = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .route("/admin", get(admin_page))
         .route("/api/me", get(get_me))
         .route("/api/logout", post(logout))
         .route("/api/me/password", put(change_own_password))
+        .route(
+            "/api/me/layout",
+            get(get_layout).put(put_layout).delete(reset_layout),
+        )
+        .route("/api/join", put(put_join))
+        .route(
+            "/api/diagnoses",
+            get(list_diagnoses).delete(delete_diagnoses),
+        )
         .route("/api/state", get(get_state))
         .route("/api/ws", any(state_socket))
         .route("/api/chat", any(chat_socket))
@@ -330,6 +359,10 @@ pub fn router(ctx: WebContext) -> Router {
             get(|| asset("text/javascript", LOGIN_JS)),
         )
         .route("/assets/chat.js", get(|| asset("text/javascript", CHAT_JS)))
+        .route(
+            "/assets/layout.js",
+            get(|| asset("text/javascript", LAYOUT_JS)),
+        )
         .merge(protected)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -727,6 +760,14 @@ async fn delete_user(
     let resp = mutate_users(&s, move |st| st.delete(&target)).await;
     if resp.status().is_success() {
         lock(&s.sessions).remove_user(&name);
+        let layouts = s.layouts.clone();
+        let user = name.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = lock(&layouts).remove(&user) {
+                tracing::warn!("cannot remove the layout of {user}: {e:#}");
+            }
+        })
+        .await;
         tracing::info!(by = %u.0.username, user = %name, "user deleted");
     }
     resp
@@ -1190,6 +1231,125 @@ fn dispatch(c: &ControlHandle, cmd: ControlCommand) -> Response {
     }
 }
 
+// ---------- Control room layout (per account) ----------
+
+/// The caller's layout; `{}` (the page's default) when they never arranged it.
+async fn get_layout(State(s): State<AppState>, Extension(u): Extension<CurrentUser>) -> Response {
+    let layout = lock(&s.layouts)
+        .get(&u.0.username)
+        .cloned()
+        .unwrap_or_default();
+    Json(layout).into_response()
+}
+
+async fn put_layout(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Json(layout): Json<Layout>,
+) -> Response {
+    let layouts = s.layouts.clone();
+    let user = u.0.username.clone();
+    let res = tokio::task::spawn_blocking(move || lock(&layouts).set(&user, layout)).await;
+    match res {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(user = %u.0.username, "cannot save the layout: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "cannot save the layout")
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn reset_layout(State(s): State<AppState>, Extension(u): Extension<CurrentUser>) -> Response {
+    let layouts = s.layouts.clone();
+    let user = u.0.username.clone();
+    let res = tokio::task::spawn_blocking(move || lock(&layouts).remove(&user)).await;
+    match res {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(user = %u.0.username, "cannot reset the layout: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "cannot reset the layout")
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Body of `PUT /api/join`: `null` (or 0) = the automatic port.
+#[derive(Deserialize)]
+struct JoinUpdate {
+    port: Option<u16>,
+}
+
+/// Admin: the audio port musicians are told to use (the public one of a NAT box).
+async fn put_join(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Json(b): Json<JoinUpdate>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    let join = s.join.clone();
+    let res = tokio::task::spawn_blocking(move || lock(&join.port).set(b.port)).await;
+    match res {
+        Ok(Ok(())) => {
+            tracing::info!(by = %u.0.username, port = ?b.port, "join port changed");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("cannot save the join port: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "cannot save the port")
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ---------- Saved latency diagnoses ----------
+
+async fn list_diagnoses(State(s): State<AppState>) -> Response {
+    Json(lock(&s.diagnoses).list()).into_response()
+}
+
+/// Body of `DELETE /api/diagnoses`: the ids to remove, or `"all": true`.
+#[derive(Deserialize)]
+struct DiagnosesDelete {
+    #[serde(default)]
+    ids: Vec<u64>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// Admin: removes saved diagnoses.
+async fn delete_diagnoses(
+    State(s): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    Json(b): Json<DiagnosesDelete>,
+) -> Response {
+    if let Err(r) = require_admin(&u) {
+        return r;
+    }
+    let log = s.diagnoses.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let ids = (!b.all).then_some(b.ids);
+        lock(&log).remove(ids.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(n)) => {
+            tracing::info!(by = %u.0.username, removed = n, "diagnoses removed");
+            Json(json!({ "removed": n })).into_response()
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("cannot remove diagnoses: {e:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot remove the diagnoses",
+            )
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 // ---------- Client downloads ----------
 
 /// JSON body of `GET /api/downloads`.
@@ -1197,14 +1357,18 @@ fn dispatch(c: &ControlHandle, cmd: ControlCommand) -> Response {
 struct DownloadsInfo {
     audio_port: u16,
     public_audio_addr: Option<String>,
+    /// Port set by an admin, shown instead of the one of the address.
+    join_port: Option<u16>,
     clients: Vec<ClientBinary>,
 }
 
 async fn get_downloads(State(s): State<AppState>) -> Json<DownloadsInfo> {
     let j = &s.join;
+    let join_port = lock(&j.port).get();
     Json(DownloadsInfo {
         audio_port: j.audio_port,
         public_audio_addr: j.public_audio_addr.clone(),
+        join_port,
         // Listing may hash new binaries (tens of ms): keep it off the async workers.
         clients: {
             let dir = j.clients.clone();

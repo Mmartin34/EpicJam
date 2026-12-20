@@ -25,6 +25,9 @@ socket2 = "0.6.5"
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 # Icon of the Windows executable, compressed in build.rs (pure Rust).
 [build-dependencies]
 miniz_oxide = "0.8"

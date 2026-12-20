@@ -71,10 +71,11 @@ tr:last-child td { border-bottom: 0; }
 .layout > .bento { flex: 1; min-width: 0; padding: 0; }
 .side { position: sticky; top: 14px; flex: none; height: calc(100vh - 90px); padding: 14px;
         display: flex; flex-direction: column; gap: 10px; }
-.side.left { width: 236px; }
-.side.right { width: 320px; }
+/* Widths follow the panel, not the side: the sidebars can swap sides (layout.js). */
+.side[data-side="video"]:not(.collapsed) { width: 236px; }
+.side[data-side="chat"]:not(.collapsed) { width: 320px; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.side-head .label { margin: 0; }
+.side-head .label { margin: 0; flex: 1; }
 .side .collapse { padding: 2px 10px; font-size: 16px; line-height: 1.2; }
 .side-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
 .side .rail { display: none; }
@@ -118,7 +119,7 @@ tr:last-child td { border-bottom: 0; }
 /* Narrow screens: sidebars become full-width blocks above and below the cards. */
 @media (max-width: 1100px) {
   .layout { flex-direction: column; align-items: stretch; }
-  .side, .side.left, .side.right { position: static; width: auto; height: auto; }
+  .side, .side[data-side]:not(.collapsed) { position: static; width: auto; height: auto; }
   .side.collapsed { width: auto; }
   .side.collapsed .rail { flex-direction: row; justify-content: center; }
   .rail span, .side.left.collapsed .rail span { writing-mode: horizontal-tb; transform: none; }
@@ -302,3 +303,31 @@ body:not(.is-admin) .admin-only { display: none !important; }
 .help-body code { background: var(--card-2); border: 1px solid var(--line); border-radius: 6px; padding: 0 5px; font-size: 12.5px; }
 @media (max-width: 900px) { .help .toc { position: static; } .help .s3, .help .s9 { grid-column: span 12; } }
 .s9 { grid-column: span 9; }
+
+/* ---------- Movable, foldable panels (layout.js; saved per account) ---------- */
+.card[data-card] > .label { justify-content: flex-start; }
+.grip { flex: none; width: 10px; height: 16px; cursor: grab; opacity: .7;
+        background-image: radial-gradient(circle, var(--muted) 1.2px, transparent 1.5px);
+        background-size: 5px 5.3px; }
+.grip:hover { opacity: 1; }
+.grip:active { cursor: grabbing; }
+.card > .label > .fold { margin-left: auto; flex: none; padding: 0 8px; font-size: 12px; line-height: 20px;
+                         color: var(--muted); background: none; border-color: transparent; }
+.card > .label > .fold:hover { color: var(--fg); border-color: var(--line); }
+.card.folded { align-self: start; padding-bottom: 10px; }
+.card.folded > :not(.label) { display: none !important; }
+.card.folded > .label { margin-bottom: 0; }
+.card.dragging, .side.dragging { opacity: .4; outline: 2px dashed var(--accent); outline-offset: -2px; }
+.side.drop-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+.side.collapsed .grip { display: none; }
+
+/* Join modal: public port (admins) */
+.join-port { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--muted); }
+.join-port input { width: 100px; }
+input[type=number] { font: inherit; color: var(--fg); background: var(--card-2); border: 1px solid var(--line);
+                     border-radius: 10px; padding: 6px 10px; outline: none; }
+input[type=number]:focus { border-color: var(--accent); }
+.diag-item { cursor: pointer; }
+.diag-item:hover { border-color: #343a45; }
+.diag-item button { padding: 1px 8px; }
+#diag-history .diag { margin: 6px 0 4px; }

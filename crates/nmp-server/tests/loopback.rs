@@ -11,7 +11,7 @@ use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
 use nmp_core::instrument::Instrument;
 use nmp_core::link::{LinkEncoder, LinkMode};
 use nmp_core::metronome::MetronomeSettings;
-use nmp_core::protocol::{seal, Packet, RejectReason};
+use nmp_core::protocol::{seal, Packet, RejectReason, VersionNotice, VERSION};
 use nmp_server::config::EngineConfig;
 use nmp_server::control::{ClientUpdate, ControlCommand};
 use nmp_server::engine;
@@ -857,6 +857,40 @@ fn wrong_password_and_unknown_user_are_rejected() {
             "{user}"
         );
     }
+    assert!(engine.control.snapshot().clients.is_empty());
+    engine.stop();
+}
+
+#[test]
+fn a_client_of_another_version_is_told_which_server_this_is() {
+    let engine = engine::spawn(config()).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(engine.local_addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut hello = Vec::new();
+    Packet::Hello {
+        flags: 0,
+        name: "alice",
+    }
+    .encode(&mut hello)
+    .unwrap();
+    // An older client: same Hello layout, previous version byte.
+    hello[2] = VERSION - 1;
+    let mut rx = [0u8; 2048];
+    let n = (0..5)
+        .find_map(|_| {
+            socket.send(&hello).unwrap();
+            socket.recv(&mut rx).ok()
+        })
+        .expect("the server answers");
+    assert!(n <= hello.len(), "never larger than the Hello");
+    let notice = VersionNotice::decode(&rx[..n]).expect("a version notice");
+    assert_eq!(
+        (notice.protocol, notice.release),
+        (VERSION, nmp_core::VERSION)
+    );
     assert!(engine.control.snapshot().clients.is_empty());
     engine.stop();
 }

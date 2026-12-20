@@ -2276,6 +2276,7 @@ dependencies = [
  "nmp-support",
  "rtrb",
  "serde",
+ "serde_json",
  "socket2",
  "thread-priority",
  "tracing",

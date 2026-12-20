@@ -37,6 +37,9 @@
 //!   larger than the request.
 //! - Local click: a client setting [`PING_LOCAL_CLICK`] gets [`ClickInfo`] (the beat
 //!   grid on the server clock) a few times per second, only at its session address.
+//! - Version notice (see [`VersionNotice`]): a `Hello` of another protocol version
+//!   gets a tiny reply in a format frozen across versions, so the musician is told to
+//!   change their client instead of getting no answer at all.
 //! - Fields may be appended at the end of a packet without a version bump when they
 //!   are optional (decoders ignore trailing bytes and default missing ones): e.g. the
 //!   instruments of `Ping`.
@@ -102,6 +105,70 @@ const HEADER_LEN: usize = 4;
 /// Minimum `DiagRequest` size before its tag: never smaller than the `DiagReport`
 /// it may trigger (no amplification).
 pub const DIAG_REQUEST_LEN: usize = HEADER_LEN + ServerDiag::WIRE_LEN;
+
+/// Kind byte of `Hello` and of the [`VersionNotice`]: both frozen in every protocol
+/// version, so that peers of different versions recognise each other's join attempt.
+const HELLO_KIND: u8 = 1;
+const VERSION_NOTICE_KIND: u8 = 0xFF;
+/// Longest release name carried by a [`VersionNotice`].
+const MAX_RELEASE_LEN: usize = 32;
+
+/// Server's answer to a `Hello` of another protocol version. Its format never changes:
+/// `'N' 'M' <server protocol version> 0xFF <len u8> <release, UTF-8>`. It is never
+/// larger than the padded `Hello` it answers (no amplification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionNotice<'a> {
+    /// The server's protocol version ([`VERSION`] on its side).
+    pub protocol: u8,
+    /// The server's release, e.g. `0.6.0` (`crate::VERSION` on its side).
+    pub release: &'a str,
+}
+
+impl<'a> VersionNotice<'a> {
+    /// Protocol version of a `Hello` this build cannot read (another version), if
+    /// `datagram` is one. Only padded `Hello`s qualify (all versions since v4 pad).
+    pub fn foreign_hello(datagram: &[u8]) -> Option<u8> {
+        (datagram.len() >= HELLO_MIN_LEN
+            && datagram[0..2] == MAGIC
+            && datagram[3] == HELLO_KIND
+            && datagram[2] != VERSION)
+            .then_some(datagram[2])
+    }
+
+    /// Writes the notice for this build into `out` (cleared first, no allocation
+    /// within its capacity), at most `max_len` bytes: the size of the `Hello`.
+    pub fn encode(release: &str, max_len: usize, out: &mut Vec<u8>) {
+        let mut len = release
+            .len()
+            .min(MAX_RELEASE_LEN)
+            .min(max_len.saturating_sub(HEADER_LEN + 1));
+        while !release.is_char_boundary(len) {
+            len -= 1;
+        }
+        out.clear();
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(VERSION_NOTICE_KIND);
+        out.push(len as u8);
+        out.extend_from_slice(&release.as_bytes()[..len]);
+    }
+
+    /// Reads a notice sent by a server of any protocol version.
+    pub fn decode(datagram: &'a [u8]) -> Option<Self> {
+        if datagram.len() < HEADER_LEN + 1
+            || datagram[0..2] != MAGIC
+            || datagram[3] != VERSION_NOTICE_KIND
+        {
+            return None;
+        }
+        let len = datagram[HEADER_LEN] as usize;
+        let release = datagram.get(HEADER_LEN + 1..HEADER_LEN + 1 + len)?;
+        Some(Self {
+            protocol: datagram[2],
+            release: std::str::from_utf8(release).ok()?,
+        })
+    }
+}
 
 /// Packet type discriminant (4th header byte).
 #[repr(u8)]
@@ -979,6 +1046,36 @@ mod tests {
         assert_eq!(with_default_port("[::1]"), "[::1]:7400");
         assert_eq!(with_default_port("[::1]:9000"), "[::1]:9000");
         assert_eq!(with_default_port("::1"), "::1");
+    }
+
+    #[test]
+    fn version_notice_answers_other_versions_only() {
+        let mut hello = Vec::new();
+        Packet::Hello {
+            flags: 0,
+            name: "ann",
+        }
+        .encode(&mut hello)
+        .unwrap();
+        assert_eq!(hello[3], HELLO_KIND, "Hello's kind byte is frozen");
+        assert_eq!(VersionNotice::foreign_hello(&hello), None, "same version");
+        hello[2] = VERSION + 1;
+        assert_eq!(VersionNotice::foreign_hello(&hello), Some(VERSION + 1));
+        assert_eq!(VersionNotice::foreign_hello(&hello[..20]), None, "unpadded");
+
+        let mut out = Vec::new();
+        VersionNotice::encode("0.7.0-ü", hello.len(), &mut out);
+        assert!(out.len() <= hello.len(), "no amplification");
+        // Read by a client of any version: the header's version is not checked.
+        out[2] = 3;
+        let n = VersionNotice::decode(&out).unwrap();
+        assert_eq!((n.protocol, n.release), (3, "0.7.0-ü"));
+        // Truncated at a character boundary when the Hello is short.
+        VersionNotice::encode("0.7.0-ü", 12, &mut out);
+        assert_eq!(VersionNotice::decode(&out).unwrap().release, "0.7.0-");
+        assert_eq!(VersionNotice::decode(&out[..out.len() - 1]), None);
+        // This build's own packets are never taken for a notice.
+        assert_eq!(VersionNotice::decode(&hello), None);
     }
 
     #[test]

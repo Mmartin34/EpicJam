@@ -430,26 +430,14 @@
     if (names.join('\n') !== audioOnly.join('\n')) { audioOnly = names; renderWall(); }
   });
 
-  // ---------- Collapsible sidebars (state kept per browser) ----------
-  function setCollapsed(side, collapsed) {
-    const el = $(`${side}-side`);
-    el.classList.toggle('collapsed', collapsed);
-    $(`${side}-toggle`).setAttribute('aria-expanded', String(!collapsed));
-    try { localStorage.setItem(`epicjam.${side}.collapsed`, collapsed ? '1' : ''); } catch { /* private mode */ }
-    if (side === 'chat' && !collapsed) {
-      unread = 0;
-      $('chat-unread').hidden = true;
-      const log = $('chat-log');
-      log.scrollTop = log.scrollHeight;
-    }
-  }
-  for (const side of ['video', 'chat']) {
-    let saved = '';
-    try { saved = localStorage.getItem(`epicjam.${side}.collapsed`) || ''; } catch { /* private mode */ }
-    setCollapsed(side, saved === '1');
-    $(`${side}-toggle`).addEventListener('click', () => setCollapsed(side, true));
-    $(`${side}-rail`).addEventListener('click', () => setCollapsed(side, false));
-  }
+  // Sidebars fold through layout.js (saved per account): reading the chat clears its badge.
+  document.addEventListener('epicjam:side', (e) => {
+    if (e.detail.side !== 'chat' || e.detail.collapsed) return;
+    unread = 0;
+    $('chat-unread').hidden = true;
+    const log = $('chat-log');
+    log.scrollTop = log.scrollHeight;
+  });
 
   $('cam-btn').disabled = !canCapture;
   $('mic-btn').disabled = !canCapture;

@@ -123,6 +123,21 @@ pub struct ServerSnapshot {
     pub sequence: Option<SequenceSnapshot>,
     pub record: RecordSnapshot,
     pub clients: Vec<ClientSnapshot>,
+    /// Last diagnoses received, also from sessions that ended since, for the web side
+    /// to save them (`diaglog`). Not sent to browsers: they show `clients[].diag`.
+    #[serde(skip)]
+    pub recent_diagnoses: Vec<RecentDiagnosis>,
+}
+
+/// A diagnosis as received by the engine.
+#[derive(Debug, Clone)]
+pub struct RecentDiagnosis {
+    /// Increasing from 1 since the engine started.
+    pub seq: u64,
+    pub client_id: u16,
+    pub user: String,
+    pub report: LatencyReport,
+    pub age_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]

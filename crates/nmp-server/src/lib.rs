@@ -14,11 +14,13 @@
 pub mod chat;
 pub mod config;
 pub mod control;
+pub mod diaglog;
 pub mod downloads;
 pub mod engine;
 pub mod https_redirect;
 pub mod lanprobe;
 pub mod mixer;
+pub mod prefs;
 pub mod recorder;
 pub mod rt;
 pub mod sequence;

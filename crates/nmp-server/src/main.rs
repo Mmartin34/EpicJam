@@ -153,12 +153,15 @@ async fn run(args: ServerArgs, log_target: Option<LogTarget>) -> anyhow::Result<
         clients: ClientDir::new(args.resolved_clients_dir()),
         audio_port: engine.local_addr.port(),
         public_audio_addr: args.public_audio_addr.clone(),
+        port: std::sync::Mutex::new(nmp_server::prefs::JoinPort::open(&data)),
     };
     tracing::info!(dir = %join.clients.path().display(), count = join.clients.list().len(), "client downloads");
     let ctx = web::WebContext {
         control: engine.control.clone(),
         join,
         users,
+        layouts: nmp_server::prefs::LayoutStore::open(&data),
+        diagnoses: nmp_server::diaglog::DiagnosisLog::open(&data),
         media: web::Media {
             ffmpeg,
             library: Library::new(data.join("sequences")),

@@ -13,12 +13,14 @@ use crate::audio::{
 };
 use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::instrument_pictures as pictures;
+use crate::launcher::Invite;
 use crate::net::Connection;
 use crate::session::{LocalClickState, Session, SessionStatus};
 use anyhow::{anyhow, Result};
 use eframe::egui::{
     self, vec2, Align, AtomExt, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
 };
+use layout::{Card, CardLayout, Zone};
 use nmp_core::audio::{FRAME_DURATION_MS, SAMPLE_RATE};
 use nmp_core::diag::{Analysis, LatencyReport, Path};
 use nmp_core::dsp::to_dbfs;
@@ -34,6 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tuner_panel::OpenTuner;
 
+mod layout;
 mod tuner_head;
 mod tuner_panel;
 
@@ -74,7 +77,7 @@ const MIN_CARD_WIDTH: f32 = 330.0;
 const MIN_TILE_WIDTH: f32 = 170.0;
 
 /// Format of the saved settings; older files are upgraded by [`Settings::migrate`].
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 
 /// Persisted user settings (restored at next launch).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,9 +101,11 @@ struct Settings {
     /// "Mixer" in the Channels menu: mix several inputs here before sending (interfaces
     /// with more than 2 inputs); the result is sent in `input_mode` ("Send as").
     mixer: bool,
-    /// The Input mixer card shows only its title and a summary (room for the rest
-    /// of the page while playing). The mix itself is unchanged.
+    /// Before v3: the Input mixer card was folded (now in `layout`). Read, never written.
+    #[serde(skip_serializing)]
     mixer_collapsed: bool,
+    /// Place of each card in the window, and the folded ones.
+    layout: CardLayout,
     mixer_strips: [MixerStrip; MIXER_STRIPS],
     /// Instrument of each mixer strip (`Instrument::key`): a label for the musician
     /// only, the server shows the track instruments (`instruments`).
@@ -141,6 +146,11 @@ impl Settings {
                 self.jitter_frames = (self.jitter_frames * 2).min(MAX_JITTER_FRAMES);
             }
         }
+        if self.version < 3 {
+            // v3: every card folds, the mixer's fold moved into the layout.
+            self.layout.set_collapsed(Card::Mixer, self.mixer_collapsed);
+        }
+        self.layout = std::mem::take(&mut self.layout).sanitized();
         self.version = SETTINGS_VERSION;
         self
     }
@@ -164,6 +174,7 @@ impl Default for Settings {
             input_mode: InputMode::Mono,
             mixer: false,
             mixer_collapsed: false,
+            layout: CardLayout::default(),
             mixer_strips: [MixerStrip::default(); MIXER_STRIPS],
             strip_instruments: Default::default(),
             buffer: 128,
@@ -315,14 +326,22 @@ pub struct ClientApp {
     report: Option<ReportState>,
     /// The previous run did not end normally: offer a troubleshooting archive.
     previous_crashed: bool,
+    /// Card being dragged by its grip.
+    drag: Option<Card>,
+    /// Where the dragged card can land, from the last drawn page.
+    drop_slots: Vec<DropSlot>,
+    /// Server and user came from an `epicjam://` link (until the first connection).
+    invited: bool,
 }
 
 /// Window icon size (the window manager scales it down for the title bar).
 const ICON_SIZE: u32 = 64;
 
 /// Opens the window and blocks until it is closed. previous_crashed: the last run
-/// did not end normally (see support::init_logging).
-pub fn run(previous_crashed: bool) -> Result<()> {
+/// did not end normally (see support::init_logging). invite: server and user from an
+/// `epicjam://` link, filled in over the saved ones.
+pub fn run(previous_crashed: bool, invite: Option<Invite>) -> Result<()> {
+    crate::launcher::register_in_background();
     let icon = egui::IconData {
         rgba: crate::icon::rgba(ICON_SIZE),
         width: ICON_SIZE,
@@ -345,7 +364,7 @@ pub fn run(previous_crashed: bool) -> Result<()> {
         // saved by older builds, so this name must never have stored any.
         "epicjam-client",
         options,
-        Box::new(move |cc| Ok(Box::new(ClientApp::new(cc, previous_crashed)))),
+        Box::new(move |cc| Ok(Box::new(ClientApp::new(cc, previous_crashed, invite)))),
     )
     .map_err(|e| anyhow!("GUI error: {e}"))
 }
@@ -386,14 +405,26 @@ fn apply_style(ctx: &egui::Context) {
 }
 
 impl ClientApp {
-    fn new(cc: &eframe::CreationContext<'_>, previous_crashed: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        previous_crashed: bool,
+        invite: Option<Invite>,
+    ) -> Self {
         apply_style(&cc.egui_ctx);
         pictures::install(&cc.egui_ctx);
-        let settings: Settings = cc
+        let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
             .map(Settings::migrate)
             .unwrap_or_default();
+        let invited = invite.is_some();
+        if let Some(invite) = invite {
+            tracing::info!(server = %invite.server, "server filled in from an epicjam:// link");
+            settings.server = invite.server;
+            if let Some(user) = invite.user {
+                settings.name = user;
+            }
+        }
         let controls = Arc::new(AudioControls::new(
             settings.input_gain_db,
             settings.monitor_gain,
@@ -426,6 +457,9 @@ impl ClientApp {
             history: History::default(),
             report: None,
             previous_crashed,
+            drag: None,
+            drop_slots: Vec::new(),
+            invited,
         };
         app.refresh_devices();
         app
@@ -566,6 +600,7 @@ impl ClientApp {
 
     fn connect(&mut self, ctx: &egui::Context) {
         self.error = None;
+        self.invited = false;
         let (tx, rx) = mpsc::channel();
         let server = self.settings.server.trim().to_owned();
         let name = self.settings.name.trim().to_owned();
@@ -669,7 +704,7 @@ impl ClientApp {
     }
 
     /// Strips of the input mixer: one per input, at most [`MIXER_STRIPS`]; 0 when the
-    /// mixer is off or the device has 2 inputs or fewer (nothing to mix).
+    /// mixer is off.
     fn mixer_strip_count(&self) -> usize {
         mixer_strips_for(self.settings.mixer, self.input_channels())
     }
@@ -705,7 +740,6 @@ impl ClientApp {
 
     /// Soundcheck news from the server: running (play now), then the results.
     fn soundcheck_card(&self, ui: &mut Ui, info: &SoundcheckInfo) {
-        label(ui, "Soundcheck");
         let running = info.phase == SOUNDCHECK_RUNNING;
         for (i, line) in crate::session::soundcheck_text(info).iter().enumerate() {
             let warn = line.contains("·") || line.contains("no signal");
@@ -737,6 +771,14 @@ impl ClientApp {
             };
             pill(ui, text, color);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.settings.layout != CardLayout::default()
+                    && ui
+                        .small_button("Reset layout")
+                        .on_hover_text("Put every card back in its place and unfold them all.")
+                        .clicked()
+                {
+                    self.settings.layout = CardLayout::default();
+                }
                 let host = self.effective_host();
                 let auto = if self.settings.host.is_none() {
                     " (auto)"
@@ -769,7 +811,6 @@ impl ClientApp {
     }
 
     fn session_card(&mut self, ui: &mut Ui) {
-        label(ui, "Session");
         let idle = matches!(self.state, State::Idle);
         let mut submit = false;
         ui.add_enabled_ui(idle, |ui| {
@@ -825,6 +866,17 @@ impl ClientApp {
             );
         });
         ui.add_space(4.0);
+        if self.invited {
+            // A link can come from any web page: the musician checks where they connect.
+            ui.label(
+                RichText::new(
+                    "Server and user filled in from the control room's link: check the \
+                     address, type your password, then Connect.",
+                )
+                .size(12.0)
+                .color(WARN),
+            );
+        }
         let ctx = ui.ctx().clone();
         match &self.state {
             State::Idle => {
@@ -911,7 +963,6 @@ impl ClientApp {
     }
 
     fn audio_card(&mut self, ui: &mut Ui) {
-        label(ui, "Audio interface");
         let idle = matches!(self.state, State::Idle);
         let mut host_changed = false;
         // Sizes the input driver accepted when the list was made (ASIO drivers often
@@ -1034,17 +1085,18 @@ impl ClientApp {
     }
 
     /// Input mode and the channel(s) it uses, for a device with `channels` inputs.
-    /// "Mixer" is offered only when there are more inputs than channels sent.
+    /// "Mixer" is offered whatever the number of inputs.
     fn channel_row(&mut self, ui: &mut Ui, channels: usize) {
         let mixer = self.mixer_strip_count() > 0;
         let s = &mut self.settings;
-        if channels < 2 {
+        // The mixer can still send one input as stereo (panned) or 2 tracks.
+        if channels < 2 && !mixer {
             s.input_mode = InputMode::Mono;
         }
         s.input_channel = s.input_channel.min(channels - 1);
         s.input_channel_2 = s.input_channel_2.min(channels - 1);
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(channels >= 2, |ui| {
+            {
                 let shown = if mixer {
                     MIXER_LABEL
                 } else {
@@ -1056,31 +1108,32 @@ impl ClientApp {
                     .show_ui(ui, |ui| {
                         for m in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
                             let on = !mixer && s.input_mode == m;
-                            if ui.selectable_label(on, input_mode_label(m)).clicked() {
+                            let possible = channels >= 2 || m == InputMode::Mono;
+                            let item = ui.add_enabled(
+                                possible,
+                                egui::Button::selectable(on, input_mode_label(m)),
+                            );
+                            if item.clicked() {
                                 s.input_mode = m;
                                 s.mixer = false;
                             }
                         }
                         // The mixer keeps the last mode as its "Send as" format.
-                        if channels > 2 && ui.selectable_label(mixer, MIXER_LABEL).clicked() {
+                        if ui.selectable_label(mixer, MIXER_LABEL).clicked() {
                             s.mixer = true;
                         }
                     })
                     .response
-                    .on_hover_text(format!(
+                    .on_hover_text(
                         "Mono: one channel. Stereo: two channels as one stereo source \
                          (keyboards, stereo effects). 2 tracks: two channels sent as \
                          separate tracks (e.g. voice + guitar), each with its own fader \
-                         on the server. Stereo and 2 tracks double your upload.{}",
-                        if channels > 2 {
-                            "\nMixer: mix inputs 1 to 8 here, one strip each (faders, pan, mute) and \
-                             send the result in mono, stereo or 2 tracks. No added latency, \
-                             no extra upload."
-                        } else {
-                            ""
-                        }
-                    ));
-            });
+                         on the server. Stereo and 2 tracks double your upload.\n\
+                         Mixer: mix inputs 1 to 8 here, one strip each (faders, pan, mute, \
+                         meter) and send the result in mono, stereo or 2 tracks. No added \
+                         latency, no extra upload.",
+                    );
+            }
             if mixer {
                 ui.label(RichText::new("see Input mixer").color(DIM));
                 return;
@@ -1101,7 +1154,6 @@ impl ClientApp {
     }
 
     fn levels_card(&mut self, ui: &mut Ui) {
-        label(ui, "Levels & monitoring");
         ui.spacing_mut().slider_width = (ui.available_width() - 240.0).clamp(80.0, 220.0);
         egui::Grid::new("mix")
             .num_columns(2)
@@ -1289,24 +1341,6 @@ impl ClientApp {
         let count = self.mixer_strip_count();
         let channels = self.input_channels();
         let idle = matches!(self.state, State::Idle);
-        if collapsible_title(ui, "Input mixer", &mut self.settings.mixer_collapsed) {
-            let strips = &self.settings.mixer_strips[..count];
-            let muted = strips.iter().filter(|s| s.mute).count();
-            let muted = match muted {
-                0 => String::new(),
-                n => format!(" · {n} muted"),
-            };
-            ui.label(
-                RichText::new(format!(
-                    "{count} inputs mixed, sent as {}{muted}. Still mixing: open it to \
-                     see the faders.",
-                    input_mode_label(self.settings.input_mode)
-                ))
-                .size(12.0)
-                .color(MUTED),
-            );
-            return;
-        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Send as").color(MUTED));
             // Fixed for the session, like the Channels choice (it changes the stream).
@@ -1375,13 +1409,34 @@ impl ClientApp {
         }
     }
 
+    /// What a folded card still says: the mixer keeps mixing while folded.
+    fn folded_summary(&self, card: Card) -> Option<String> {
+        if card != Card::Mixer {
+            return None;
+        }
+        let count = self.mixer_strip_count();
+        let muted = match self.settings.mixer_strips[..count]
+            .iter()
+            .filter(|s| s.mute)
+            .count()
+        {
+            0 => String::new(),
+            n => format!(" · {n} muted"),
+        };
+        let inputs = if count == 1 { "input" } else { "inputs" };
+        Some(format!(
+            "{count} {inputs} mixed, sent as {}{muted}. Still mixing: open it to see the faders.",
+            input_mode_label(self.settings.input_mode)
+        ))
+    }
+
     /// At launch, and when the mixer appears (chosen in Channels, or unfolded), the window
     /// grows so that the whole page fits, within the screen; when the mixer disappears
     /// the window goes back to its previous size and place, when it is folded the window
     /// fits the page. `content` is the page's size. Returns true when it sent a size or
     /// position this frame.
     fn fit_window_to(&mut self, ctx: &egui::Context, content: egui::Vec2) -> bool {
-        let shown = self.mixer_strip_count() > 0 && !self.settings.mixer_collapsed;
+        let shown = self.mixer_strip_count() > 0 && !self.settings.layout.is_collapsed(Card::Mixer);
         if self.fitted_at_launch && shown == self.mixer_shown {
             return false;
         }
@@ -1411,7 +1466,7 @@ impl ClientApp {
             sent
         } else if shown {
             self.grow_window(ctx, content, g)
-        } else if self.settings.mixer_collapsed {
+        } else if self.settings.layout.is_collapsed(Card::Mixer) {
             self.shrink_to_folded(ctx, content, g)
         } else if let Some(r) = self.window_restore.take() {
             // Only if the user did not resize it meanwhile: their size wins.
@@ -1493,17 +1548,21 @@ impl ClientApp {
         // Big enough already: nothing to undo when the mixer goes.
         self.window_restore = None;
         // A folded mixer needs no width.
-        let count = if self.settings.mixer_collapsed {
+        let count = if self.settings.layout.is_collapsed(Card::Mixer) {
             0.0
         } else {
             self.mixer_strip_count() as f32
         };
-        // Strips at full width, plus the card and window margins.
+        // Strips at full width, plus the card margins; twice that and the gap when the
+        // mixer sits in one of the two columns. Then the window margins.
         let strips = count * STRIP_MAX_WIDTH + (count - 1.0).max(0.0) * STRIP_GAP;
-        let wanted = vec2(
-            strips + 2.0 * (20.0 + PAD as f32 + 1.0) + 12.0,
-            content.y + 40.0,
-        );
+        let card = strips + 2.0 * (PAD as f32 + 1.0);
+        let page = if self.settings.layout.zone_of(Card::Mixer) == Some(Zone::Wide) {
+            card
+        } else {
+            2.0 * card + GAP
+        };
+        let wanted = vec2(page + 2.0 * 20.0 + 12.0, content.y + 40.0);
         let size = g.inner.size().max(wanted.min(g.max_inner()));
         if size.x <= g.inner.width() + 1.0 && size.y <= g.inner.height() + 1.0 {
             return false;
@@ -1643,10 +1702,21 @@ impl ClientApp {
         } else {
             4
         };
-        for first in (0..4).step_by(per_row) {
-            bento_row_with(ui, &vec![1.0; per_row], 110.0, 0.0, |i, ui| {
-                self.stat_tile(ui, s, first + i, rate, block_in, link_lost)
-            });
+        for (row, first) in (0..4).step_by(per_row).enumerate() {
+            if row > 0 {
+                ui.add_space(GAP);
+            }
+            bento_row_framed(
+                ui,
+                &vec![1.0; per_row],
+                110.0,
+                0.0,
+                tile_frame,
+                TILE_PAD,
+                |i, ui| self.stat_tile(ui, s, first + i, rate, block_in, link_lost),
+            );
+            // The row's trailing gap: the card's own padding is enough below the last row.
+            ui.add_space(-GAP);
         }
     }
 
@@ -1759,7 +1829,6 @@ impl ClientApp {
 
     /// Troubleshooting archive: logs, machine, audio setup and session in one file.
     fn troubleshooting_card(&mut self, ui: &mut Ui) {
-        label(ui, "Troubleshooting");
         ui.horizontal_wrapped(|ui| {
             let writing = matches!(self.report, Some(ReportState::Writing(_)));
             if ui
@@ -1809,7 +1878,6 @@ impl ClientApp {
     }
 
     fn diagnosis_card(&self, ui: &mut Ui) {
-        label(ui, "Latency diagnosis");
         match &self.diagnosis {
             None => {}
             Some(Diagnosis::Running { started, .. }) => {
@@ -1830,6 +1898,267 @@ impl ClientApp {
             }
             Some(Diagnosis::Done(a)) => diagnosis_view(ui, a),
         }
+    }
+}
+
+// ---------- Card layout: columns, folding, drag and drop ----------
+
+/// Where a dragged card can land: before or after a drawn card, or at the end of a zone.
+struct DropSlot {
+    zone: Zone,
+    /// Index of the card in its zone (hidden cards included), or the zone's length.
+    index: usize,
+    rect: egui::Rect,
+    /// The card drawn there; `None` for the end-of-zone placeholder.
+    card: Option<Card>,
+}
+
+/// What the cards show this frame (read once, before drawing).
+struct PageView {
+    status: Option<SessionStatus>,
+    /// Running, or results less than a minute old.
+    soundcheck: Option<SoundcheckInfo>,
+}
+
+impl ClientApp {
+    fn page_view(&self) -> PageView {
+        let status = self.session().map(Session::status);
+        // Running: while news keep coming; results: for a minute.
+        let soundcheck = status
+            .as_ref()
+            .and_then(|s| s.soundcheck)
+            .filter(|(info, age)| {
+                if info.phase == SOUNDCHECK_RUNNING {
+                    *age < Duration::from_secs(2)
+                } else {
+                    *age < Duration::from_secs(60)
+                }
+            })
+            .map(|(info, _)| info);
+        PageView { status, soundcheck }
+    }
+
+    /// Cards with nothing to show are left out (their place is kept).
+    fn card_shown(&self, card: Card, view: &PageView) -> bool {
+        match card {
+            Card::Mixer => self.mixer_strip_count() > 0,
+            Card::Soundcheck => view.soundcheck.is_some(),
+            Card::Diagnosis => self.diagnosis.is_some(),
+            _ => true,
+        }
+    }
+
+    /// The two top columns (one under the other on a narrow window), then the
+    /// full-width cards.
+    fn cards(&mut self, ui: &mut Ui) {
+        let view = self.page_view();
+        self.drop_slots.clear();
+        let avail = ui.available_width();
+        let width = (avail - GAP) / 2.0;
+        if width >= MIN_CARD_WIDTH {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for zone in [Zone::Left, Zone::Right] {
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| self.zone(ui, zone, width, &view),
+                    );
+                }
+            });
+        } else {
+            self.zone(ui, Zone::Left, avail, &view);
+            self.zone(ui, Zone::Right, avail, &view);
+        }
+        self.zone(ui, Zone::Wide, avail, &view);
+    }
+
+    fn zone(&mut self, ui: &mut Ui, zone: Zone, width: f32, view: &PageView) {
+        let cards = self.settings.layout.cards(zone);
+        for (index, &card) in cards.iter().enumerate() {
+            if !self.card_shown(card, view) {
+                continue;
+            }
+            let rect = card_frame()
+                .show(ui, |ui| {
+                    ui.set_width(width - 2.0 * PAD as f32 - 2.0);
+                    self.card(ui, card, view);
+                })
+                .response
+                .rect;
+            ui.add_space(GAP);
+            self.drop_slots.push(DropSlot {
+                zone,
+                index,
+                rect,
+                card: Some(card),
+            });
+        }
+        if let Some(dragged) = self.drag {
+            // A landing place at the end of every zone, also when it is empty.
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), egui::Sense::hover());
+            ui.add_space(GAP);
+            let p = ui.painter();
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0, LINE),
+                egui::StrokeKind::Inside,
+            );
+            let text = match zone {
+                Zone::Wide => "full width",
+                _ => "this column",
+            };
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Drop {} here: {text}", dragged.title()),
+                egui::FontId::proportional(12.0),
+                DIM,
+            );
+            self.drop_slots.push(DropSlot {
+                zone,
+                index: cards.len(),
+                rect,
+                card: None,
+            });
+        }
+    }
+
+    /// Title row (grip, title, fold chevron), then the card's content unless folded.
+    fn card(&mut self, ui: &mut Ui, card: Card, view: &PageView) {
+        let folded = self.settings.layout.is_collapsed(card);
+        let (fold, grip) = card_title(ui, card, folded);
+        if fold {
+            self.settings.layout.set_collapsed(card, !folded);
+        }
+        if grip.drag_started() {
+            self.drag = Some(card);
+        }
+        if folded {
+            if let Some(text) = self.folded_summary(card) {
+                ui.label(RichText::new(text).size(12.0).color(MUTED));
+            }
+            return;
+        }
+        match card {
+            Card::Session => self.session_card(ui),
+            Card::Audio => self.audio_card(ui),
+            Card::Levels => self.levels_card(ui),
+            Card::Mixer => self.mixer_card(ui),
+            Card::Soundcheck => {
+                if let Some(info) = &view.soundcheck {
+                    self.soundcheck_card(ui, info);
+                }
+            }
+            Card::Stats => match &view.status {
+                Some(s) => self.stat_tiles(ui, s),
+                None => {
+                    ui.label(
+                        RichText::new("Connect to see round trip, buffers and dropouts here.")
+                            .color(DIM),
+                    );
+                }
+            },
+            Card::Diagnosis => self.diagnosis_card(ui),
+            Card::Troubleshooting => self.troubleshooting_card(ui),
+        }
+    }
+
+    /// While a card is dragged near the top or bottom of the page, the page scrolls.
+    fn scroll_while_dragging(&self, ui: &mut Ui) {
+        const EDGE: f32 = 48.0;
+        const SPEED: f32 = 12.0;
+        if self.drag.is_none() {
+            return;
+        }
+        let Some(p) = ui.ctx().pointer_latest_pos() else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        let delta = if p.y < clip.top() + EDGE {
+            SPEED
+        } else if p.y > clip.bottom() - EDGE {
+            -SPEED
+        } else {
+            return;
+        };
+        ui.scroll_with_delta(vec2(0.0, delta));
+        ui.ctx().request_repaint();
+    }
+
+    /// Follows a card being dragged by its grip: shows where it would land, and moves it
+    /// there on release. Drawn over the page, after it.
+    fn drag_and_drop(&mut self, ctx: &egui::Context) {
+        let Some(card) = self.drag else {
+            return;
+        };
+        let pointer = ctx.pointer_latest_pos();
+        let target = pointer.and_then(|p| {
+            let slot = self.drop_slots.iter().min_by(|a, b| {
+                a.rect
+                    .distance_sq_to_pos(p)
+                    .total_cmp(&b.rect.distance_sq_to_pos(p))
+            })?;
+            let after = slot.card.is_some() && p.y > slot.rect.center().y;
+            Some((slot, after))
+        });
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some((slot, after)) = target {
+                let index = slot.index + usize::from(after);
+                self.settings.layout.move_card(card, slot.zone, index);
+            }
+            self.drag = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("card-drag"),
+        ));
+        if let Some(own) = self.drop_slots.iter().find(|s| s.card == Some(card)) {
+            painter.rect_filled(
+                own.rect,
+                CornerRadius::same(16),
+                Color32::from_black_alpha(140),
+            );
+        }
+        if let Some((slot, after)) = target {
+            if slot.card.is_none() {
+                painter.rect_stroke(
+                    slot.rect,
+                    CornerRadius::same(12),
+                    Stroke::new(2.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                let y = if after {
+                    slot.rect.bottom() + GAP / 2.0
+                } else {
+                    slot.rect.top() - GAP / 2.0
+                };
+                painter.line_segment(
+                    [
+                        egui::pos2(slot.rect.left(), y),
+                        egui::pos2(slot.rect.right(), y),
+                    ],
+                    Stroke::new(3.0, ACCENT),
+                );
+            }
+        }
+        if let Some(p) = pointer {
+            let galley = painter.layout_no_wrap(
+                card.title().to_uppercase(),
+                egui::FontId::proportional(11.0),
+                FG,
+            );
+            let rect = egui::Rect::from_min_size(p + vec2(14.0, 10.0), galley.size())
+                .expand2(vec2(10.0, 6.0));
+            painter.rect_filled(rect, CornerRadius::same(8), ACCENT.gamma_multiply(0.85));
+            painter.galley(rect.min + vec2(10.0, 6.0), galley, FG);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1926,45 +2255,8 @@ impl eframe::App for ClientApp {
                         if self.previous_crashed {
                             bento_row(ui, &[1.0], 0.0, |_, ui| self.crash_card(ui));
                         }
-                        // Session over Audio interface, next to the taller Levels card: no
-                        // hole under a short card.
-                        bento_columns(ui, &[1.0, 1.0], |col, ui, width| match col {
-                            0 => {
-                                column_card(ui, width, |ui| self.session_card(ui));
-                                column_card(ui, width, |ui| self.audio_card(ui));
-                            }
-                            _ => column_card(ui, width, |ui| self.levels_card(ui)),
-                        });
-                        if self.mixer_strip_count() > 0 {
-                            bento_row(ui, &[1.0], 0.0, |_, ui| self.mixer_card(ui));
-                        }
-                        let status = self.session().map(Session::status);
-                        // Running: while news keep coming; results: for a minute.
-                        if let Some((info, age)) = status.as_ref().and_then(|s| s.soundcheck) {
-                            let fresh = if info.phase == SOUNDCHECK_RUNNING {
-                                age < Duration::from_secs(2)
-                            } else {
-                                age < Duration::from_secs(60)
-                            };
-                            if fresh {
-                                bento_row(ui, &[1.0], 0.0, |_, ui| self.soundcheck_card(ui, &info));
-                            }
-                        }
-                        match status {
-                            Some(s) => self.stat_tiles(ui, &s),
-                            None => bento_row(ui, &[1.0], 0.0, |_, ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Connect to see round trip, buffers and dropouts here.",
-                                    )
-                                    .color(DIM),
-                                );
-                            }),
-                        }
-                        if self.diagnosis.is_some() {
-                            bento_row(ui, &[1.0], 0.0, |_, ui| self.diagnosis_card(ui));
-                        }
-                        bento_row(ui, &[1.0], 0.0, |_, ui| self.troubleshooting_card(ui));
+                        self.scroll_while_dragging(ui);
+                        self.cards(ui);
                         ui.label(
                             RichText::new(
                                 "Tips: wired Ethernet · headphones · ASIO driver · close other uploads",
@@ -1976,6 +2268,7 @@ impl eframe::App for ClientApp {
                     .content_size
             });
         self.tuner_window(ui.ctx());
+        self.drag_and_drop(ui.ctx());
         if self.fit_window_to(ui.ctx(), page.inner) {
             self.last_content = page.inner;
         } else {
@@ -2003,16 +2296,49 @@ fn bento_row(ui: &mut Ui, weights: &[f32], min_height: f32, cell: impl FnMut(usi
     bento_row_with(ui, weights, min_height, MIN_CARD_WIDTH, cell);
 }
 
+/// Inner tile of a card (stat tiles of the Link & dropouts card).
+fn tile_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD_2)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(TILE_PAD))
+}
+
+const TILE_PAD: i8 = 12;
+
 fn bento_row_with(
     ui: &mut Ui,
     weights: &[f32],
     min_height: f32,
     min_card_width: f32,
+    cell: impl FnMut(usize, &mut Ui),
+) {
+    bento_row_framed(
+        ui,
+        weights,
+        min_height,
+        min_card_width,
+        card_frame,
+        PAD,
+        cell,
+    );
+}
+
+/// [`bento_row_with`] with cells drawn in `frame()`, whose inner margin is `pad`.
+fn bento_row_framed(
+    ui: &mut Ui,
+    weights: &[f32],
+    min_height: f32,
+    min_card_width: f32,
+    frame: fn() -> egui::Frame,
+    pad: i8,
     mut cell: impl FnMut(usize, &mut Ui),
 ) {
+    let card_frame = frame;
     let total: f32 = weights.iter().sum();
     let avail = ui.available_width() - GAP * (weights.len() as f32 - 1.0);
-    let inner = |w: f32| w - 2.0 * PAD as f32 - 2.0;
+    let inner = |w: f32| w - 2.0 * pad as f32 - 2.0;
     if weights.len() > 1 && avail / (weights.len() as f32) < min_card_width {
         // Narrow window: one card per line, full width.
         let width = ui.available_width();
@@ -2035,44 +2361,12 @@ fn bento_row_with(
                 |ui| {
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner(width));
-                        ui.set_min_height((min_height - 2.0 * PAD as f32 - 2.0).max(0.0));
+                        ui.set_min_height((min_height - 2.0 * pad as f32 - 2.0).max(0.0));
                         cell(i, ui);
                     });
                 },
             );
         }
-    });
-    ui.add_space(GAP);
-}
-
-/// Side-by-side columns, each a stack of cards drawn by `column(index, ui, width)`
-/// with [`column_card`]. On a narrow window the columns follow each other.
-fn bento_columns(ui: &mut Ui, weights: &[f32], mut column: impl FnMut(usize, &mut Ui, f32)) {
-    let total: f32 = weights.iter().sum();
-    let avail = ui.available_width() - GAP * (weights.len() as f32 - 1.0);
-    if avail / (weights.len() as f32) < MIN_CARD_WIDTH {
-        let width = ui.available_width();
-        for i in 0..weights.len() {
-            column(i, ui, width);
-        }
-        return;
-    }
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        for (i, w) in weights.iter().enumerate() {
-            let width = avail * w / total;
-            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                column(i, ui, width)
-            });
-        }
-    });
-}
-
-/// One card of a [`bento_columns`] column, `width` wide, followed by the usual gap.
-fn column_card(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(width - 2.0 * PAD as f32 - 2.0);
-        content(ui);
     });
     ui.add_space(GAP);
 }
@@ -2088,40 +2382,60 @@ fn label(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
 }
 
-/// Card title (as [`label`]) with a chevron at the right: a click on the row folds or
-/// unfolds the card. Returns true when folded. The chevron is painted: egui's bundled
-/// fonts have no arrow glyphs.
-fn collapsible_title(ui: &mut Ui, text: &str, collapsed: &mut bool) -> bool {
-    let row = ui
+/// Card title row: a grip at the left to drag the card elsewhere, the title (as
+/// [`label`]), and a chevron at the right; a click on the row folds or unfolds the
+/// card. Returns (fold clicked, grip). Grip and chevron are painted: egui's bundled
+/// fonts have neither glyph.
+fn card_title(ui: &mut Ui, card: Card, folded: bool) -> (bool, egui::Response) {
+    let (grip_rect, row) = ui
         .horizontal(|ui| {
+            let (grip, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
             ui.label(
-                RichText::new(text.to_uppercase())
+                RichText::new(card.title().to_uppercase())
                     .size(11.0)
                     .color(MUTED)
                     .extra_letter_spacing(1.2),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                rect
-            })
-            .inner
+            let chevron = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover())
+                        .0
+                })
+                .inner;
+            (grip, chevron)
         })
         .inner;
     let header = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), row.y_range());
-    let response = ui
+    let fold = ui
         .interact(
             header,
-            egui::Id::unique((text, "fold")),
+            egui::Id::unique(("card-fold", card.key())),
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if *collapsed { "Show" } else { "Hide" });
-    if response.clicked() {
-        *collapsed = !*collapsed;
+        .on_hover_text(if folded { "Show" } else { "Fold" });
+    // Registered after the row: the grip wins the pointer over it.
+    let grip = ui
+        .interact(
+            grip_rect.expand(4.0),
+            egui::Id::unique(("card-grip", card.key())),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag to move this card");
+    let p = ui.painter();
+    let dots = if grip.hovered() || grip.dragged() {
+        FG
+    } else {
+        DIM
+    };
+    for (col, row_i) in (0..2).flat_map(|c| (0..3).map(move |r| (c, r))) {
+        let c = grip_rect.center() + vec2(-2.5 + 5.0 * col as f32, -5.0 + 5.0 * row_i as f32);
+        p.circle_filled(c, 1.3, dots);
     }
     // Down when open, right when folded.
     let c = row.center();
-    let points = if *collapsed {
+    let points = if folded {
         vec![
             c + vec2(-2.5, -5.0),
             c + vec2(2.5, 0.0),
@@ -2134,11 +2448,10 @@ fn collapsible_title(ui: &mut Ui, text: &str, collapsed: &mut bool) -> bool {
             c + vec2(5.0, -2.5),
         ]
     };
-    let color = if response.hovered() { FG } else { MUTED };
-    ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(1.8, color)));
+    let color = if fold.hovered() { FG } else { MUTED };
+    p.add(egui::Shape::line(points, Stroke::new(1.8, color)));
     ui.add_space(4.0);
-    *collapsed
+    (fold.clicked(), grip)
 }
 
 /// Bento stat tile: label, big number with unit, sub-line.
@@ -2300,11 +2613,11 @@ const STRIP_INSET: Color32 = Color32::from_rgb(0x0c, 0x0e, 0x12);
 const STRIP_TRACK: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x38);
 
 /// Strips of the input mixer for a device with `channels` inputs: one per input, at
-/// most [`MIXER_STRIPS`]; none when the mixer is off or there is nothing to mix (2
-/// inputs or fewer are sent as they are).
+/// most [`MIXER_STRIPS`]; none when the mixer is off. Offered whatever the number of
+/// inputs: with one or two it is still a console (fader, pan, mute, meter per input).
 fn mixer_strips_for(mixer: bool, channels: usize) -> usize {
-    if mixer && channels > 2 {
-        channels.min(MIXER_STRIPS)
+    if mixer {
+        channels.clamp(1, MIXER_STRIPS)
     } else {
         0
     }
@@ -2897,10 +3210,9 @@ mod tests {
 
     #[test]
     fn one_mixer_strip_per_input_up_to_eight() {
-        for channels in 0..=2 {
-            assert_eq!(mixer_strips_for(true, channels), 0, "{channels} inputs");
-        }
-        for channels in 3..=8 {
+        // On demand whatever the number of inputs (a device always has at least one).
+        assert_eq!(mixer_strips_for(true, 0), 1);
+        for channels in 1..=8 {
             assert_eq!(mixer_strips_for(true, channels), channels);
         }
         assert_eq!(mixer_strips_for(true, 18), MIXER_STRIPS);

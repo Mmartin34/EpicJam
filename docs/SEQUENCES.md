@@ -20,7 +20,10 @@ marks UDP datagrams (no retransmission), activation bars show which thread is bu
 The password never travels and the server keeps no state before the proof arrives:
 the nonce is a cookie it can recheck (§5, §11). `Hello` is padded so no reply is
 larger than its request (no amplification). The client resends `Hello` every 250 ms
-until it gets an answer.
+until it gets an answer. A `Hello` of another protocol version (an old client after a
+server update, or the reverse) gets a `VersionNotice` instead, whose format never
+changes: the client stops and tells the musician to take the client offered by "Join
+the jam".
 
 ```plantuml
 @startuml
@@ -34,6 +37,10 @@ database "users.json\n(salt, Argon2id key)" as U
 activate C
 C ->> E : Hello(flags, user)\nzero-padded to 64 bytes
 activate E
+alt Hello of another protocol version
+  E -->> C : VersionNotice(server protocol, release)\nframed the same in every version, <= the Hello
+  C -> C : stop: "download the client from Join the jam"
+end
 E -> U : salt of user
 activate U
 U --> E : salt, or none

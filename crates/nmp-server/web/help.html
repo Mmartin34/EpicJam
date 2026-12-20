@@ -32,11 +32,19 @@
   <section class="card" id="start">
     <div class="label">Getting started</div>
     <ol>
-      <li><b>Join the jam</b> (top right) gives the server address and the client for your computer.</li>
-      <li>In the client: server address, your user name and password (the same as here), <b>Connect</b>.</li>
+      <li><b>Join the jam</b> (top right) gives the server address and the client for your computer.
+        Behind an internet box (NAT) forwarding another port to the server, an admin sets the
+        <b>Public audio port</b> there once: everyone then copies the right address.</li>
+      <li>In the client: server address, your user name and password (the same as here), <b>Connect</b>.
+        Once the client has been started on your computer (Windows, Linux), <b>Open EpicJam</b> in Join
+        the jam opens it with the address and your user name already filled in: type your password.</li>
       <li>Wear headphones. Hear yourself with your audio interface's direct monitoring (no delay) or the
         client's <b>Local monitor</b>; the server never sends you your own sound (unless <b>S</b> is on).</li>
     </ol>
+    <p><b>Your layout</b>: fold any panel with its chevron (▾), move it by dragging the dotted grip left of
+      its title; drop the Video or Chat sidebar onto the other one to swap their sides. The arrangement is
+      saved for your account (each user has their own, on any browser); <b>Reset layout</b> puts everything
+      back. The client's window works the same way, saved on that computer.</p>
     <p>The audio goes through the client only. This page (mixer, video, chat) never carries the band's
       audio, so it cannot slow it down.</p>
   </section>
@@ -48,6 +56,9 @@
         source (keyboard, stereo effects), left and right chosen freely. <b>2 tracks</b>: two channels sent
         as separate tracks (e.g. voice + guitar): each gets its own strip here, with its own fader, pan and
         mute. Stereo and 2 tracks double your upload, nothing else changes.</td></tr>
+      <tr><th>Mixer</th><td>In <b>Channels</b>: one strip per input of your interface (up to 8) with fader,
+        pan, mute and its meter, mixed in the client and sent as mono, stereo or 2 tracks. Offered whatever
+        the number of inputs; no added latency, no extra upload.</td></tr>
       <tr><th>Instrument</th><td>What you play (one per track in "2 tracks"): shown with a picture on your
         strip in the console, so the band and the admin see who is who at a glance.</td></tr>
       <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). It is also
@@ -162,7 +173,9 @@
       <li>Small device buffer (128 samples or less) if it does not crackle.</li>
       <li><b>Late ticks</b> must stay at 0: otherwise the server machine is overloaded.</li>
       <li>Run <b>Diagnose latency</b> in the client: the result, stage by stage, appears at the bottom of
-        the control room.</li>
+        the control room. It is also saved in <b>Diagnosis history</b> (click a line for its details), to
+        compare before and after a change or to look at it after the musician left; admins can remove
+        some or all of them.</li>
     </ul>
   </section>
 

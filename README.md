@@ -379,21 +379,38 @@ administration.
 **Join the jam.** Shows the server address to enter in the client and the client
 downloads, each with an **id** (first 8 hex digits of its SHA-256): the client shows
 the same id at the top right of its window and with `nmp-client version` when it is
-exactly that build.
+exactly that build. After a server update that changes the protocol, an older (or
+newer) client trying to connect is told so ("this server runs a newer EpicJam…:
+download the client again from Join the jam") instead of getting no answer: the
+server answers its join request with a small version notice. Behind an internet box (NAT) that forwards another public port to
+the server, an admin sets the **Public audio port** there (saved in
+`<data>/join.json`): the copied address then uses it. **Open EpicJam** opens the
+client already on the computer with the server address and the user name filled in
+(an `epicjam://` link: the client registers itself as its handler when it starts, on
+Windows and Linux; the password is never part of the link).
+
+**Layout.** Every panel folds (chevron on its title) and moves: drag the dotted grip
+left of its title to another place of the grid; drop the Video or Chat sidebar onto
+the other to swap their sides. The arrangement is saved per account on the server
+(`<data>/layouts.json`), so each user finds theirs on any browser; **Reset layout**
+(header) puts everything back.
 
 **Link quality and diagnosis.** The Link quality table shows, per musician, the link
 mode of each direction (**PCM**, or **ADPCM+2** when the link is congested or lossy)
 and the frames **recovered** from redundant copies. When a musician runs a latency
 diagnosis from the client, its stage-by-stage breakdown and advice appear in the
-**Latency diagnosis** card.
+**Latency diagnosis** card. Every diagnosis is also saved on the server
+(`<data>/diagnoses.json`, newest 500) and listed in the **Diagnosis history** card
+(date, musician, total, verdict; click a line for the details), also after the
+musician left or the server restarted; admins remove selected ones or all of them.
 
 <p align="center">
   <img src="docs/images/diagnosis.png" alt="Latency diagnosis card on the web panel: about 58 ms mouth-to-ear, split into stages up and down (sound card input 10 ms and output 31.6 ms flagged, server jitter buffer flagged), with advice to use a low-latency driver and a smaller buffer" width="45%">
 </p>
 
 **Video wall and chat.** The video wall is a sidebar on the left and the chat a
-sidebar on the right; each collapses to a thin rail (the chat rail counts unread
-messages) and the browser remembers it. Every logged-in browser appears as a tile;
+sidebar on the right (they can swap sides); each collapses to a thin rail (the chat
+rail counts unread messages), saved with your layout. Every logged-in browser appears as a tile;
 musicians playing only with the client show as compact "audio only" rows. **Camera** sends a small video (240x180,
 15 fps, at most 150 kbit/s per viewer) directly to the other browsers; **Mic** adds
 your voice to the chat (off by default; wear headphones, or the browser picks up your
@@ -447,12 +464,16 @@ direct monitoring), **Output** (headphones level), jitter buffer with **Auto** m
 (it then shows the size it chose; off: a fixed size of your choice),
 test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
 channels as left and right), **2 tracks** (two channels sent as separate tracks,
-each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered on
-interfaces with more than 2 inputs: mixes its first 8 inputs in the client, one
+each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered
+whatever the number of inputs: mixes up to the first 8 inputs in the client, one
 strip each — instrument picture, fader, input meter, pan or track, mute — and sends the result in
 mono, stereo or 2 tracks, its **Send as** choice; no added latency, no extra upload; the input gain becomes the
-master; the chevron on its title folds the card, the mixing goes on), buffer). The version and
-build id are shown at the top right. **Local click → Ahead of time** (on by default) plays the
+master; folding the card does not stop the mixing), buffer). Every card folds (chevron
+on its title) and moves (drag the dotted grip left of its title: into either of the two
+top columns or the full-width list below); the arrangement is saved with the client's
+settings on that computer, and **Reset layout** (top right, once changed) puts it back.
+Started from **Open EpicJam** in the control room's Join the jam, the window opens with
+the server and user filled in. The version and build id are shown at the top right. **Local click → Ahead of time** (on by default) plays the
 server's metronome here, early by your latency (sound card, network, server buffer),
 so that what you play reaches the band exactly on the beat; the server then stops
 sending you its click, and the client shows how far ahead it plays (fine tuning in

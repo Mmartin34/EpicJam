@@ -56,7 +56,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   peer-to-peer and never reaches the server), `stun` (own STUN thread and port, never
   the engine's; browsers also get the public STUN URLs of `NMP_STUN_URLS`, validated by
   `chat::parse_stun_urls`: plain `stun:` only, never TURN or credentials),
-  `users` (accounts, web sessions, server secret), `tls` (self-signed cert), `rt`
+  `diaglog` (saved latency diagnoses, fed from the snapshot's `recent_diagnoses`),
+  `users` (accounts, web sessions, server secret), `prefs` (per-account control room
+  layout applied by `web/layout.js`, admin's public join port), `tls` (self-signed cert), `rt`
   (real-time thread priority, DSCP), `web` (axum routes + auth middleware; pages in
   `web/*.html`, scripts in `web/*.js`, shared `web/style.css`, embedded with
   `include_str!`), `config` (clap + env). Persistent state lives in `NMP_DATA_DIR`.
@@ -77,7 +79,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
-  (on-demand latency diagnosis on a helper thread), `tuner` (pitch detection thread, fed by
+  (on-demand latency diagnosis on a helper thread), `launcher` (`epicjam://` links from the
+  control room: handler registration, prefill server/user, never a password), `gui/layout`
+  (user arrangement of the window's cards), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,
   headstocks in `gui/tuner_head`), `main` (CLI).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.

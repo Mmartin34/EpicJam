@@ -596,16 +596,33 @@ function visitorOs() {
   const p = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent).toLowerCase();
   return p.includes('win') ? 'windows' : p.includes('mac') ? 'macos' : p.includes('linux') ? 'linux' : '';
 }
+let meUser = '';
+// Splits "host:port" / "[v6]:port" / "host" into its host and port.
+function splitAddr(addr) {
+  const m = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(addr.trim());
+  return m ? { host: m[1], port: m[2] ? Number(m[2]) : 0 } : { host: addr.trim(), port: 0 };
+}
+// Client URL handler (registered by the client when it starts, see its launcher module):
+// opens it with the server and the user name filled in, never with a password.
+const clientUrl = (addr) => `epicjam://connect?server=${encodeURIComponent(addr)}${meUser ? `&user=${encodeURIComponent(meUser)}` : ''}`;
 async function loadJoin() {
   const info = await api('GET', '/api/downloads');
   // The browser reached us by this host name, so musicians usually can too.
-  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
-  const addr = info.public_audio_addr || `${host}:${info.audio_port}`;
+  const pageHost = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  const configured = info.public_audio_addr ? splitAddr(info.public_audio_addr) : null;
+  const host = configured?.host || pageHost;
+  const autoPort = configured?.port || info.audio_port;
+  const addr = `${host}:${info.join_port || autoPort}`;
   $('join-addr').textContent = addr;
   $('join-copy').onclick = () => navigator.clipboard?.writeText(addr).then(() => {
     $('join-copy').textContent = 'Copied'; setTimeout(() => { $('join-copy').textContent = 'Copy'; }, 1200);
   });
-  $('join-hint').textContent = info.public_audio_addr ? '' : 'address derived from this page · NMP_PUBLIC_AUDIO_ADDR overrides it';
+  $('join-launch').onclick = () => { location.href = clientUrl(addr); };
+  $('join-hint').textContent = info.public_audio_addr || info.join_port ? '' : 'address derived from this page · NMP_PUBLIC_AUDIO_ADDR overrides it';
+  $('join-port').value = String(info.join_port || autoPort);
+  $('join-port-hint').textContent = info.join_port
+    ? `set by an admin · the server listens on ${info.audio_port}`
+    : 'automatic: the port the server listens on';
   const box = $('downloads');
   if (!info.clients.length) {
     box.innerHTML = '<span class="hint">No client binaries on this server yet (see README, “Client downloads”).</span>';
@@ -626,6 +643,19 @@ async function loadJoin() {
   }));
 }
 $('join-open').onclick = () => { $('join-modal').classList.add('open'); quiet(loadJoin()); };
+async function saveJoinPort(port) {
+  try {
+    await api('PUT', '/api/join', { port });
+    await loadJoin();
+  } catch (e) { alert(e.message); }
+}
+$('join-port-save').onclick = () => {
+  const port = Number($('join-port').value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) { alert('Port: a number from 1 to 65535.'); return; }
+  saveJoinPort(port);
+};
+$('join-port-auto').onclick = () => saveJoinPort(null);
+$('join-port').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('join-port-save').click(); });
 $('join-close').onclick = () => $('join-modal').classList.remove('open');
 $('join-modal').onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.classList.remove('open'); };
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('join-modal').classList.remove('open'); });
@@ -681,23 +711,21 @@ const fmtAge = (s) => (s < 60 ? `${Math.floor(s)} s ago` : `${Math.floor(s / 60)
 // Rebuilt only when a report changes (ages are patched in place), so text stays selectable.
 let diagKey = '';
 
-function diagBlock(c) {
-  const a = c.diag.analysis;
+// One diagnosis: `who` = { name, id } (colour of the strip), `when` = element shown at the right.
+function diagView(who, a, when) {
   const box = document.createElement('div');
   box.className = 'diag';
   const head = document.createElement('div');
   head.className = 'diag-head';
   const name = document.createElement('b');
-  name.textContent = c.name; name.style.color = hue(c.id);
+  name.textContent = who.name; name.style.color = hue(who.id);
   const total = document.createElement('span');
   total.className = 'total num'; total.textContent = fmtMs(a.total_us);
   total.title = 'Estimated mouth-to-ear latency through the server';
   const info = document.createElement('span');
   info.className = 'hint';
   info.textContent = `${a.up_codec} ↑ / ${a.down_codec} ↓ · loss ${a.up_loss_pct.toFixed(1)} % ↑ ${a.down_loss_pct.toFixed(1)} % ↓`;
-  const age = document.createElement('span');
-  age.className = 'hint'; age.dataset.age = c.id; age.textContent = fmtAge(c.diag.age_s);
-  head.append(name, total, info, age);
+  head.append(name, total, info, when);
 
   const max = Math.max(1, ...a.stages.map((s) => s.us ?? 0));
   const table = document.createElement('table');
@@ -720,6 +748,99 @@ function diagBlock(c) {
   return box;
 }
 
+function diagBlock(c) {
+  const age = document.createElement('span');
+  age.className = 'hint'; age.dataset.age = c.id; age.textContent = fmtAge(c.diag.age_s);
+  return diagView(c, c.diag.analysis, age);
+}
+
+// ---------- Saved diagnoses (kept by the server, removable by admins) ----------
+// Fetched at load and after each new live report: the server saves it within ~1 s.
+const DIAG_SAVE_DELAY_MS = 1500;
+const fmtDate = (unix) => new Date(unix * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+const diagOpen = new Set();
+let diagHistory = [];
+
+function historyRow(e) {
+  const a = e.analysis || {};
+  const item = document.createElement('div');
+  item.className = 'item diag-item';
+  const pick = document.createElement('input');
+  pick.type = 'checkbox'; pick.className = 'admin-only'; pick.dataset.id = e.id;
+  pick.addEventListener('change', updateDiagBulk);
+  const when = document.createElement('span');
+  when.className = 'hint num'; when.textContent = fmtDate(e.at);
+  const who = document.createElement('b');
+  who.className = 'grow'; who.textContent = e.user;
+  const total = document.createElement('span');
+  total.className = 'num'; total.textContent = fmtMs(a.total_us);
+  const warns = (a.stages || []).filter((st) => st.warn).length;
+  const verdict = document.createElement('span');
+  verdict.className = warns ? 'warn' : 'ok';
+  verdict.textContent = warns ? `${warns} to check` : 'ok';
+  const del = document.createElement('button');
+  del.className = 'danger admin-only'; del.textContent = '✕'; del.title = 'Remove this diagnosis';
+  del.addEventListener('click', (ev) => { ev.stopPropagation(); quiet(removeDiagnoses({ ids: [e.id] })); });
+  item.append(pick, when, who, total, verdict, del);
+  item.title = 'Click to show or hide the details';
+  const wrap = document.createElement('div');
+  wrap.append(item);
+  const toggle = () => {
+    if (diagOpen.has(e.id)) diagOpen.delete(e.id); else diagOpen.add(e.id);
+    renderHistory();
+  };
+  item.addEventListener('click', (ev) => { if (ev.target !== pick) toggle(); });
+  if (diagOpen.has(e.id) && a.stages) {
+    const meta = document.createElement('span');
+    meta.className = 'hint'; meta.textContent = `session #${e.client_id} · server ${e.server_version}`;
+    wrap.append(diagView({ name: e.user, id: e.client_id }, a, meta));
+  }
+  return wrap;
+}
+
+function updateDiagBulk() {
+  const picks = [...document.querySelectorAll('#diag-history input[data-id]')];
+  const n = picks.filter((p) => p.checked).length;
+  $('diag-del-sel').disabled = !n;
+  $('diag-all').checked = n > 0 && n === picks.length;
+}
+
+function renderHistory() {
+  const box = $('diag-history');
+  $('diag-count').textContent = diagHistory.length ? `${diagHistory.length} saved` : '';
+  $('diag-del-all').disabled = !diagHistory.length;
+  if (!diagHistory.length) {
+    box.innerHTML = '<span class="hint">No saved diagnosis.</span>';
+  } else {
+    box.replaceChildren(...diagHistory.map(historyRow));
+  }
+  updateDiagBulk();
+}
+
+async function loadHistory() {
+  diagHistory = await api('GET', '/api/diagnoses');
+  const ids = new Set(diagHistory.map((e) => e.id));
+  for (const id of diagOpen) if (!ids.has(id)) diagOpen.delete(id);
+  renderHistory();
+}
+
+async function removeDiagnoses(body) {
+  try { await api('DELETE', '/api/diagnoses', body); } catch (e) { alert(e.message); }
+  await loadHistory();
+}
+
+$('diag-all').addEventListener('change', () => {
+  for (const p of document.querySelectorAll('#diag-history input[data-id]')) p.checked = $('diag-all').checked;
+  updateDiagBulk();
+});
+$('diag-del-sel').addEventListener('click', () => {
+  const ids = [...document.querySelectorAll('#diag-history input[data-id]:checked')].map((p) => Number(p.dataset.id));
+  if (ids.length && confirm(`Remove ${ids.length} saved diagnosis(es)?`)) quiet(removeDiagnoses({ ids }));
+});
+$('diag-del-all').addEventListener('click', () => {
+  if (confirm('Remove every saved diagnosis?')) quiet(removeDiagnoses({ all: true }));
+});
+
 function renderDiag(clients) {
   const done = clients.filter((c) => c.diag);
   const key = JSON.stringify(done.map((c) => [c.id, c.name, c.diag.report]));
@@ -731,6 +852,7 @@ function renderDiag(clients) {
     }
     return;
   }
+  if (diagKey) setTimeout(() => quiet(loadHistory()), DIAG_SAVE_DELAY_MS);
   diagKey = key;
   if (!done.length) {
     box.innerHTML = '<div class="empty">No diagnosis yet.</div>';
@@ -820,6 +942,7 @@ window.addEventListener('pageshow', (e) => { if (e.persisted) connectState(); })
 
 api('GET', '/api/me').then((me) => {
   $('who').textContent = me.username;
+  meUser = me.username;
   $('admin-link').hidden = !me.admin;
   // Kick, upload and delete are admin-only on the server; hide them for the others.
   document.body.classList.toggle('is-admin', me.admin);
@@ -827,4 +950,5 @@ api('GET', '/api/me').then((me) => {
 renderMetro();
 quiet(loadLibrary());
 quiet(loadRecordings());
+quiet(loadHistory());
 connectState();

@@ -12,7 +12,7 @@ use nmp_core::diag::ServerDiag;
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::protocol::{
     is_sealed_server_packet, seal, split_tag, with_default_port, ClickInfo, Packet, RejectReason,
-    SoundcheckInfo, MAX_PACKET_SIZE, PING_LOCAL_CLICK, PING_MONO_MIX,
+    SoundcheckInfo, VersionNotice, MAX_PACKET_SIZE, PING_LOCAL_CLICK, PING_MONO_MIX, VERSION,
 };
 use nmp_core::stats::JitterEstimator;
 use std::io::ErrorKind;
@@ -208,6 +208,9 @@ impl Connection {
                 // Timeout, or ICMP "port unreachable" (server not started yet): retry.
                 Err(_) => continue,
             };
+            if let Some(notice) = VersionNotice::decode(&buf[..len]) {
+                bail!("{}", version_mismatch(notice));
+            }
             match Packet::decode(&buf[..len]) {
                 Ok(Packet::Challenge { salt, nonce }) => {
                     let k = match key {
@@ -623,4 +626,41 @@ pub fn spawn_pinger(
             }
         })?;
     Ok(handle)
+}
+
+/// What to tell a musician whose client speaks another protocol than the server.
+fn version_mismatch(n: VersionNotice<'_>) -> String {
+    let ours = nmp_core::VERSION;
+    if n.protocol > VERSION {
+        format!(
+            "this server runs a newer EpicJam ({}) than this client ({ours}): download the \
+             client again from \"Join the jam\" in the server's control room",
+            n.release
+        )
+    } else {
+        format!(
+            "this server runs an older EpicJam ({}) than this client ({ours}): use the client \
+             offered by \"Join the jam\" in its control room, or ask its admin to update the server",
+            n.release
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_mismatch_says_which_side_to_update() {
+        let newer = version_mismatch(VersionNotice {
+            protocol: VERSION + 1,
+            release: "9.9.9",
+        });
+        assert!(newer.contains("newer EpicJam (9.9.9)") && newer.contains("Join the jam"));
+        let older = version_mismatch(VersionNotice {
+            protocol: VERSION - 1,
+            release: "0.0.1",
+        });
+        assert!(older.contains("older EpicJam (0.0.1)") && older.contains("update the server"));
+    }
 }

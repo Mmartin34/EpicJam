@@ -1,6 +1,8 @@
 //! nmp-client: lightweight musician client.
 //!
-//! Launched without arguments, it opens the desktop window (`gui`).
+//! Launched without arguments, it opens the desktop window (`gui`); launched with an
+//! `epicjam://` link (the control room's "Open EpicJam" button), it opens the window
+//! with the link's server and user filled in (see `launcher`).
 //!
 //! Subcommands:
 //! - `gui`:     desktop window (default).
@@ -23,6 +25,7 @@ mod gui;
 mod history;
 mod icon;
 mod instrument_pictures;
+mod launcher;
 mod net;
 mod playback;
 mod probe;
@@ -195,18 +198,33 @@ struct ProbeArgs {
 }
 
 fn main() -> Result<()> {
-    // Any argument means CLI use (subcommand, --help...): print to the calling terminal.
-    if std::env::args_os().len() > 1 {
+    // A link opened from the browser comes alone: the window, without a console.
+    let link = std::env::args()
+        .nth(1)
+        .filter(|a| std::env::args_os().len() == 2 && launcher::is_link(a));
+    // Any other argument means CLI use (subcommand, --help...): print to the calling terminal.
+    if link.is_none() && std::env::args_os().len() > 1 {
         console::attach_parent_console();
     }
-    let command = Cli::parse().command.unwrap_or(Command::Gui);
+    let command = if link.is_some() {
+        Command::Gui
+    } else {
+        Cli::parse().command.unwrap_or(Command::Gui)
+    };
     if matches!(command, Command::Version) {
         println!("EpicJam client {}", build_info::summary());
         return Ok(());
     }
     let previous_crashed = support::init_logging();
     tracing::info!("EpicJam client {}", build_info::summary());
-    let result = run_command(command, previous_crashed);
+    let invite = link.as_deref().and_then(|l| {
+        let invite = launcher::parse(l);
+        if invite.is_none() {
+            tracing::warn!("ignored an invalid epicjam:// link");
+        }
+        invite
+    });
+    let result = run_command(command, previous_crashed, invite);
     if let Err(e) = &result {
         tracing::error!("{e:#}");
     }
@@ -214,10 +232,14 @@ fn main() -> Result<()> {
     result
 }
 
-fn run_command(command: Command, previous_crashed: bool) -> Result<()> {
+fn run_command(
+    command: Command,
+    previous_crashed: bool,
+    invite: Option<launcher::Invite>,
+) -> Result<()> {
     if matches!(command, Command::Gui) {
         // The window handles its own lifecycle; no Ctrl+C handler needed.
-        if let Err(e) = gui::run(previous_crashed) {
+        if let Err(e) = gui::run(previous_crashed, invite) {
             tracing::error!("{e:#}");
             nmp_support::logs::mark_clean_exit();
             console::report_fatal(&format!("{e:#}"));

@@ -17,7 +17,7 @@
 //! meters are shared with the UI through [`AudioControls`] atomics, read once per
 //! callback.
 //!
-//! Input mixer: on interfaces with more than two inputs, up to [`MIXER_STRIPS`] inputs
+//! Input mixer (on demand, any interface): up to [`MIXER_STRIPS`] inputs
 //! can be mixed here, sample by sample in the input callback, into the one or two
 //! channels that are sent (mono, stereo or "2 tracks"). No buffering, so no added
 //! latency, and the protocol, the upload and the server are unchanged.

@@ -17,6 +17,7 @@
   <div class="actions">
     <button class="rec" id="rec-btn" title="Record the mix"><span class="dot"></span><span id="rec-text">REC</span></button>
     <button id="join-open">Join the jam</button>
+    <button id="layout-reset" title="Put every panel back in its default place and unfold them all (your arrangement is saved for your account)">Reset layout</button>
     <a href="/admin" id="admin-link" hidden><button>Users</button></a>
     <a href="/api/admin/report" download class="admin-only"><button title="Download a troubleshooting archive (.zip): server logs, version and configuration (no password), machine, live state. Also on the Users page.">Troubleshooting</button></a>
     <a href="/help" target="_blank" rel="noopener"><button title="How things work: inputs, mixer, GAIN and soundcheck, clicks, local click, video, administration">Help</button></a>
@@ -27,7 +28,7 @@
 </header>
 
 <div class="layout">
-<aside class="card side left" id="video-side">
+<aside class="card side left" id="video-side" data-side="video">
   <div class="side-head">
     <span class="label">Video</span>
     <button class="collapse" id="video-toggle" title="Hide the video wall" aria-expanded="true">‹</button>
@@ -49,7 +50,7 @@
 </aside>
 
 <main class="bento">
-  <section class="card s12">
+  <section class="card s12" data-card="mixer">
     <div class="label">Mixer <span class="hint">GAIN = musician's input level (admins) · drag faders · double-click = 0 dB · click then wheel = fine · M mute · S hear self · R include in recording</span>
       <span class="hint warn" id="soundcheck-hint"></span>
       <button id="soundcheck-btn" class="admin-only" title="Everyone plays normally for 8 s with the return mixes muted; then every GAIN is set so all tracks arrive at the same level, and problems (clipping, too quiet, no signal) are shown on the strips.">Soundcheck</button></div>
@@ -58,7 +59,7 @@
     </div>
   </section>
 
-  <section class="card s5">
+  <section class="card s5" data-card="sequence">
     <div class="label">Sequence <span class="hint" id="seq-hint"></span></div>
     <div class="row-gap" style="margin-bottom:12px">
       <select id="seq-select" style="flex:1;min-width:0"></select>
@@ -81,7 +82,7 @@
     </div>
   </section>
 
-  <section class="card s3">
+  <section class="card s3" data-card="metronome">
     <div class="label">Metronome <button id="m-enabled">Off</button>
       <button id="m-sync" title="Follow the loaded sequence's click track: its tempo, bar and beats, even when the tempo changes. The server click can stay off (beat display only).">Sync seq.</button></div>
     <div class="metro">
@@ -95,7 +96,7 @@
     </div>
   </section>
 
-  <section class="card s4">
+  <section class="card s4" data-card="recordings">
     <div class="label">Recordings <span class="hint" id="rec-hint"></span></div>
     <div class="rec-settings">
       <select id="rec-format" title="Format of the next recording">
@@ -112,28 +113,28 @@
     <div class="list" id="recordings"><span class="hint">No recording yet.</span></div>
   </section>
 
-  <section class="card s3">
+  <section class="card s3" data-card="musicians">
     <div class="label">Musicians</div>
     <div class="big num" id="t-clients">0</div>
     <div class="sub" id="t-clients-sub">waiting for players</div>
   </section>
-  <section class="card s3">
+  <section class="card s3" data-card="mix-load">
     <div class="label">Mix load</div>
     <div class="big num" id="t-mix">0<small>µs / frame</small></div>
     <div class="bar"><div id="t-mix-bar"></div></div>
   </section>
-  <section class="card s3">
+  <section class="card s3" data-card="late-ticks">
     <div class="label">Late ticks</div>
     <div class="big num" id="t-late">0</div>
     <div class="sub">must stay at 0 (scheduling health)</div>
   </section>
-  <section class="card s3">
+  <section class="card s3" data-card="uptime">
     <div class="label">Uptime</div>
     <div class="big num" id="t-up">0s</div>
     <div class="sub num" id="t-up-sub"></div>
   </section>
 
-  <section class="card s12">
+  <section class="card s12" data-card="links">
     <div class="label">Link quality</div>
     <table>
       <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th title="Return mix the musician chose in their client: stereo, or mono (half the download)">Mix</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
@@ -141,16 +142,28 @@
     </table>
   </section>
 
-  <section class="card s12">
+  <section class="card s12" data-card="diagnosis">
     <div class="label">Latency diagnosis <span class="hint">run from the client: "Diagnose" button, or nmp-client diagnose</span></div>
     <div class="diags" id="diag"><div class="empty">No diagnosis yet.</div></div>
   </section>
+
+  <section class="card s12" data-card="diag-history">
+    <div class="label">Diagnosis history <span class="hint" id="diag-count"></span></div>
+    <div class="rec-bulk admin-only">
+      <label class="row-gap"><input type="checkbox" id="diag-all"> All</label>
+      <span class="row-gap">
+        <button id="diag-del-sel" class="danger" disabled>Delete selected</button>
+        <button id="diag-del-all" class="danger" disabled title="Remove every saved diagnosis">Delete all</button>
+      </span>
+    </div>
+    <div class="list" id="diag-history"><span class="hint">No saved diagnosis.</span></div>
+  </section>
 </main>
 
-<aside class="card side right" id="chat-side">
+<aside class="card side right" id="chat-side" data-side="chat">
   <div class="side-head">
-    <button class="collapse" id="chat-toggle" title="Hide the chat" aria-expanded="true">›</button>
     <span class="label">Chat</span>
+    <button class="collapse" id="chat-toggle" title="Hide the chat" aria-expanded="true">›</button>
   </div>
   <button class="rail" id="chat-rail" title="Show the chat"><span>Chat</span><b class="unread" id="chat-unread" hidden></b></button>
   <div class="side-body">
@@ -171,10 +184,23 @@
     <div class="dls" id="downloads" style="justify-content:flex-start"><span class="hint">Loading…</span></div>
     <div class="sub" style="margin:18px 0 6px">2. Enter this server address, your user name and password, then Connect</div>
     <div class="addr"><code class="num" id="join-addr">…</code><button id="join-copy">Copy</button></div>
+    <div class="join-port admin-only">
+      <label for="join-port">Public audio port</label>
+      <input type="number" id="join-port" min="1" max="65535" class="num" title="UDP port musicians must use: the one your internet box forwards to this server (NAT), when it is not the server's own port">
+      <button id="join-port-save">Save</button>
+      <button id="join-port-auto" title="Back to the server's own audio port">Automatic</button>
+      <span class="hint" id="join-port-hint"></span>
+    </div>
+    <div class="sub" style="margin:18px 0 6px">Client already on this computer?</div>
+    <div class="row-gap">
+      <button id="join-launch" class="primary" title="Opens the EpicJam client with this server and your user name filled in: type your password, then Connect">Open EpicJam</button>
+      <span class="hint">Works once the client has been started at least once on this computer (Windows, Linux). Your browser asks before opening it.</span>
+    </div>
   </section>
 </div>
 
 <script src="/assets/index.js"></script>
 <script src="/assets/chat.js"></script>
+<script src="/assets/layout.js"></script>
 </body>
 </html>
