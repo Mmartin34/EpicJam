@@ -1,6 +1,7 @@
 //! Tuner window: note to reach, needle, and the head of the instrument with its
 //! strings. Only shows the pitch published by the tuner's thread (`crate::tuner`).
 
+use super::mixer_strip::{strip_button, STRIP_TRACK};
 use super::tuner_head::{Head, HeadKind, HeadState};
 use super::*;
 use nmp_core::tuner::{note_name, read_pitch, TunerMode};
@@ -117,7 +118,7 @@ impl ClientApp {
     }
 
     /// Instrument of a mixer strip, or of a track without the mixer.
-    fn input_instrument(&self, input: usize) -> Instrument {
+    pub(super) fn input_instrument(&self, input: usize) -> Instrument {
         let keys: &[String] = if self.mixer_strip_count() > 0 {
             &self.settings.strip_instruments
         } else {

@@ -1,0 +1,10 @@
+[package]
+name = "nmp-icon"
+description = "EpicJam icons drawn in code: window icon and Windows executable resources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# PNG compression of the large icon image (pure Rust).
+miniz_oxide = "0.8"

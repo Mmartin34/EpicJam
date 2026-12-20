@@ -788,13 +788,16 @@ fn split_tracks_get_their_own_pan_and_mute() {
 
     let frames = bob_hears.lock().unwrap();
     let muted_at = muted_at.unwrap();
-    let close = |v: f32, want: f32| (v - want).abs() < 0.02;
+    // Median level of each channel: a stall of a shared CI runner (seen on macOS) makes
+    // packets miss their playout tick, and those frames are concealed (faded, silent).
+    // A wrong placement or a mute not applied moves every frame, so the median still
+    // catches it, while up to half the frames may be concealed.
     let mostly = |set: &[&Levels], want: [f32; 2]| {
-        let ok = set
-            .iter()
-            .filter(|(_, [l, r])| close(*l, want[0]) && close(*r, want[1]))
-            .count();
-        ok * 10 >= set.len() * 9 // a few concealed frames are tolerated
+        (0..2).all(|ch| {
+            let mut v: Vec<f32> = set.iter().map(|(_, l)| l[ch]).collect();
+            v.sort_by(f32::total_cmp);
+            (v[v.len() / 2] - want[ch]).abs() < 0.02
+        })
     };
     // Before the mute (steady state): voice on the left, guitar on the right.
     let before: Vec<_> = frames

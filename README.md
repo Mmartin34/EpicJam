@@ -23,10 +23,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/client.png" alt="EpicJam desktop client connected with two separate tracks: per-track gain sliders mirrored by the console's GAIN knobs, track and headphones meters, stereo return mix, local click ahead of time, the soundcheck result card, round trip, jitter buffer, device block, dropouts, and a latency diagnosis splitting the delay stage by stage" width="100%">
+  <img src="docs/images/client.png" alt="EpicJam desktop client, Mixer view: eight strips (instrument picture, mute, tuner, pan, fader, meter, name) above the master gain and the level sent to the band, with the round trip, jitter buffer, device block and dropouts in the status bar" width="100%">
 </p>
 
-<p align="center"><i>Top: the web control room: video wall (left), mixer, chat (right). Bottom: the musician's client with its latency diagnosis.</i></p>
+<p align="center"><i>Top: the web control room: video wall (left), mixer, chat (right). Bottom: the musician's client and its input mixer.</i></p>
 
 ---
 
@@ -90,8 +90,8 @@ a server exposed to the internet and handling live audio needs.
   on **Soundcheck** measures every track for 8 s (return mixes muted) and sets every
   GAIN so all musicians arrive at the same level, flagging clipping and too-quiet
   inputs. Gain only: no added latency.
-* **Instrument** per track, chosen in the client (voice, guitars, bass, drums, keys,
-  brass, strings...): shown with a picture on the musician's strip in the console.
+* **Instrument** per track, chosen in the client (voice, guitars, bass, drums or
+  one piece of the kit, keys, brass, strings...): shown with a picture on the musician's strip in the console.
 * Statistical jitter buffers on both sides: an isolated late packet costs one concealed
   frame, not latency; latency trimming after bursts; clock drift between sound cards
   compensated by an inaudible resampling (no periodic skips).
@@ -378,7 +378,7 @@ administration.
 
 **Join the jam.** Shows the server address to enter in the client and the client
 downloads, each with an **id** (first 8 hex digits of its SHA-256): the client shows
-the same id at the top right of its window and with `nmp-client version` when it is
+the same id in its window (**Diagnostics**) and with `nmp-client version` when it is
 exactly that build. After a server update that changes the protocol, an older (or
 newer) client trying to connect is told so ("this server runs a newer EpicJam…:
 download the client again from Join the jam") instead of getting no answer: the
@@ -453,49 +453,69 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
-In the window, enter the server, your user name and password (never saved; the eye
-button shows it while typing), then **Connect**. Main controls: **Instrument** (one
-per track in "2 tracks" mode, shown with a picture on your strip in the console),
-**Input gain** (one per
-track in "2 tracks" mode; it is also your strip's GAIN knob in the console, which an
-admin or a soundcheck may set: the slider follows), **Return mix** (stereo, or mono
-for half the download), local monitor (prefer your interface's
-direct monitoring), **Output** (headphones level), jitter buffer with **Auto** mode
-(it then shows the size it chose; off: a fixed size of your choice),
-test tone, and the audio interface (driver, input, **channels**: Mono, Stereo (any two
-channels as left and right), **2 tracks** (two channels sent as separate tracks,
-each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered
-whatever the number of inputs: mixes up to the first 8 inputs in the client, one
-strip each — instrument picture, fader, input meter, pan or track, mute — and sends the result in
-mono, stereo or 2 tracks, its **Send as** choice; no added latency, no extra upload; the input gain becomes the
-master; folding the card does not stop the mixing), buffer). Every card folds (chevron
-on its title) and moves (drag the dotted grip left of its title: into either of the two
-top columns or the full-width list below); the arrangement is saved with the client's
-settings on that computer, and **Reset layout** (top right, once changed) puts it back.
-Started from **Open EpicJam** in the control room's Join the jam, the window opens with
-the server and user filled in. The version and build id are shown at the top right. **Local click → Ahead of time** (on by default) plays the
+The window has three views. **Setup** holds the session, the audio interface, and what
+you send and hear. **Mixer** can be opened when **Mixer** is chosen under Channels: the
+faders of your inputs. **Diagnostics** shows where the latency comes from. **Connect** is
+at the top right, in every view. The bar at the bottom always shows the round trip,
+jitter buffer, device block and dropouts; a click on it opens Diagnostics.
+
+Every card of Setup and Diagnostics folds (chevron on its title) and moves (drag the
+dotted grip left of its title: into either of the two top columns or the full-width list
+below); the arrangement is saved with the client's settings on that computer, and
+**Reset layout** (under the cards, once changed) puts it back.
+
+**Setup**, *Session*: the server, your user name and password (never saved; the eye
+button shows it while typing). Started from **Open EpicJam** in the control room's Join
+the jam, the window opens with the server and user filled in. **Hear myself through the
+server** (at connection; the S button of your strip switches it live) makes the server
+add your own signal to your mix, after the whole round trip: a test of what the band
+hears, not a monitor to play with (use **Local monitor** or your interface's direct
+monitoring). Once connected, the card shows the data sent and received (MB) and the
+current rates.
+
+*Audio interface* (fixed while connected): driver, input, buffer, and **channels**: Mono,
+Stereo (any two channels as left and right), **2 tracks** (two channels sent as separate
+tracks, each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered
+whatever the number of inputs: mixes up to the first 8 inputs in the client and sends the
+result in mono, stereo or 2 tracks, its **sent as** choice; no added latency, no extra
+upload).
+
+*You send*: **Instrument** (one per track in "2 tracks" mode, shown with a picture on your
+strip in the console; with the mixer it follows from the instruments of its strips: pieces
+of a drum kit show as Drums, a guitar and a voice as Guitar + voice, other mixes as
+Other), **Input gain** (one per track in "2 tracks" mode; it is also your
+strip's GAIN knob in the console, which an admin or a soundcheck may set: the slider
+follows), the level sent, and a test tone.
+
+*You hear*: local monitor (prefer your interface's direct monitoring), **Output**
+(headphones level), **Return mix** (stereo, or mono for half the download), jitter buffer
+with **Auto** mode (it then shows the size it chose; off: a fixed size of your choice) and
+the local click. **Local click** (ahead of time, on by default) plays the
 server's metronome here, early by your latency (sound card, network, server buffer),
 so that what you play reaches the band exactly on the beat; the server then stops
 sending you its click, and the client shows how far ahead it plays (fine tuning in
-ms, usually 0). No added latency. During a soundcheck the client tells you to play
-and then shows the result. **Tune** (once connected; shown for each track, or
-strip of the input mixer, whose **Instrument** is a guitar or a bass) opens a tuner on
+ms, usually 0). No added latency. During a soundcheck the top of the window tells you to
+play and then shows the result. **Tune** (once connected; shown for each track, or
+input of the mixer, whose **Instrument** is a guitar or a bass: in *You send*, with the
+input's number, and on its strip, as a tuning fork when narrow) opens a tuner on
 that input, with the head of that instrument: it lights the string you play and says
 which way to turn the peg. **Auto** finds the string; click a note to tune that string
 only. **Half step down** is for E flat tuning, **Chromatic** takes any note, and a bass
 has **4** or **5 strings**. The band does not hear that input until you close the tuner;
 your other inputs are still sent.
-Tiles show round trip (with the link mode of each direction),
+
+**Mixer**: one strip per input — instrument picture, mute, tuner, pan or track, fader,
+input meter — then the master gain (the input gain of *You send*) and the level sent. A
+taller window gives longer faders. The mix goes on whatever the view shown.
+
+**Diagnostics**: tiles show round trip (with the link mode of each direction),
 jitter buffer, device block and **dropouts of the last 20 s** with a per-second curve
 of the last 2 minutes (a transient problem shows as a burst, not as a total that
-never goes down). The session card shows the data sent and received (MB) and the
-current rates; **Hear myself through the server** (at connection; the S button of
-your strip switches it live) makes the server add your own signal to your mix, after
-the whole round trip: a test of what the band hears, not a monitor to play with (use
-**Local monitor** or your interface's direct monitoring). **Diagnose latency** measures for ~5 s,
+never goes down). **Diagnose latency** measures for ~5 s,
 while you keep playing, and shows how many milliseconds each stage adds (sound card,
 your Ethernet/Wi-Fi link, internet, server link and buffers, both directions) and
-what to fix; the result also appears on the server's web panel.
+what to fix; the result also appears on the server's web panel. The troubleshooting
+report and the version and build id are there too.
 
 Command line:
 
@@ -542,7 +562,7 @@ Without a port, the server's default audio port 7400 is used.
 `%LOCALAPPDATA%\EpicJam\logs` (Windows), `~/.local/state/epicjam/logs` (Linux) or
 `~/Library/Application Support/EpicJam/logs` (macOS), keeping the 5 previous runs; a
 crash (panic, fatal signal, native exception in a driver) is noted in the log. The
-**Create troubleshooting report** button (or `nmp-client report`) saves a ZIP with
+**Create troubleshooting report** button (Diagnostics view, or `nmp-client report`) saves a ZIP with
 the logs, the machine, the audio setup and settings (no password) and the session's
 statistics in your Downloads folder, to send to whoever helps you. After a run that
 did not end normally, the window offers it at the next start. On Linux, a real-time
@@ -585,6 +605,7 @@ cargo test --workspace          # unit tests + end-to-end engine tests over UDP 
 ```
 crates/
   nmp-core/     pure building blocks: protocol, auth, codecs, adaptive link, jitter buffer, diagnosis model, metronome, DSP, resampler
+  nmp-icon/     icons drawn in code: client window, Windows executables of client (violet) and server (green)
   nmp-netprobe/ first-hop (local link) RTT probe, shared by client and server
   nmp-support/  troubleshooting shared by client and server: log files, crash notes, system info, report archive
   nmp-server/   real-time engine, mixer, sequences, recorder, users/TLS, web control room (web/)

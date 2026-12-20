@@ -60,13 +60,14 @@
         pan, mute and its meter, mixed in the client and sent as mono, stereo or 2 tracks. Offered whatever
         the number of inputs; no added latency, no extra upload.</td></tr>
       <tr><th>Instrument</th><td>What you play (one per track in "2 tracks"): shown with a picture on your
-        strip in the console, so the band and the admin see who is who at a glance.</td></tr>
+        strip in the console, so the band and the admin see who is who at a glance. With the input mixer, it
+        follows from the instruments chosen on its strips.</td></tr>
       <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). It is also
         the <b>GAIN</b> knob of your strip in the console: an admin or a soundcheck may set it for you, and
         your slider follows (saved with your settings). Aim for peaks around −12 dB on the "Sent" meter,
         never red.</td></tr>
-      <tr><th>Tune</th><td>Once connected, a tuner for each input whose instrument is a guitar or a bass
-        (with the input mixer: on its strip). <b>Auto</b> finds the string you play; click a note to tune that
+      <tr><th>Tune</th><td>Once connected, in the <b>Setup</b> view, a tuner for each input whose instrument is a guitar or a bass
+        (with the input mixer: one button per input, also on its strip in the <b>Mixer</b> view). <b>Auto</b> finds the string you play; click a note to tune that
         string only. <b>Half step down</b> is for E flat tuning, <b>Chromatic</b> takes any note. The band does
         not hear this input until you close the tuner.</td></tr>
       <tr><th>Return mix</th><td><b>Stereo</b> (~1.6 Mbit/s download) or off: the mono fold-down, half the
@@ -74,7 +75,7 @@
       <tr><th>Jitter buffer</th><td>Absorbs irregular packet arrival. <b>Auto</b> grows it after a dropout
         and shrinks it after 30 s of clean audio. Raise the minimum only if you hear frequent crackles.</td></tr>
       <tr><th>Local click</th><td>See <a href="#local-click">below</a>.</td></tr>
-      <tr><th>Diagnose latency</th><td>Measures for 5 s, while you keep playing, where the milliseconds go;
+      <tr><th>Diagnose latency</th><td>In the <b>Diagnostics</b> view. Measures for 5 s, while you keep playing, where the milliseconds go;
         the result also appears at the bottom of the control room.</td></tr>
     </table>
   </section>
@@ -190,7 +191,8 @@
       <li><b>Download troubleshooting archive</b> (Troubleshooting card, or the <b>Troubleshooting</b>
         button at the top of the control room): a .zip with the server's log
         files, its version and configuration (no password) and the live state, to send to whoever helps
-        you. Musicians make theirs with <b>Create troubleshooting report</b> in their client.</li>
+        you. Musicians make theirs with <b>Create troubleshooting report</b> in their client
+        (<b>Diagnostics</b> view).</li>
       <li><b>Stop the server</b> (Server card): stops the audio and this control room for everyone. A
         recording in progress is finished first. It does not start again by itself:</li>
     </ul>

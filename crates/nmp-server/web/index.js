@@ -39,7 +39,7 @@ const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
 // Pictures: an emoji when Unicode has one (no image file to serve, renders in every
 // browser), otherwise a small inline SVG. Unicode has a single guitar (🎸, kept for the
 // electric guitar): the acoustic guitar and the bass are SVGs, drawn upright then tilted
-// like the emoji. Only the SVGs listed in SVG_ICONS are ever inserted as markup.
+// like the emoji; so are the pieces of a drum kit, which have no emoji. Only the SVGs listed in SVG_ICONS are ever inserted as markup.
 // The native client shows the same pictures (crates/nmp-client/src/instrument_pictures.rs): keep in sync.
 const ICON_ACOUSTIC_GUITAR = `<svg viewBox="3 3 26 26" aria-hidden="true">
   <g transform="rotate(45 16 16)">
@@ -67,10 +67,40 @@ const ICON_BASS = `<svg viewBox="3 3 26 26" aria-hidden="true">
     <path d="M15.5 -1v27M16.5 -1v27" stroke="#e8e8e8" stroke-width=".3"/>
   </g>
 </svg>`;
+// Pieces of a drum kit with a microphone each.
+const ICON_KICK_DRUM = `<svg viewBox="3 3 26 26" fill="none" aria-hidden="true">
+  <path d="M8 24l-3 4M24 24l3 4" stroke="#8b93a1" stroke-width="1.8"/>
+  <circle cx="16" cy="16" r="11.5" fill="#c43c3c" stroke="#7c1f1f"/>
+  <circle cx="16" cy="16" r="9" fill="#f1ece0" stroke="#c9ced6" stroke-width="1.2"/>
+  <circle cx="19.5" cy="19.5" r="2.7" fill="#22262e"/>
+</svg>`;
+const ICON_SNARE_DRUM = `<svg viewBox="3 3 26 26" fill="none" aria-hidden="true">
+  <path d="M4 14v8c0 2.6 5.4 4.7 12 4.7S28 24.6 28 22v-8z" fill="#c43c3c" stroke="#7c1f1f"/>
+  <path d="M8 17.5v7M16 19v7.5M24 17.5v7" stroke="#c9ced6" stroke-width="1.6"/>
+  <ellipse cx="16" cy="14" rx="12" ry="4.7" fill="#f1ece0" stroke="#c9ced6" stroke-width="1.4"/>
+  <path d="M5 4.5l13 9.3M27 4.5l-13 9.3" stroke="#e0a45e" stroke-width="1.9" stroke-linecap="round"/>
+</svg>`;
+const ICON_TOMS = `<svg viewBox="3 3 26 26" fill="none" aria-hidden="true">
+  <path d="M3.5 10v10c0 1.9 2.7 3.4 6 3.4s6-1.5 6-3.4V10z" fill="#c43c3c" stroke="#7c1f1f"/>
+  <path d="M16.5 12v11c0 1.9 2.7 3.4 6 3.4s6-1.5 6-3.4V12z" fill="#c43c3c" stroke="#7c1f1f"/>
+  <ellipse cx="9.5" cy="10" rx="6" ry="2.9" fill="#f1ece0" stroke="#c9ced6" stroke-width="1.2"/>
+  <ellipse cx="22.5" cy="12" rx="6" ry="2.9" fill="#f1ece0" stroke="#c9ced6" stroke-width="1.2"/>
+</svg>`;
+const ICON_OVERHEADS = `<svg viewBox="3 3 26 26" fill="none" aria-hidden="true">
+  <path d="M16 17v11M16 24l-5 4M16 24l5 4" stroke="#8b93a1" stroke-width="1.6" stroke-linecap="round"/>
+  <g transform="rotate(-10 16 17)">
+    <ellipse cx="16" cy="17" rx="12.5" ry="3.2" fill="#f2c14e" stroke="#a87a1c"/>
+    <ellipse cx="16" cy="15.6" rx="3.6" ry="1.9" fill="#f8dc8c" stroke="#a87a1c" stroke-width=".7"/>
+  </g>
+  <rect x="13.7" y="3.5" width="4.6" height="7.5" rx="2.3" fill="#c9ced6" stroke="#5b6270"/>
+  <path d="M14 7h4" stroke="#5b6270"/>
+</svg>`;
 // The markup this page itself defines, and nothing else: a picture is inserted as SVG
 // only if it is one of these exact constants, never because its text looks like SVG
 // (a value from a client, e.g. `<svg onload=…>`, then stays plain text).
-const SVG_ICONS = new Set([ICON_ACOUSTIC_GUITAR, ICON_BASS]);
+const SVG_ICONS = new Set([
+  ICON_ACOUSTIC_GUITAR, ICON_BASS, ICON_KICK_DRUM, ICON_SNARE_DRUM, ICON_TOMS, ICON_OVERHEADS,
+]);
 const INSTRUMENTS = {
   voice: ['🎤', 'Voice'],
   'electric-guitar': ['🎸', 'Electric guitar'],
@@ -78,6 +108,10 @@ const INSTRUMENTS = {
   bass: [ICON_BASS, 'Bass'],
   'guitar-voice': ['🎸🎤', 'Guitar + voice'],
   drums: ['🥁', 'Drums'],
+  'kick-drum': [ICON_KICK_DRUM, 'Kick drum'],
+  'snare-drum': [ICON_SNARE_DRUM, 'Snare drum'],
+  toms: [ICON_TOMS, 'Toms'],
+  overheads: [ICON_OVERHEADS, 'Overheads'],
   percussion: ['🥁', 'Percussion'],
   piano: ['🎹', 'Piano'],
   keyboard: ['🎛️', 'Keyboard / synth'],
