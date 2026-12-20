@@ -244,15 +244,18 @@ fn pulse_reaches_other_musician_but_not_sender() {
         })
         .unwrap();
 
-    // Stream ~0.5 s at the real frame rate; Alice sends one DC pulse at frame 100.
-    const PULSE_FRAME: u32 = 100;
+    // Stream ~0.5 s at the real frame rate; Alice sends a DC pulse from frame 100.
+    // Several frames long: a stall of a shared CI runner can make one packet miss its
+    // playout tick, and the jitter buffer then drops it (by design); the next ones are
+    // still heard, at most a few frames later, well within the latency bound below.
+    const PULSE_FRAMES: std::ops::Range<u32> = 100..108;
     let silence = vec![0.0f32; FRAME_SIZE];
     let pulse = vec![0.5f32; FRAME_SIZE];
     let start = Instant::now();
     let mut pulse_sent_at = None;
     for seq in 0..200u32 {
-        if seq == PULSE_FRAME {
-            pulse_sent_at = Some(Instant::now());
+        if PULSE_FRAMES.contains(&seq) {
+            pulse_sent_at.get_or_insert_with(Instant::now);
             alice.send(seq, &pulse);
         } else {
             alice.send(seq, &silence);
