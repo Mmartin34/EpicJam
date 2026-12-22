@@ -1,100 +1,47 @@
-//! The musician's guitar and bass cabinet files (IR): a folder of WAV files, chosen by name in the
-//! Effects view. Files are read here, on the UI thread, and handed ready-made to the
-//! audio callback (`AudioControls::set_cabinet`).
+//! The musician's guitar and bass cabinet files (IR), chosen by name in the Effects view.
+//! They are read here, on the UI thread, and handed ready-made to the audio callback
+//! (`AudioControls::set_cabinet`).
 
+use super::files::Shelf;
 use nmp_core::cabinet::{self, MAX_FILE_BYTES};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Most files listed: the menu is not a file manager.
-const MAX_LISTED: usize = 200;
-const README: &str = "Put your cabinet files here.txt";
-
-pub(super) fn folder() -> PathBuf {
-    crate::support::app_dir().join("cabinets")
-}
-
-/// Names of the WAV files in `folder`, sorted; empty when it does not exist.
-pub(super) fn list(folder: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| is_wav(&entry.path()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .take(MAX_LISTED)
-        .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names
-}
-
-pub(super) fn is_wav(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-}
+pub(super) const SHELF: Shelf = Shelf {
+    folder: "cabinets",
+    extension: "wav",
+    max_bytes: MAX_FILE_BYTES,
+    notes: &[(
+        "Put your cabinet files here.txt",
+        "Guitar and bass cabinet responses (IR): WAV files, 16, 24 or 32 bits, any rate.\r\n\
+         They then appear in EpicJam: Effects, electric guitar or bass, Cabinet.\r\n",
+    )],
+};
 
 /// Response of the file `name` of `folder`; none for the built-in speaker (empty name).
 pub(super) fn load(folder: &Path, name: &str) -> Result<Vec<f32>, String> {
     if name.is_empty() {
         return Ok(Vec::new());
     }
-    // From the settings file: a name, never a path to somewhere else.
-    if Path::new(name).file_name() != Some(name.as_ref()) {
-        return Err(format!("{name}: not a file name"));
-    }
-    read(&folder.join(name))
-}
-
-fn read(path: &Path) -> Result<Vec<f32>, String> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let failed = |e: std::io::Error| format!("{name}: {e}");
-    if std::fs::metadata(path).map_err(failed)?.len() > MAX_FILE_BYTES {
-        return Err(format!("{name}: too large for a cabinet file"));
-    }
-    let bytes = std::fs::read(path).map_err(failed)?;
+    let bytes = SHELF.read(folder, name)?;
     cabinet::from_wav(&bytes).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Copies a file dropped on the window into `folder`; returns its name there. A file that
-/// cannot be used is refused, and one already there is never replaced by another one.
+/// Copies a file dropped on the window into `folder`, if it can be used.
 pub(super) fn import(folder: &Path, source: &Path) -> Result<String, String> {
-    read(source)?;
-    let name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("this file name cannot be used")?;
-    let failed = |e: std::io::Error| format!("{name}: {e}");
-    std::fs::create_dir_all(folder).map_err(failed)?;
-    let target = folder.join(name);
-    if target.exists() {
-        let same = std::fs::read(&target).ok() == std::fs::read(source).ok();
-        return if same {
-            Ok(name.to_owned())
-        } else {
-            Err(format!("another {name} is already in the folder"))
-        };
-    }
-    std::fs::copy(source, &target).map_err(failed)?;
-    Ok(name.to_owned())
-}
-
-/// Opens the folder in the file manager.
-pub(super) fn open_folder() {
-    let folder = folder();
-    let readme = folder.join(README);
-    let text =
-        "Guitar and bass cabinet responses (IR): WAV files, 16, 24 or 32 bits, any rate.\r\n\
-                They then appear in EpicJam: Effects, electric guitar or bass, Cabinet.\r\n";
-    let ready = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&readme, text));
-    if let Err(e) = ready {
-        tracing::warn!("cannot create the cabinet folder: {e}");
-        return;
-    }
-    crate::support::reveal(&readme);
+    let check = |bytes: &[u8]| match cabinet::from_wav(bytes) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    };
+    SHELF.import(folder, source, check)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list(folder: &Path) -> Vec<String> {
+        SHELF.list(folder)
+    }
 
     fn wav(samples: &[i16]) -> Vec<u8> {
         let mut out = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();

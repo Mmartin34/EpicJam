@@ -42,10 +42,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tuner_panel::OpenTuner;
 
+mod amps;
 mod cabinets;
+mod credits;
 mod effects;
+mod files;
 #[cfg(test)]
 mod fit_tests;
+mod included_amps;
 mod layout;
 mod levels;
 mod mixer_strip;
@@ -150,6 +154,11 @@ struct Settings {
     strip_cabinets: [String; MIXER_STRIPS],
     track_bass_cabinets: [String; 2],
     strip_bass_cabinets: [String; MIXER_STRIPS],
+    /// The same for their captured amps (`amps`); empty: the built-in amp.
+    track_amps: [String; 2],
+    strip_amps: [String; MIXER_STRIPS],
+    track_bass_amps: [String; 2],
+    strip_bass_amps: [String; MIXER_STRIPS],
     /// Sounds saved by the musician (`sounds`).
     saved_sounds: Vec<SavedSound>,
     /// Device buffer in frames, 0 = driver default.
@@ -231,6 +240,10 @@ impl Default for Settings {
             strip_cabinets: Default::default(),
             track_bass_cabinets: Default::default(),
             strip_bass_cabinets: Default::default(),
+            track_amps: Default::default(),
+            strip_amps: Default::default(),
+            track_bass_amps: Default::default(),
+            strip_bass_amps: Default::default(),
             saved_sounds: Vec::new(),
             buffer: 128,
             jitter_frames: 2,
@@ -309,9 +322,11 @@ pub struct ClientApp {
     /// Cabinet files handed to the audio callback, and why the last one could not be.
     cabinets_sent: [Option<String>; MIXER_STRIPS],
     cabinet_error: Option<String>,
+    amps: amps::Amps,
     /// Saved sound chosen last: the name proposed by "Save as…".
     last_sound: String,
     sound_dialog: Option<SoundDialog>,
+    credits_open: bool,
     state: State,
     error: Option<String>,
     input_meter: f32,
@@ -462,8 +477,10 @@ impl ClientApp {
             effects_input: 0,
             cabinets_sent: Default::default(),
             cabinet_error: None,
+            amps: Default::default(),
             last_sound: String::new(),
             sound_dialog: None,
+            credits_open: false,
             state: State::Idle,
             error: None,
             input_meter: 0.0,
@@ -782,9 +799,7 @@ impl ClientApp {
             }
         }
         // Mixer levels and effects are applied live: a few atomic stores per redraw.
-        self.controls.set_input_mix(&self.input_mix());
-        self.controls.set_input_effects(&self.input_effects());
-        self.send_cabinets();
+        self.send_effects();
         // Without a reverb or echoes to play, the monitor must not go silent.
         let reverb_only = self.settings.monitor_reverb_only && self.tails_in_use();
         self.controls.set_monitor_reverb_only(reverb_only);
@@ -1030,19 +1045,20 @@ impl ClientApp {
 
     /// Last line of a view with cards.
     fn footer(&mut self, ui: &mut Ui, text: &str) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(text).color(DIM).size(12.0));
-            if self.settings.layout == CardLayout::default() {
-                return;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
+        let line = vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+            self.credits_button(ui);
+            if self.settings.layout != CardLayout::default()
+                && ui
                     .small_button("Reset layout")
                     .on_hover_text("Put every card back in its place and unfold them all.")
                     .clicked()
-                {
-                    self.settings.layout = CardLayout::default();
-                }
+            {
+                self.settings.layout = CardLayout::default();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let text = RichText::new(text).color(DIM).size(12.0);
+                ui.add(egui::Label::new(text).truncate());
             });
         });
     }
@@ -1980,6 +1996,7 @@ impl ClientApp {
                         View::Diagnostics => self.diagnostics_view(ui),
                     });
                 self.show_sound_dialog(ui.ctx());
+                self.show_credits(ui.ctx());
                 view.content_size.y - height
             })
             .inner

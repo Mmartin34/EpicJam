@@ -530,7 +530,7 @@ For an electric guitar plugged straight into the interface (instrument input):
 
 - **Noise gate**: silence between the notes. Raise the threshold until the noise stops.
 - **Gain**: pushes the amp harder; **Compress** evens out the notes, for clean sounds.
-- **Amp**: **Clean**, **Crunch** (British rock amp) or **Lead**.
+- **Amp**: **Clean**, **Crunch** (British rock amp) or **Lead**, or a **captured amp**, below.
 - **Cabinet**: the sound of a guitar speaker. Keep it on with the amp; leave both off if
   your own amplifier or pedalboard already does it. To use your own cabinet responses (IR,
   WAV files), drop them on the window or put them in the folder that the menu opens.
@@ -544,16 +544,30 @@ For a bass plugged straight into the interface (instrument input):
 - **Noise gate**, **Compressor** and **EQ** as above, the EQ tuned for a bass.
 - **Octaver**: adds the note one octave below. One note at a time, no chords.
 - **Auto-wah**: a filter that opens with each note, for funk. **Sense** sets how easily.
-- **Amp**: distorts what is above the lows, which go around it and keep their weight.
+- **Amp**: distorts what is above the lows, which go around it and keep their weight. Or a
+  **captured amp**.
 - **Cabinet**: a bass speaker, or your own files, as for a guitar.
 
+**Captured amps** are real amps and pedals learned by a small neural network: the `.nam` files
+of [Neural Amp Modeler](https://www.neuralampmodeler.com/). The client includes 18 of them, from
+a clean Fender to a bass rig: nothing to download. Many others are free, for example on
+[TONE3000](https://www.tone3000.com): drop one on the window, or put it in the folder that the
+menu of the Amp card opens. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
+come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
+speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
+always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
+adds no latency, but takes some processor time, shown when hovering the menu; one that is too
+heavy for your computer is refused, and so is one that was itself recorded late, by more than 1 ms. Playing them relies on
+[nam-rs](https://github.com/OpenSauce/nam-rs) (MIT).
+
 The menu at the top holds the sounds. **Save as…** keeps all the settings of the input's
-effects under a name (with the cabinet file of a guitar or bass); choose it again later to get them
+effects under a name (with the cabinet file and the captured amp of a guitar or bass); choose it again later to get them
 back, or save under the same name to replace it. Each instrument has its own list. There
 are also ready-made sounds to start from: **Clean**, **Funk** (snappy, for sixteenth notes),
 **Crunch**, **Punk rock** (tight, bright power chords) and **Lead** for an electric guitar;
 **Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock** and **Punk rock** for a bass. They replace the settings of its effects, except
-its cabinet file.
+its cabinet file, and use the included captured amps. If your interface does not run at 48 kHz,
+they change to settings made for the built-in amp, and the client says so.
 
 The band hears them, and so do you in your local monitor. The sound itself is not delayed by
 any of them: only the echoes and the reverb come after it. With direct monitoring you hear
@@ -675,4 +689,8 @@ buffering, copying or a hop on the audio path must justify it.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), except the captured amps included in the client
+([crates/nmp-client/amps](crates/nmp-client/amps/CREDITS.txt)), which keep the licence of their
+authors: GNU GPL v3 for most of them, MIT for the two of RiffSmith. The client shows these
+credits and licences (**Credits and licences**, at the bottom of Setup), and the packages have
+them in `nmp-client-credits.txt`: give that file along with the client.

@@ -155,7 +155,10 @@ RUN --mount=type=bind,from=ca,source=/ca/bundle.pem,target=/tmp/ca.pem \
     https_proxy="${https_proxy:-${http_proxy:-}}" \
     cargo build --release --locked -p nmp-client \
     && mkdir /out \
-    && strip -o "/out/nmp-client-linux-$(uname -m)" target/release/nmp-client
+    && strip -o "/out/nmp-client-linux-$(uname -m)" target/release/nmp-client \
+    # Licences of the captured amps inside the client (see scripts/package-client.sh).
+    && cd crates/nmp-client/amps \
+    && cat CREDITS.txt MIT-RiffSmith.txt GPL-3.0.txt > /out/nmp-client-credits.txt
 
 # `docker build --target linux-client-export --output dist/clients .`
 FROM scratch AS linux-client-export

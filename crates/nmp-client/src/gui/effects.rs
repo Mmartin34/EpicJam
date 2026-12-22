@@ -3,11 +3,11 @@
 //!
 //! Which effects an input has depends on its instrument ([`effects_for`]). To add one: a
 //! variant of [`Effect`], its settings and sound in `nmp_core::effects`, and its card in
-//! `effect_card`. An effect must not delay the sound: no lookahead, no block processing.
+//! `effect_card`. An effect must not delay the sound: no lookahead, no waiting for a block.
 
 use super::palette::*;
 use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{cabinets, toggle, ClientApp, View, GAP};
+use super::{amps, cabinets, included_amps, toggle, ClientApp, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
 use crate::instrument_pictures as pictures;
 use eframe::egui::{
@@ -202,7 +202,7 @@ impl ClientApp {
 
     /// Input whose effects go to slot `slot` of the audio callback: strips of the mixer,
     /// else the two channels sent, which are a single source in mono and stereo.
-    fn input_of_slot(&self, slot: usize) -> Option<usize> {
+    pub(super) fn input_of_slot(&self, slot: usize) -> Option<usize> {
         let count = self.effect_inputs();
         let second = slot == 1 && self.mixer_strip_count() == 0;
         (slot < count || second).then(|| slot.min(count - 1))
@@ -229,7 +229,7 @@ impl ClientApp {
             if self.cabinets_sent[slot].as_ref() == Some(&name) {
                 continue;
             }
-            let ir = cabinets::load(&cabinets::folder(), &name).unwrap_or_else(|e| {
+            let ir = cabinets::load(&cabinets::SHELF.folder(), &name).unwrap_or_else(|e| {
                 tracing::warn!("cabinet file: {e}");
                 self.cabinet_error = Some(format!("Built-in cabinet used instead. {e}"));
                 Vec::new()
@@ -252,18 +252,22 @@ impl ClientApp {
         self.cabinet_error = None;
     }
 
-    /// A cabinet file dropped on the window goes to the guitar or bass that is shown.
-    fn take_dropped_cabinet(&mut self, ui: &Ui) {
+    /// A cabinet or a captured amp dropped on the window goes to the guitar or bass that is
+    /// shown.
+    fn take_dropped_files(&mut self, ui: &Ui) {
         let input = self.effects_input;
         if !self.has_cabinet(input) {
             return;
         }
         let dropped = ui.input(|i| i.raw.dropped_files.clone());
-        let files = dropped.iter().map(|f| f.path().to_path_buf());
-        let Some(file) = files.into_iter().find(|f| cabinets::is_wav(f)) else {
+        let files: Vec<_> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
+        if let Some(file) = files.iter().find(|f| amps::SHELF.takes(f)) {
+            self.drop_amp(input, file);
+        }
+        let Some(file) = files.iter().find(|f| cabinets::SHELF.takes(f)) else {
             return;
         };
-        match cabinets::import(&cabinets::folder(), &file) {
+        match cabinets::import(&cabinets::SHELF.folder(), file) {
             Ok(name) => {
                 *self.cabinet_mut(input) = name;
                 self.effects_mut(input).0.cabinet.on = true;
@@ -271,6 +275,20 @@ impl ClientApp {
             }
             Err(e) => self.cabinet_error = Some(e),
         }
+    }
+
+    /// Hands the levels, effects, cabinets and amps of the inputs to the audio callback.
+    pub(super) fn send_effects(&mut self) {
+        // Reading and measuring an amp takes a while, during which nothing changes: the amp
+        // still playing must not be heard with the settings of the next one.
+        let mut amps = self.read_amps();
+        if self.fit_ready_made() {
+            amps.extend(self.read_amps());
+        }
+        self.send_cabinets();
+        self.controls.set_amps(amps);
+        self.controls.set_input_mix(&self.input_mix());
+        self.controls.set_input_effects(&self.input_effects());
     }
 
     /// What the audio callback applies to each input it reads.
@@ -281,6 +299,7 @@ impl ClientApp {
             if let Some(input) = self.input_of_slot(i) {
                 *slot = self.effects_of(input).0;
                 slot.delay.time_ms = slot.delay.effective_ms(beat);
+                slot.cabinet.on |= slot.drive.on && self.needs_cabinet(input);
             }
         }
         out
@@ -333,7 +352,7 @@ impl ClientApp {
         let count = self.effect_inputs();
         // An input can go away: another interface, or other channels.
         self.effects_input = self.effects_input.min(count - 1);
-        self.take_dropped_cabinet(ui);
+        self.take_dropped_files(ui);
         let width = ui.available_width();
         let list = 2.0 * EDGE + TITLE_H + count as f32 * INPUT_H;
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -468,9 +487,13 @@ impl ClientApp {
         }
         let tip = area.with_min_y(area.bottom() - TIP_H + GAP);
         let mut tip_ui = ui.new_child(egui::UiBuilder::new().max_rect(tip));
-        let (text, color) = match &self.cabinet_error {
-            Some(e) if self.has_cabinet(input) => (e.as_str(), WARN),
-            _ => self.effects_tip(),
+        let mut problem = None;
+        if self.has_cabinet(input) {
+            problem = self.cabinet_error.clone().or(self.amp_warning(input));
+        }
+        let (text, color) = match &problem {
+            Some(e) => (e.as_str(), WARN),
+            None => self.effects_tip(),
         };
         tip_ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
     }
@@ -480,6 +503,10 @@ impl ClientApp {
         let source = self.source(input);
         let mut cabinet_file = self.cabinet_mut(input).clone();
         let mut cabinet_chosen = false;
+        let amp = self.amp_mut(input).clone();
+        let mut amp_chosen = None;
+        let amp_load = self.amps.get(&amp).map(|f| f.load);
+        let amp_folder = self.amps.folder();
         let (settings, reverb) = self.effects_mut(input);
         let live = !settings.bypass;
         let name = effect.name();
@@ -524,15 +551,14 @@ impl ClientApp {
                 let drive = &mut settings.drive;
                 let channel = &mut drive.channel;
                 let menu = |ui: &mut Ui| {
-                    if source == Source::Bass {
-                        note("The lows keep their weight.")(ui);
-                    } else {
-                        channel_menu(ui, id, channel);
-                    }
+                    amp_chosen = amp_menu(ui, id, channel, source, &amp_folder, (&amp, amp_load));
                 };
                 effect_frame(ui, rect, name, live, &mut drive.on, menu, |ui, row| {
                     let default = Drive::default();
-                    let about = if source == Source::Bass {
+                    let about = if !amp.is_empty() {
+                        "How hard the amp is played: 50 % as it was captured, less for a cleaner \
+                         sound, more for a dirtier one. The loudness stays about the same."
+                    } else if source == Source::Bass {
                         "How much the amp distorts. The lows go around it, clean."
                     } else {
                         "How much the amp distorts. Less than one thinks for power chords: \
@@ -722,6 +748,9 @@ impl ClientApp {
                 );
             }
         }
+        if let Some(name) = amp_chosen {
+            self.choose_amp(input, name);
+        }
         if cabinet_chosen {
             *self.cabinet_mut(input) = cabinet_file;
             self.reload_cabinet(input);
@@ -797,27 +826,94 @@ fn card_menu(
     egui::ComboBox::from_id_salt(id.with("menu"))
         .width(ui.available_width())
         .truncate()
+        // Room for a folder full of files.
+        .height(400.0)
         .selected_text(text.size(11.5))
         .show_ui(ui, items)
         .response
 }
 
-fn channel_menu(ui: &mut Ui, id: egui::Id, channel: &mut AmpChannel) {
+/// The built-in amp, with its channels for a guitar, and the captured ones, included or in `folder`.
+/// `captured`: name of the current one, empty for the built-in amp, and `load` its share of a
+/// processor core.
+/// Returns the one that was chosen, the same or another.
+fn amp_menu(
+    ui: &mut Ui,
+    id: egui::Id,
+    channel: &mut AmpChannel,
+    source: Source,
+    folder: &std::path::Path,
+    (captured, load): (&str, Option<f32>),
+) -> Option<String> {
     let name = |c: AmpChannel| match c {
         AmpChannel::Clean => "Clean",
         AmpChannel::Crunch => "Crunch",
         AmpChannel::Lead => "Lead",
     };
-    let text = RichText::new(name(*channel)).color(FG);
-    card_menu(ui, id, text, |ui| {
-        for c in AmpChannel::ALL {
-            ui.selectable_value(channel, c, name(c));
+    let bass = source == Source::Bass;
+    let built_in = captured.is_empty();
+    let shown = match (built_in, bass) {
+        (false, _) => amps::title(captured),
+        (true, true) => "Built-in bass amp",
+        (true, false) => name(*channel),
+    };
+    let text = RichText::new(shown).color(FG);
+    let mut chosen = None;
+    let menu = card_menu(ui, id, text, |ui| {
+        if bass {
+            if ui.selectable_label(built_in, "Built-in bass amp").clicked() {
+                chosen = Some(String::new());
+            }
+        } else {
+            for c in AmpChannel::ALL {
+                let selected = built_in && *channel == c;
+                if ui.selectable_label(selected, name(c)).clicked() {
+                    *channel = c;
+                    // Only another channel: the cabinet stays as it is.
+                    chosen = (!built_in).then(String::new);
+                }
+            }
         }
-    })
-    .on_hover_text(
-        "Clean: hardly distorts.\nCrunch: British rock amp, for power chords.\n\
-         Lead: high gain, for solos.",
-    );
+        ui.separator();
+        for file in amps::list(folder) {
+            let label = ui.selectable_label(file == captured, amps::title(&file));
+            if label.clicked() {
+                chosen = Some(file);
+            }
+        }
+        if ui.button("Open the folder…").clicked() {
+            amps::SHELF.open();
+        }
+    });
+    menu.on_hover_ui(|ui| {
+        if !built_in {
+            // The card is too narrow for most names.
+            ui.strong(amps::title(captured));
+            if let Some(amp) = included_amps::find(captured) {
+                ui.label(format!(
+                    "Included with EpicJam, captured by {}.",
+                    amp.author
+                ));
+            }
+        }
+        ui.label(if bass {
+            "The built-in amp keeps the lows clean."
+        } else {
+            "Clean: hardly distorts.\nCrunch: British rock amp, for power chords.\n\
+             Lead: high gain, for solos."
+        });
+        ui.label(
+            "Captured amps (Neural Amp Modeler, .nam files): drop them on this window or put \
+             them in the folder. Many are free, for example on tone3000.com.",
+        );
+        if let Some(load) = load {
+            let percent = (load * 100.0).max(1.0);
+            ui.label(format!(
+                "This one takes {percent:.0} % of a processor core."
+            ));
+        }
+    });
+    chosen
 }
 
 /// `file`: name in the musician's folder, empty for the built-in speaker. `true` when one
@@ -837,12 +933,12 @@ fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) ->
     let text = RichText::new(shown).color(FG);
     card_menu(ui, id, text, |ui| {
         chosen |= (ui.selectable_value(file, String::new(), built_in)).clicked();
-        for name in cabinets::list(&cabinets::folder()) {
+        for name in cabinets::SHELF.list(&cabinets::SHELF.folder()) {
             chosen |= (ui.selectable_value(file, name.clone(), name)).clicked();
         }
         ui.separator();
         if ui.button("Open the folder…").clicked() {
-            cabinets::open_folder();
+            cabinets::SHELF.open();
         }
     })
     .on_hover_text(

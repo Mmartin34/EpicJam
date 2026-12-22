@@ -2,3 +2,5 @@
 Dockerfile text eol=lf
 *.sh text eol=lf
 packaging/linux/* text eol=lf
+# Captured amps: kept byte for byte.
+*.nam -text -diff

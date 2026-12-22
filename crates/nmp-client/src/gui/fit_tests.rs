@@ -456,6 +456,17 @@ fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
 }
 
 #[test]
+fn the_longest_message_about_an_amp_fits() {
+    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    app.settings.instruments[0] = "electric-guitar".into();
+    let text = "Built-in amp used instead: this one was captured at 48 kHz and your interface \
+                runs at 44.1 kHz. Change it in the interface's control panel. Then choose this \
+                sound again.";
+    app.set_amp_notice(0, text.into());
+    assert_fits(&mut app, WINDOW, "amp message");
+}
+
+#[test]
 fn a_guitar_and_a_bass_have_their_own_cabinet_file() {
     for mixer in [false, true] {
         let mut app = app(View::Effects, 2, InputMode::Mono, mixer);
@@ -538,6 +549,10 @@ fn the_effects_fit_in_every_view() {
                 let long = "British 4x12 V30 SM57 cap edge 2 inches.wav";
                 app.settings.track_cabinets.fill(long.into());
                 app.settings.strip_cabinets.fill(long.into());
+                let long = "Marshall Super Lead 1968 bright channel cranked.nam";
+                app.settings.track_amps.fill(long.into());
+                app.settings.strip_amps.fill(long.into());
+                app.settings.track_bass_amps.fill(long.into());
                 for s in &mut app.settings.mixer_strips {
                     s.voice_reverb = reverb;
                     s.voice_effects = effects;

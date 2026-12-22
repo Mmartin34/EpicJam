@@ -451,6 +451,31 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   over ~5 ms and a new delay time crossfades. Measured per 64 samples at ~3.5 µs
   with every voice effect on, ~13 µs with every guitar effect and a cabinet file, ~20 µs with every bass effect (more
   with a long cabinet file). With everything off the input is sent bit-exact.
+* **Captured amps (client only).** A `.nam` file (Neural Amp Modeler: a small neural network
+  that learned a real amp) can take the place of the built-in amp of a guitar or bass
+  (`captured_amp.rs`, inference by the `nam-rs` crate; files in `gui/amps.rs`,
+  those inside the executable in `gui/included_amps.rs`, read from memory and never written to
+  disk). The network is
+  causal, so there is no lookahead. It runs on the samples the device has just delivered, at
+  most 64 at a time, which is many times cheaper than one by one and **waits for nothing**:
+  `InputChain` is cut in two around the amp (`before_amp`, `after_amp`), the first half and the
+  network run for those samples, then everything goes on sample by sample. The result does not
+  depend on the device's buffer, and a change of the input is heard at that very sample (both
+  tested). What it costs is computing time in the callback, before the packets leave: see the
+  load that the menu shows. The file is parsed, checked and measured on the UI thread: load
+  (refused above half a core), delay recorded in the file itself (rare; refused above 1 ms, as
+  nothing can remove it), loudness at three positions of the drive knob, so that turning it
+  changes the sound more than the level, and output at rest. The callback takes a new amp by
+  swapping two pointers under a `try_lock`, after a fade of ~5 ms, and leaves the old one there
+  for the UI thread to free: it neither allocates nor frees (tested with a counting allocator).
+  Each audio stream builds its own amps from the files kept in `AudioControls`. No resampling:
+  it would add delay on both sides, so a capture made at another rate than the device's is not
+  played, the built-in amp is, and the GUI says why. In that case the cabinet comes back if the
+  capture had its own (`ClientApp::needs_cabinet`), and a ready-made sound changes to its
+  built-in version (`fit_ready_made`), as settings made for one amp are wrong for another. A
+  file is measured once, then remembered, even refused, and a step of the measure gives up after
+  half a second: the window waits meanwhile. New amps are read before any setting is sent, so
+  that the old amp is never heard with the settings of the next one.
 * **Input reverb (client only).** After the effects above. The
   input callback computes six signals instead of two (`audio::Bus`): the two sent
   channels, their echoes, and what feeds the reverb of each one (voice and echoes, after the strip's fader and mute, times

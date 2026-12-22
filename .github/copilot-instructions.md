@@ -82,7 +82,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `DiagRequest` are padded for that).
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
   trait), `audio` (cpal streams, input mixer of up to 8 inputs mixed in the input
-  callback, `AudioControls` atomics shared with the UI), `session`
+  callback, `AudioControls` atomics shared with the UI), `captured_amp` (Neural Amp Modeler
+  `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
+  delivered, never waits for a block; built and freed on the UI thread only), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
@@ -94,7 +96,7 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   The GUI has four views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
   Mixer (`gui/mixer_view`, strips in `gui/mixer_strip`; only open while the input mixer is
   chosen in Setup), Effects (`gui/effects`: effects of each input by instrument, never one that
-  delays the sound; cabinet files in `gui/cabinets`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
+  delays the sound; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: any new one needs a licence that allows it and a line in `CREDITS.txt`, which `gui/credits` shows), both kept by `gui/files`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
   scrolling (`gui/fit_tests`).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card

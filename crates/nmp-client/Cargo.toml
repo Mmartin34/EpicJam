@@ -19,6 +19,8 @@ rtrb = "0.4"
 ctrlc = "3"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 getrandom = "0.4"
+# Captured amps (Neural Amp Modeler files): pure Rust, no allocation nor lock while playing.
+nam-rs = "0.5.1"
 thread-priority = "3.1.1"
 socket2 = "0.6.5"
 # Instrument pictures in the GUI (UI only, never on the audio path): SVG icons through

@@ -136,6 +136,8 @@ mod tests {
         );
         assert_eq!(p("nmp-client-windows"), None);
         assert_eq!(p("README.md"), None);
+        // Licences of what the clients contain, next to them.
+        assert_eq!(p("nmp-client-credits.txt"), None);
     }
 
     #[test]

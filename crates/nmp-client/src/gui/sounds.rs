@@ -6,7 +6,7 @@ use super::palette::*;
 use super::{card_frame, ClientApp};
 use crate::audio::ReverbSend;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use nmp_core::effects::{InputEffects, ReadyMade, Source};
+use nmp_core::effects::{Eq, InputEffects, ReadyMade, Source};
 use nmp_core::instrument::Instrument;
 
 const MAX_NAME: usize = 32;
@@ -23,6 +23,8 @@ pub(super) struct SavedSound {
     reverb: ReverbSend,
     /// Cabinet file; empty: the built-in speaker.
     cabinet: String,
+    /// Captured amp; empty: the built-in one.
+    amp: String,
 }
 
 impl SavedSound {
@@ -34,6 +36,7 @@ impl SavedSound {
     fn sounds_like(&self, other: &Self) -> bool {
         (self.effects, self.reverb) == (other.effects, other.reverb)
             && self.cabinet == other.cabinet
+            && self.amp == other.amp
     }
 }
 
@@ -54,7 +57,7 @@ pub(super) enum SoundDialog {
 /// What was chosen in the menu.
 enum Choice {
     ReadyMade(ReadyMade),
-    Saved(SavedSound),
+    Saved(Box<SavedSound>),
     SaveAs,
     Delete(String),
 }
@@ -65,6 +68,102 @@ fn ready_made(sound: ReadyMade) -> (InputEffects, ReverbSend) {
     let on = amount > 0.0;
     let amount = if on { amount } else { default.amount };
     (effects, ReverbSend { on, amount })
+}
+
+/// The same sound with a real amp, one of those included with EpicJam (`included_amps`): its
+/// name, and the effects around it. Set by measuring them next to the built-in version, for
+/// the same loudness and about the same balance of lows, mids and highs.
+fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
+    // (file, drive, tone, level, EQ), the rest staying as it is.
+    let (file, amount, tone, level_db, eq) = match sound {
+        ReadyMade::Clean => ("1 Clean - Magnatone Super 59.nam", 0.45, 0.42, -0.5, None),
+        ReadyMade::Funk => (
+            "1 Clean - Fender Twin.nam",
+            0.4,
+            0.35,
+            -3.0,
+            Some([0.0, 2.0, -2.0]),
+        ),
+        ReadyMade::Crunch => (
+            "3 Crunch - Marshall JCM2000.nam",
+            0.4,
+            0.35,
+            0.0,
+            Some([2.0, 1.0, -1.0]),
+        ),
+        ReadyMade::PunkRock => (
+            "4 Rock - Splawn Pro Mod.nam",
+            0.45,
+            0.35,
+            0.5,
+            Some([3.0, 4.0, -1.0]),
+        ),
+        ReadyMade::Lead => (
+            "4 Rock - Marshall JCM2000 lead.nam",
+            0.55,
+            0.38,
+            1.0,
+            Some([0.0, 1.5, -1.0]),
+        ),
+        ReadyMade::BassClean => (
+            "6 Bass - RiffSmith clean.nam",
+            0.1,
+            0.3,
+            -7.0,
+            Some([0.0, 5.0, -3.0]),
+        ),
+        // An old valve amp, pushed: hardly any distortion, but not none.
+        ReadyMade::BassSixties => ("1 Clean - Magnatone Super 59.nam", 0.9, 0.2, -4.0, None),
+        ReadyMade::BassFunk => (
+            "1 Clean - Magnatone Super 59.nam",
+            0.5,
+            0.35,
+            -11.0,
+            Some([5.0, -3.0, 6.0]),
+        ),
+        ReadyMade::BassRock => (
+            "6 Bass - RiffSmith driven.nam",
+            0.35,
+            0.35,
+            -0.5,
+            Some([-2.0, 9.0, -3.0]),
+        ),
+        // No more hiss behind the notes than the built-in version.
+        ReadyMade::BassPunk => (
+            "3 Crunch - Marshall JCM2000.nam",
+            0.55,
+            0.35,
+            1.0,
+            Some([5.0, 5.0, -4.0]),
+        ),
+    };
+    let mut effects = sound.settings().0;
+    let drive = &mut effects.drive;
+    drive.on = true;
+    (drive.amount, drive.tone, drive.level_db) = (amount, tone, level_db);
+    if let Some([low_db, mid_db, high_db]) = eq {
+        effects.eq = Eq {
+            on: true,
+            low_db,
+            mid_db,
+            high_db,
+        };
+    }
+    match sound {
+        ReadyMade::Funk => effects.cabinet.bright = 0.5,
+        // Captured with its speaker, and the amp already evens out the notes.
+        ReadyMade::BassClean => {
+            effects.cabinet.on = false;
+            effects.compressor.amount = 0.3;
+            effects.compressor.level_db = 0.0;
+        }
+        // The level comes after the amp, not before it.
+        ReadyMade::BassSixties => effects.compressor.level_db = 1.0,
+        ReadyMade::BassRock => effects.cabinet.on = false,
+        ReadyMade::BassPunk => effects.compressor.amount = 0.25,
+        _ => {}
+    }
+    (file, effects)
 }
 
 /// Name as it is saved: one line, not too long.
@@ -94,10 +193,10 @@ impl ClientApp {
     /// The current sound of an input, without a name.
     fn sound_of(&mut self, input: usize) -> SavedSound {
         let instrument = self.input_instrument(input).key().to_owned();
-        let cabinet = if self.has_cabinet(input) {
-            self.cabinet_mut(input).clone()
+        let (cabinet, amp) = if self.has_cabinet(input) {
+            (self.cabinet_mut(input).clone(), self.amp_mut(input).clone())
         } else {
-            String::new()
+            Default::default()
         };
         let (effects, reverb) = self.effects_mut(input);
         let mut effects = *effects;
@@ -109,6 +208,7 @@ impl ClientApp {
             effects,
             reverb: *reverb,
             cabinet,
+            amp,
         }
     }
 
@@ -122,8 +222,62 @@ impl ClientApp {
         if self.has_cabinet(input) {
             *self.cabinet_mut(input) = sound.cabinet;
             self.reload_cabinet(input);
+            self.set_amp(input, sound.amp);
         }
         self.last_sound = sound.name;
+    }
+
+    /// With the real amp it was set for; see [`Self::fit_ready_made`] when it cannot play.
+    fn load_ready_made(&mut self, input: usize, sound: ReadyMade) {
+        let (amp, effects) = with_captured_amp(sound);
+        self.set_sound(input, effects, ready_made(sound).1);
+        self.set_amp(input, amp.to_owned());
+        self.last_sound.clear();
+    }
+
+    /// The ready-made sounds whose real amp cannot play here become their built-in version:
+    /// the settings made for one amp are wrong for another. Checked at every redraw: the rate
+    /// of the interface is only known once it is opened. `true` if there were some.
+    pub(super) fn fit_ready_made(&mut self) -> bool {
+        let mut changed = false;
+        for input in 0..self.effect_inputs() {
+            if !self.has_cabinet(input) || self.amp(input).is_empty() {
+                continue;
+            }
+            let Some(mut problem) = self.amp_problem(input) else {
+                continue;
+            };
+            if self.amps.get(self.amp(input)).is_some() {
+                // Only the rate is wrong.
+                problem += " Then choose this sound again.";
+            }
+            let Some(sound) = self.ready_made_of(input) else {
+                continue;
+            };
+            let bypass = self.effects_mut(input).0.bypass;
+            let (effects, reverb) = ready_made(sound);
+            self.set_sound(input, InputEffects { bypass, ..effects }, reverb);
+            self.set_amp(input, String::new());
+            self.set_amp_notice(input, problem);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The ready-made sound of an input, if it is exactly one, with either amp.
+    fn ready_made_of(&mut self, input: usize) -> Option<ReadyMade> {
+        let now = self.sound_of(input);
+        let same = |s: &ReadyMade| {
+            let (built_in, reverb) = ready_made(*s);
+            let same_amp = if now.amp.is_empty() {
+                now.effects == built_in
+            } else {
+                with_captured_amp(*s) == (&now.amp, now.effects)
+            };
+            same_amp && now.reverb == reverb
+        };
+        let mut known = ready_made_for(&now.instrument).iter().copied();
+        known.find(same)
     }
 
     /// Adds a sound, or replaces the one of the same name.
@@ -150,9 +304,7 @@ impl ClientApp {
         if let Some(sound) = last.or_else(|| saved.next()) {
             return Some(sound.name.clone());
         }
-        let mut known = ready_made_for(&now.instrument).iter();
-        let same = |s: &&ReadyMade| ready_made(**s) == (now.effects, now.reverb);
-        known.find(same).map(|s| s.name().to_owned())
+        self.ready_made_of(input).map(|s| s.name().to_owned())
     }
 
     pub(super) fn sounds_menu(&mut self, ui: &mut Ui, input: usize) {
@@ -197,7 +349,7 @@ impl ClientApp {
                             let shown = current.as_deref() == Some(&sound.name);
                             let label = egui::Button::selectable(shown, &sound.name).truncate();
                             if ui.add(label).clicked() {
-                                choice = Some(Choice::Saved(sound.clone()));
+                                choice = Some(Choice::Saved(Box::new(sound.clone())));
                             }
                         });
                     });
@@ -209,12 +361,8 @@ impl ClientApp {
                  current settings. \"Save as…\" keeps yours under a name.",
             );
         match choice {
-            Some(Choice::ReadyMade(sound)) => {
-                let (effects, reverb) = ready_made(sound);
-                self.set_sound(input, effects, reverb);
-                self.last_sound.clear();
-            }
-            Some(Choice::Saved(sound)) => self.load_sound(input, sound),
+            Some(Choice::ReadyMade(sound)) => self.load_ready_made(input, sound),
+            Some(Choice::Saved(sound)) => self.load_sound(input, *sound),
             Some(Choice::SaveAs) => {
                 let mut sound = self.sound_of(input);
                 // Back to a sound to improve it: its name is proposed.
@@ -330,7 +478,7 @@ fn dialog_buttons(ui: &mut Ui, action: &str, ready: bool, color: egui::Color32) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Settings, View};
     use super::*;
 
@@ -358,6 +506,8 @@ mod tests {
         app.set_sound(0, effects, reverb);
         assert_eq!(app.sound_name(0), None, "changed: no longer that one");
         *app.cabinet_mut(0) = "mine.wav".into();
+        *app.amp_mut(0) = "plexi.nam".into();
+        assert_eq!(app.sound_name(0), None);
         save(&mut app, "American Idiot");
         assert_eq!(app.sound_name(0).as_deref(), Some("American Idiot"));
         // Comparing with the plain sound does not make it another one.
@@ -367,10 +517,14 @@ mod tests {
         let (clean, reverb) = ready_made(ReadyMade::Clean);
         app.set_sound(0, clean, reverb);
         app.cabinet_mut(0).clear();
+        assert_eq!(app.sound_name(0), None, "not with a captured amp");
+        app.amp_mut(0).clear();
+        assert_eq!(app.sound_name(0).as_deref(), Some("Clean"));
         let sound = app.settings.saved_sounds[0].clone();
         app.load_sound(0, sound);
         assert_eq!(app.effects_mut(0).0.drive.amount, 0.42);
         assert_eq!(app.cabinet_mut(0), "mine.wav");
+        assert_eq!(app.amp_mut(0), "plexi.nam");
     }
 
     #[test]
@@ -426,6 +580,50 @@ mod tests {
     }
 
     #[test]
+    fn ready_made_sounds_use_the_included_amps() {
+        // No file of the musician's: only what is in the executable.
+        let mut app = app();
+        let guitar = ReadyMade::of(Source::Guitar).iter();
+        for &sound in guitar.chain(ReadyMade::of(Source::Bass)) {
+            let bass = ReadyMade::of(Source::Bass).contains(&sound);
+            let instrument = if bass { "bass" } else { "electric-guitar" };
+            app.settings.instruments[0] = instrument.into();
+            let (file, effects) = with_captured_amp(sound);
+            // One speaker: the one of the capture, or the cabinet.
+            let speaker = file.starts_with("6 Bass - RiffSmith");
+            assert!(effects.drive.on, "{sound:?}");
+            assert_eq!(effects.cabinet.on, !speaker, "{sound:?}");
+            app.load_ready_made(0, sound);
+            app.send_effects();
+            assert_eq!(app.amp_mut(0), file);
+            assert!(app.amps.get(file).is_some(), "{file} is not played");
+            assert_eq!(app.effects_mut(0).0.drive, effects.drive);
+            assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
+            // An interface at another rate, known only once it is opened, cannot play it.
+            for choose_again in [false, true] {
+                app.controls.set_input_rate(44_100);
+                if choose_again {
+                    app.load_ready_made(0, sound);
+                }
+                app.effects_mut(0).0.bypass = true;
+                app.send_effects();
+                assert_eq!(app.amp(0), "");
+                assert!(app.effects_mut(0).0.bypass, "still comparing");
+                app.effects_mut(0).0.bypass = false;
+                assert_eq!(*app.effects_mut(0).0, ready_made(sound).0);
+                assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
+                assert!(app.amp_warning(0).unwrap().contains("44.1 kHz"));
+                app.send_effects();
+                assert!(app.amp_warning(0).is_some(), "still said");
+            }
+            app.controls.set_input_rate(48_000);
+            app.load_ready_made(0, sound);
+            app.send_effects();
+            assert_eq!((app.amp(0), app.amp_warning(0)), (file, None));
+        }
+    }
+
+    #[test]
     fn names_are_cleaned() {
         assert_eq!(clean_name("  My\nsound "), "Mysound");
         assert_eq!(clean_name(&"é".repeat(80)).chars().count(), MAX_NAME);
@@ -436,7 +634,7 @@ mod tests {
     }
 
     /// Draws the page a few times, clicking on the text `click` if there is one.
-    fn draw(app: &mut ClientApp, ctx: &egui::Context, click: Option<&str>) {
+    pub(in super::super) fn draw(app: &mut ClientApp, ctx: &egui::Context, click: Option<&str>) {
         let size = super::super::WINDOW;
         let mut frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput {

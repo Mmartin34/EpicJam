@@ -357,7 +357,8 @@ impl ReadyMade {
         match self {
             Self::BassSixties => {
                 e.compressor.amount = 0.6;
-                e.compressor.level_db = 1.0;
+                // Without treble, it sounds softer than it measures.
+                e.compressor.level_db = 4.5;
                 // No amp: even at its lowest, it brings the strings of soft notes forward.
                 e.cabinet.bright = 0.0;
                 e.eq = Eq {
@@ -1194,6 +1195,60 @@ impl Amp {
         let y = self.tone.process(self.body.process(y - self.offset));
         self.level * (self.clean + self.trim * y)
     }
+
+    /// Forgets what it played, keeps its settings.
+    fn clear(&mut self) {
+        for x in [
+            &mut self.clean,
+            &mut self.last,
+            &mut self.couple,
+            &mut self.smooth,
+            &mut self.offset,
+        ] {
+            *x = 0.0;
+        }
+        for filter in [
+            &mut self.tight,
+            &mut self.push,
+            &mut self.top,
+            &mut self.body,
+            &mut self.tone,
+        ] {
+            filter.z = [0.0; 2];
+        }
+    }
+}
+
+/// What follows a captured amp, whose sound is computed by the caller
+/// ([`InputChain::after_amp`]): the tone and level knobs of the amp it stands for.
+#[derive(Debug, Clone, Copy, Default)]
+struct Captured {
+    /// 0: the built-in amp is heard, 1: the captured one.
+    share: f32,
+    /// Offset that a capture can leave.
+    offset: f32,
+    offset_share: f32,
+    tone: Biquad,
+    level: f32,
+}
+
+impl Captured {
+    fn design(&mut self, tone: f32, level_db: f32, rate: f32) {
+        self.offset_share = share(1.0 / (std::f32::consts::TAU * 5.0), rate);
+        self.tone.shelf(1_900.0, rate, 16.0 * (tone - 0.5), -1.0);
+        self.level = 10f32.powf(level_db / 20.0);
+    }
+
+    fn clear(&mut self) {
+        self.offset = 0.0;
+        self.tone.z = [0.0; 2];
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        self.offset = settle(self.offset + self.offset_share * (x - self.offset));
+        self.level * self.tone.process(x - self.offset)
+    }
 }
 
 /// Longest cabinet response kept: 21 ms at 48 kHz, 2048 samples at 96 kHz. A speaker heard
@@ -1516,6 +1571,8 @@ pub struct InputChain {
     compressor: (Switch, Squeeze),
     boost: (Switch, Pedal),
     drive: (Switch, Amp),
+    captured: Captured,
+    drive_amount: f32,
     cabinet: (Switch, Speaker),
     eq: (Switch, [Biquad; 3]),
     chorus: (Switch, Double),
@@ -1535,6 +1592,8 @@ impl InputChain {
             compressor: Default::default(),
             boost: Default::default(),
             drive: Default::default(),
+            captured: Captured::default(),
+            drive_amount: 0.0,
             cabinet: (Switch::default(), Speaker::new()),
             eq: Default::default(),
             chorus: (Switch::default(), Double::new(rate as f32)),
@@ -1593,7 +1652,9 @@ impl InputChain {
         } else {
             AmpChannel::from_param(channel).voicing()
         };
-        (self.drive.1).design(voicing, unit(drive_amount), unit(tone), level_db, rate);
+        self.drive_amount = unit(drive_amount);
+        (self.drive.1).design(voicing, self.drive_amount, unit(tone), level_db, rate);
+        self.captured.design(unit(tone), level_db, rate);
         self.cabinet.1.design(source, unit(bright), rate);
         self.octave.1.design(unit(sub), unit(dry), rate);
         self.wah.1.design(unit(sense), unit(peak), rate);
@@ -1662,17 +1723,67 @@ impl InputChain {
         Self::frame([left, right], x, gain)
     }
 
-    /// One sample of each channel of a source. What follows the level of the notes follows
-    /// the loudest channel, the same for all: each on its own, the sound would move from
-    /// side to side.
+    /// The amp is heard, or fading out: with a captured one, its sound is needed.
+    pub fn amp_on(&self) -> bool {
+        self.drive.0.active()
+    }
+
+    /// Its drive knob, 0..=1.
+    pub fn drive_amount(&self) -> f32 {
+        self.drive_amount
+    }
+
+    /// First half of [`Self::process`]: what goes into the amp. For an amp computed by the
+    /// caller, a block at a time; [`Self::after_amp`] then takes each of these samples.
+    #[inline]
+    pub fn before_amp(&mut self, x: f32, gain: f32) -> f32 {
+        let [x] = Self::head(&mut [self], [x], gain);
+        x
+    }
+
+    /// Second half: `x` is what [`Self::before_amp`] returned, `captured` what the amp of
+    /// the caller made of it; `None`: the built-in amp. A captured amp must have been
+    /// turned down to silence before it goes away: only its return is faded here.
+    #[inline]
+    pub fn after_amp(&mut self, x: f32, captured: Option<f32>) -> (f32, f32) {
+        let [out] = Self::tail(&mut [self], [x], [captured]);
+        out
+    }
+
+    /// [`Self::before_amp`] of the two sides of a stereo source.
+    #[inline]
+    pub fn before_amp_pair(left: &mut Self, right: &mut Self, x: [f32; 2], gain: f32) -> [f32; 2] {
+        Self::head(&mut [left, right], x, gain)
+    }
+
+    /// [`Self::after_amp`] of the two sides of a stereo source.
+    #[inline]
+    pub fn after_amp_pair(
+        left: &mut Self,
+        right: &mut Self,
+        x: [f32; 2],
+        captured: [Option<f32>; 2],
+    ) -> [(f32, f32); 2] {
+        Self::tail(&mut [left, right], x, captured)
+    }
+
     #[inline]
     fn frame<const N: usize>(
         mut chains: [&mut Self; N],
-        mut x: [f32; N],
+        x: [f32; N],
         gain: f32,
     ) -> [(f32, f32); N] {
+        let x = Self::head(&mut chains, x, gain);
+        Self::tail(&mut chains, x, [None; N])
+    }
+
+    /// One sample of each channel of a source, up to the amp. What follows the level of the
+    /// notes follows the loudest channel, the same for all: each on its own, the sound
+    /// would move from side to side.
+    #[inline]
+    fn head<const N: usize>(chains: &mut [&mut Self; N], mut x: [f32; N], gain: f32) -> [f32; N] {
         if !chains.iter().any(|c| c.active()) {
-            return x.map(|x| (x, 0.0));
+            return x;
         }
         // A NaN from a driver would stay in the filters for ever.
         for x in &mut x {
@@ -1708,12 +1819,27 @@ impl InputChain {
             *x = switch.apply(*x, |x| squeeze.process(x, key, gain));
         }
         let key = loudest(&x);
-        let mut out = [(0.0, 0.0); N];
-        for ((c, x), out) in chains.iter_mut().zip(x).zip(&mut out) {
+        for (c, x) in chains.iter_mut().zip(&mut x) {
             let (switch, boost) = &mut c.boost;
-            let x = switch.apply(x, |x| boost.process(x, key));
-            let (switch, amp) = &mut c.drive;
-            let x = switch.apply(x, |x| amp.process(x));
+            *x = switch.apply(*x, |x| boost.process(x, key));
+        }
+        x
+    }
+
+    /// From the amp to the end.
+    #[inline]
+    fn tail<const N: usize>(
+        chains: &mut [&mut Self; N],
+        x: [f32; N],
+        captured: [Option<f32>; N],
+    ) -> [(f32, f32); N] {
+        if !chains.iter().any(|c| c.active()) {
+            return x.map(|x| (x, 0.0));
+        }
+        let mut out = [(0.0, 0.0); N];
+        let inputs = x.into_iter().zip(captured);
+        for ((c, (x, captured)), out) in chains.iter_mut().zip(inputs).zip(&mut out) {
+            let x = c.amp(x, captured);
             let (switch, speaker) = &mut c.cabinet;
             let x = switch.apply(x, |x| speaker.process(x));
             let (switch, bands) = &mut c.eq;
@@ -1723,6 +1849,35 @@ impl InputChain {
             *out = (x, c.echo.process(x, c.echo_time));
         }
         out
+    }
+
+    /// The built-in amp or the captured one, with a short fade between them.
+    #[inline]
+    fn amp(&mut self, x: f32, captured: Option<f32>) -> f32 {
+        let (switch, amp) = &mut self.drive;
+        let after = &mut self.captured;
+        let wanted = if captured.is_some() { 1.0 } else { 0.0 };
+        // Not heard yet: the right one from the start.
+        if switch.wet == 0.0 && after.share != wanted {
+            after.share = wanted;
+            after.clear();
+            amp.clear();
+        }
+        switch.apply(x, |x| {
+            if after.share == 1.0 && wanted == 0.0 {
+                amp.clear();
+            } else if after.share == 0.0 && wanted == 1.0 {
+                after.clear();
+            }
+            after.share = towards(after.share, wanted);
+            let share = after.share;
+            let built_in = if share < 1.0 { amp.process(x) } else { 0.0 };
+            if share == 0.0 {
+                return built_in;
+            }
+            let captured = after.process(captured.unwrap_or(0.0));
+            built_in + share * (captured - built_in)
+        })
     }
 }
 
@@ -2461,6 +2616,54 @@ mod tests {
     }
 
     /// A stereo source stays where it is, whatever its level.
+    /// Cut in two around the amp, the chain is the same one.
+    #[test]
+    fn the_two_halves_make_the_whole() {
+        let mut whole = chain(|s| {
+            guitar(s);
+            all_on(s);
+        });
+        let mut halves = whole.clone();
+        for i in 0..20_000 {
+            let x = bass_note(110.0, i);
+            let fed = halves.before_amp(x, 1.0);
+            assert_eq!(whole.process(x, 1.0), halves.after_amp(fed, None));
+        }
+    }
+
+    /// A captured amp takes the place of the built-in one, and only of it.
+    #[test]
+    fn a_captured_amp_replaces_the_built_in_one_without_a_click() {
+        let mut c = chain(|s| {
+            s.source = Source::Guitar;
+            s.drive.on = true;
+        });
+        // A "capture" that only halves the sound, with an offset.
+        let mut run = |captured: bool, from: usize| -> Vec<f32> {
+            (from..from + RATE / 2)
+                .map(|i| {
+                    let x = 0.2 * (std::f32::consts::TAU * 200.0 * i as f32 / RATE as f32).sin();
+                    let fed = c.before_amp(x, 1.0);
+                    // The caller turns it down before taking it away.
+                    let level = ((from + RATE / 2 - i) as f32 / 256.0).min(1.0);
+                    c.after_amp(fed, captured.then_some(level * (0.5 * fed + 0.1)))
+                        .0
+                })
+                .collect()
+        };
+        let built_in = run(false, 0);
+        let captured = run(true, RATE / 2);
+        let back = run(false, RATE);
+        let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, y| m.max(y.abs()));
+        let end = &captured[RATE / 4..RATE / 2 - 256];
+        assert!((peak(end) - 0.1).abs() < 0.003, "{}", peak(end));
+        assert!((peak(&back[RATE / 4..]) - peak(&built_in[RATE / 4..])).abs() < 0.01);
+        let step = |y: &[f32]| (y.windows(2)).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        let usual = step(&built_in[RATE / 4..]).max(step(end));
+        let all: Vec<f32> = [built_in, captured, back].concat();
+        assert!(step(&all[1000..]) < 1.5 * usual, "{}", step(&all[1000..]));
+    }
+
     #[test]
     fn stereo_does_not_move() {
         type Edit = fn(&mut InputEffects);
