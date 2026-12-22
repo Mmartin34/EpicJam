@@ -568,8 +568,8 @@ The menu at the top holds the sounds. **Save as…** keeps all the settings of t
 effects under a name (with the cabinet file and the captured amp of a guitar or bass); choose it again later to get them
 back, or save under the same name to replace it. Each instrument has its own list. There
 are also ready-made sounds to start from: **Clean**, **Funk** (snappy, for sixteenth notes),
-**Crunch**, **Punk rock** (tight, bright power chords) and **Lead** for an electric guitar;
-**Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock** and **Punk rock** for a bass. They replace the settings of its effects, except
+**Crunch**, **Punk rock** (tight, bright power chords), **Metal** (much gain, heavy palm mutes) and **Lead** for an electric guitar;
+**Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock**, **Punk rock** and **Metal** (growling, full lows) for a bass. They replace the settings of its effects, except
 its cabinet file, and use captured amps, most of which are to download first (above). Without them,
 or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the
 client says so. After the download, the ready-made sounds in use change to the real amps by

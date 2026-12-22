@@ -289,6 +289,8 @@ pub enum ReadyMade {
     Crunch,
     /// Tight and bright power chords, dry: "American Idiot" and the like.
     PunkRock,
+    /// Much gain, but tight: heavy palm mutes, dry.
+    Metal,
     Lead,
     BassClean,
     /// Round and warm, hardly any treble: flat strings, as on the records of the Beatles.
@@ -298,6 +300,8 @@ pub enum ReadyMade {
     BassRock,
     /// Played with a pick, bright and growling, under such power chords.
     BassPunk,
+    /// Growling and heavy: distorted above, its lows whole, under a wall of guitars.
+    BassMetal,
 }
 
 impl ReadyMade {
@@ -310,6 +314,7 @@ impl ReadyMade {
                 Self::Funk,
                 Self::Crunch,
                 Self::PunkRock,
+                Self::Metal,
                 Self::Lead,
             ],
             Source::Bass => &[
@@ -318,6 +323,7 @@ impl ReadyMade {
                 Self::BassFunk,
                 Self::BassRock,
                 Self::BassPunk,
+                Self::BassMetal,
             ],
         }
     }
@@ -328,6 +334,7 @@ impl ReadyMade {
             Self::Funk | Self::BassFunk => "Funk",
             Self::Crunch => "Crunch",
             Self::PunkRock | Self::BassPunk => "Punk rock",
+            Self::Metal | Self::BassMetal => "Metal",
             Self::Lead => "Lead",
             Self::BassSixties => "Sixties",
             Self::BassRock => "Rock",
@@ -341,7 +348,8 @@ impl ReadyMade {
             | Self::BassSixties
             | Self::BassFunk
             | Self::BassRock
-            | Self::BassPunk => (self.bass(), 0.0),
+            | Self::BassPunk
+            | Self::BassMetal => (self.bass(), 0.0),
             _ => self.guitar(),
         }
     }
@@ -351,7 +359,7 @@ impl ReadyMade {
         e.compressor.on = true;
         e.cabinet.on = true;
         // The drive brings up the noise of the pickups with the notes, by 20 dB and more.
-        e.drive.on = matches!(self, Self::BassRock | Self::BassPunk);
+        e.drive.on = matches!(self, Self::BassRock | Self::BassPunk | Self::BassMetal);
         e.gate.on = e.drive.on || self == Self::BassFunk;
         e.gate.threshold_db = -55.0;
         match self {
@@ -398,6 +406,18 @@ impl ReadyMade {
                     high_db: 1.0,
                 };
             }
+            Self::BassMetal => {
+                e.compressor.amount = 0.35;
+                e.drive.amount = 0.5;
+                e.drive.level_db = -2.0;
+                e.eq = Eq {
+                    on: true,
+                    // Not more: it would hold back the lowest notes.
+                    low_db: 2.0,
+                    mid_db: 0.0,
+                    high_db: 0.0,
+                };
+            }
             _ => e.compressor.level_db = 2.0,
         }
         e
@@ -413,6 +433,7 @@ impl ReadyMade {
             Self::Crunch => (AmpChannel::Crunch, 0.3, 0.5),
             Self::PunkRock => (AmpChannel::Crunch, 0.55, 0.6),
             Self::Funk => (AmpChannel::Clean, 0.25, 0.7),
+            Self::Metal => (AmpChannel::Lead, 0.5, 0.6),
             _ => (AmpChannel::Lead, 0.5, 0.5),
         };
         // About as loud as each other.
@@ -420,6 +441,7 @@ impl ReadyMade {
             Self::Clean => 3.0,
             Self::Funk => 8.0,
             Self::Crunch => 5.0,
+            Self::Metal => -1.0,
             _ => 0.0,
         };
         e.drive.channel = channel;
@@ -459,6 +481,18 @@ impl ReadyMade {
                 e.eq.on = true;
                 e.eq.low_db = 3.0;
                 e.eq.mid_db = 2.0;
+                (e, 0.0)
+            }
+            Self::Metal => {
+                // So much gain brings the noise up too: closed sooner between the chords.
+                e.gate.threshold_db = -50.0;
+                e.eq = Eq {
+                    on: true,
+                    low_db: 5.0,
+                    // Not the usual cut: it would hold back the notes just under it.
+                    mid_db: 2.0,
+                    high_db: 1.0,
+                };
                 (e, 0.0)
             }
             _ => {

@@ -100,6 +100,15 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
             -1.0,
             Some([3.0, 0.0, 2.0]),
         ),
+        // It has gain to spare: the least of it already sustains, and keeps the strokes apart.
+        ReadyMade::Metal => (
+            "5 Metal - Peavey 5150.nam",
+            0.1,
+            0.35,
+            4.0,
+            // Heavy, but not more: the more lows, the later the body of the low E.
+            Some([6.0, 1.0, 1.0]),
+        ),
         ReadyMade::Lead => (
             "4 Rock - Marshall JCM2000 lead.nam",
             0.55,
@@ -130,6 +139,14 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
             -0.5,
             Some([-2.0, 9.0, -3.0]),
         ),
+        // The same rig as for rock, pushed until it growls, with its lows forward.
+        ReadyMade::BassMetal => (
+            "6 Bass - RiffSmith driven.nam",
+            0.6,
+            0.42,
+            6.0,
+            Some([2.0, 5.0, 0.0]),
+        ),
         // No more hiss behind the notes than the built-in version.
         ReadyMade::BassPunk => (
             "3 Crunch - Marshall JCM2000.nam",
@@ -155,6 +172,7 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
         ReadyMade::Funk => effects.cabinet.bright = 0.5,
         // More open than the built-in version: with the same balance it sounded muffled.
         ReadyMade::PunkRock => effects.cabinet.bright = 0.6,
+        ReadyMade::Metal => effects.cabinet.bright = 0.5,
         // Captured with its speaker, and the amp already evens out the notes.
         ReadyMade::BassClean => {
             effects.cabinet.on = false;
@@ -164,6 +182,10 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
         // The level comes after the amp, not before it.
         ReadyMade::BassSixties => effects.compressor.level_db = 1.0,
         ReadyMade::BassRock => effects.cabinet.on = false,
+        ReadyMade::BassMetal => {
+            effects.cabinet.on = false;
+            effects.compressor.amount = 0.25;
+        }
         ReadyMade::BassPunk => effects.compressor.amount = 0.25,
         _ => {}
     }
@@ -610,9 +632,12 @@ pub(super) mod tests {
         for (key, names) in [
             (
                 "electric-guitar",
-                &["Clean", "Funk", "Crunch", "Punk rock", "Lead"][..],
+                &["Clean", "Funk", "Crunch", "Punk rock", "Metal", "Lead"][..],
             ),
-            ("bass", &["Clean", "Sixties", "Funk", "Rock", "Punk rock"]),
+            (
+                "bass",
+                &["Clean", "Sixties", "Funk", "Rock", "Punk rock", "Metal"],
+            ),
             ("voice", &[]),
         ] {
             app.settings.instruments[0] = key.into();
@@ -629,7 +654,7 @@ pub(super) mod tests {
         app.settings.instruments[0] = "electric-guitar".into();
         assert_eq!(app.sound_name(0).as_deref(), Some("Lead"));
         app.settings.instruments[0] = "bass".into();
-        assert_eq!(app.sound_name(0).as_deref(), Some("Punk rock"));
+        assert_eq!(app.sound_name(0).as_deref(), Some("Metal"));
     }
 
     #[test]
