@@ -1,9 +1,9 @@
 //! Captured amps (`.nam` files of Neural Amp Modeler) of the guitars and basses: those
-//! included with EpicJam, the musician's files, and which one each input plays. They are read, measured and built here,
-//! on the UI thread; the audio callback only takes them (`AudioControls::set_amp`).
+//! included with EpicJam, the musician's files (downloaded ones are among them), and which one
+//! each input plays. They are read, measured and built here, on the UI thread; the audio callback only takes them (`AudioControls::set_amp`).
 
 use super::files::Shelf;
-use super::included_amps;
+use super::{included_amps, online_amps};
 use super::{ClientApp, InputMode, MIXER_STRIPS};
 use crate::captured_amp::{AmpFile, MAX_FILE_BYTES};
 use nmp_core::effects::{Drive, Source};
@@ -21,9 +21,10 @@ pub(super) const SHELF: Shelf = Shelf {
             "Captured amps and pedals: .nam files of Neural Amp Modeler. Many are free to \
              download, for example on tone3000.com.\r\n\
              They then appear in EpicJam: Effects, electric guitar or bass, Amp.\r\n\
-             EpicJam already includes some, which are not in this folder.\r\n",
+             EpicJam includes two, which are not in this folder, and can download others \
+             here: same menu.\r\n",
         ),
-        ("Credits of the included amps.txt", included_amps::CREDITS),
+        ("Credits of the captured amps.txt", included_amps::CREDITS),
     ],
 };
 
@@ -73,11 +74,22 @@ fn names_cabinet(name: &str) -> bool {
     })
 }
 
+/// Not there, but the client can download it.
+fn missing(folder: &Path, name: &str) -> bool {
+    online_amps::find(name).is_some() && !folder.join(name).exists()
+}
+
 fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, String> {
     // The musician's own file first, if both have the same name.
     let bytes = match (SHELF.read(folder, name), included_amps::find(name)) {
         (Ok(bytes), _) => Cow::Owned(bytes),
         (Err(_), Some(amp)) => Cow::Borrowed(amp.bytes),
+        (Err(_), None) if missing(folder, name) => {
+            return Err(format!(
+                "{} is not on this computer: download it from the menu of the Amp card.",
+                title(name)
+            ));
+        }
         (Err(e), None) => return Err(e),
     };
     let file = AmpFile::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
@@ -202,6 +214,19 @@ impl ClientApp {
         self.has_cabinet(input)
             && self.amp_problem(input).is_some()
             && self.amps.get(name).is_none_or(|f| has_cabinet(f, name))
+    }
+
+    pub(super) fn clear_amp_notice(&mut self, input: usize) {
+        self.amps.notices[input] = None;
+    }
+
+    /// New files came: the amps that could not be read are read again.
+    pub(super) fn retry_amps(&mut self) {
+        for input in 0..self.effect_inputs() {
+            if matches!(self.amps.read(self.amp(input)), Some(Err(_))) {
+                self.reload_amp(input);
+            }
+        }
     }
 
     pub(super) fn set_amp_notice(&mut self, input: usize, text: String) {
@@ -388,12 +413,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("epicjam-included-{}", std::process::id()));
         let name = included_amps::ALL[0].name;
         assert_eq!(list(&folder).len(), included_amps::ALL.len());
-        assert!(load(&folder, name).unwrap().has_cabinet != Some(true));
+        assert_ne!(load(&folder, name).unwrap().has_cabinet, Some(false));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(name), rig_file()).unwrap();
+        std::fs::write(folder.join(name), standard_file()).unwrap();
         std::fs::write(folder.join("Mine.nam"), rig_file()).unwrap();
         assert_eq!(list(&folder).len(), included_amps::ALL.len() + 1);
-        assert_eq!(load(&folder, name).unwrap().has_cabinet, Some(true));
+        assert_eq!(load(&folder, name).unwrap().has_cabinet, Some(false));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

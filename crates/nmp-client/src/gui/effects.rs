@@ -7,7 +7,7 @@
 
 use super::palette::*;
 use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{amps, cabinets, included_amps, toggle, ClientApp, View, GAP};
+use super::{amps, cabinets, included_amps, online_amps, toggle, ClientApp, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
 use crate::instrument_pictures as pictures;
 use eframe::egui::{
@@ -28,6 +28,8 @@ const HEAD_H: f32 = 38.0;
 const EFFECT_MIN_W: f32 = 142.0;
 const EFFECT_H: f32 = 150.0;
 const TIP_H: f32 = 44.0;
+/// Offer to download the captured amps.
+const OFFER_H: f32 = 42.0;
 const KNOB_R: f32 = 18.0;
 /// A knob with its value and name.
 const KNOB_W: f32 = 40.0;
@@ -485,12 +487,25 @@ impl ClientApp {
             let rect = Rect::from_min_size(area.min + corner, vec2(width, EFFECT_H));
             self.effect_card(ui, rect, effect, input);
         }
+        let rows = effects.len().div_ceil(columns) as f32;
+        let free = area
+            .with_min_y(area.top() + HEAD_H + rows * (EFFECT_H + GAP))
+            .with_max_y(area.bottom() - TIP_H);
         let tip = area.with_min_y(area.bottom() - TIP_H + GAP);
-        let mut tip_ui = ui.new_child(egui::UiBuilder::new().max_rect(tip));
         let mut problem = None;
         if self.has_cabinet(input) {
             problem = self.cabinet_error.clone().or(self.amp_warning(input));
         }
+        if self.has_cabinet(input) && self.offers_download() {
+            if free.height() >= OFFER_H {
+                self.download_offer(ui, free.with_max_y(free.top() + OFFER_H));
+            } else if problem.is_none() {
+                // A low window: in place of the tip, rather than having to scroll.
+                self.download_offer(ui, tip);
+                return;
+            }
+        }
+        let mut tip_ui = ui.new_child(egui::UiBuilder::new().max_rect(tip));
         let (text, color) = match &problem {
             Some(e) => (e.as_str(), WARN),
             None => self.effects_tip(),
@@ -748,8 +763,10 @@ impl ClientApp {
                 );
             }
         }
-        if let Some(name) = amp_chosen {
-            self.choose_amp(input, name);
+        match amp_chosen {
+            Some(AmpChoice::Amp(name)) => self.choose_amp(input, name),
+            Some(AmpChoice::Download) => self.open_download(),
+            None => {}
         }
         if cabinet_chosen {
             *self.cabinet_mut(input) = cabinet_file;
@@ -833,10 +850,18 @@ fn card_menu(
         .response
 }
 
-/// The built-in amp, with its channels for a guitar, and the captured ones, included or in `folder`.
+/// What was chosen in the menu of the amps.
+enum AmpChoice {
+    /// The same or another; empty: the built-in one.
+    Amp(String),
+    /// Those that are not included.
+    Download,
+}
+
+/// The built-in amp, with its channels for a guitar, and the captured ones, included or in
+/// `folder`.
 /// `captured`: name of the current one, empty for the built-in amp, and `load` its share of a
 /// processor core.
-/// Returns the one that was chosen, the same or another.
 fn amp_menu(
     ui: &mut Ui,
     id: egui::Id,
@@ -844,7 +869,7 @@ fn amp_menu(
     source: Source,
     folder: &std::path::Path,
     (captured, load): (&str, Option<f32>),
-) -> Option<String> {
+) -> Option<AmpChoice> {
     let name = |c: AmpChannel| match c {
         AmpChannel::Clean => "Clean",
         AmpChannel::Crunch => "Crunch",
@@ -862,7 +887,7 @@ fn amp_menu(
     let menu = card_menu(ui, id, text, |ui| {
         if bass {
             if ui.selectable_label(built_in, "Built-in bass amp").clicked() {
-                chosen = Some(String::new());
+                chosen = Some(AmpChoice::Amp(String::new()));
             }
         } else {
             for c in AmpChannel::ALL {
@@ -870,15 +895,23 @@ fn amp_menu(
                 if ui.selectable_label(selected, name(c)).clicked() {
                     *channel = c;
                     // Only another channel: the cabinet stays as it is.
-                    chosen = (!built_in).then(String::new);
+                    chosen = (!built_in).then(|| AmpChoice::Amp(String::new()));
                 }
             }
         }
         ui.separator();
+        // First: in sight without scrolling.
+        let missing = online_amps::missing(folder).len();
+        if missing > 0 {
+            let text = format!("Download {missing} more amps…");
+            if ui.button(text).clicked() {
+                chosen = Some(AmpChoice::Download);
+            }
+        }
         for file in amps::list(folder) {
             let label = ui.selectable_label(file == captured, amps::title(&file));
             if label.clicked() {
-                chosen = Some(file);
+                chosen = Some(AmpChoice::Amp(file));
             }
         }
         if ui.button("Open the folder…").clicked() {
@@ -894,6 +927,8 @@ fn amp_menu(
                     "Included with EpicJam, captured by {}.",
                     amp.author
                 ));
+            } else if let Some(amp) = online_amps::find(captured) {
+                ui.label(format!("Captured by {}, licence GNU GPL v3.", amp.author));
             }
         }
         ui.label(if bass {

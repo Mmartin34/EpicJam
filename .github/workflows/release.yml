@@ -207,7 +207,7 @@ jobs:
           | \`nmp-client-linux-x86_64\` | Musician client for Linux (PipeWire / ALSA), Ubuntu 26.04+ |
           | \`nmp-client-macos-aarch64\` | Musician client for macOS on Apple Silicon (CoreAudio), unsigned: \`chmod +x\` then \`xattr -d com.apple.quarantine\` |
           | \`nmp-client-macos-x86_64\` | Musician client for macOS on Intel Macs (CoreAudio), unsigned: same as above |
-          | \`nmp-client-credits.txt\` | Authors and licences of the captured amps inside the clients |
+          | \`nmp-client-credits.txt\` | Authors and licences of the captured amps |
 
           Both servers also offer the clients for download in their control room ("Join the jam").
           For Docker, see the README (\`docker compose up -d --build\`).

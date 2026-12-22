@@ -1,19 +1,19 @@
-//! "Credits and licences": who made the captured amps inside the client, and the licences
-//! that must come with them, to read without looking for a file.
+//! "Credits and licences": who made the captured amps, inside the client or downloaded, and
+//! their licences, to read without looking for a file.
 
 use super::palette::*;
 use super::{card_frame, included_amps, ClientApp};
 use eframe::egui::{self, vec2, Align, Layout, RichText, Ui};
 
 pub(super) const TITLE: &str = "Credits and licences";
-const INTRO: &str = "EpicJam is free software, under the MIT licence. The captured amps it \
-                     includes were made by the people below, and keep their own licence.";
+const INTRO: &str = "EpicJam is free software, under the MIT licence. The captured amps, \
+                     included or downloaded, were made by the people below and keep their own.";
 
 impl ClientApp {
     pub(super) fn credits_button(&mut self, ui: &mut Ui) {
         let button = ui.small_button(TITLE);
         if button
-            .on_hover_text("Who made the captured amps included with EpicJam.")
+            .on_hover_text("Who made the captured amps, and their licences.")
             .clicked()
         {
             self.credits_open = true;
@@ -73,7 +73,7 @@ mod tests {
             draw(&mut app, &ctx, Some(TITLE));
             assert!(app.credits_open);
             // The text is there, and its button is on the page.
-            draw(&mut app, &ctx, Some("Captured amps included with EpicJam"));
+            draw(&mut app, &ctx, Some("Captured amps of EpicJam"));
             draw(&mut app, &ctx, Some("Close"));
             assert!(!app.credits_open);
         }

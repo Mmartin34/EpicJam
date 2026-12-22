@@ -3,9 +3,10 @@
 //! settings. Menu of the Effects view, and its two small dialogs.
 
 use super::palette::*;
-use super::{card_frame, ClientApp};
+use super::{card_frame, online_amps, ClientApp, MIXER_STRIPS};
 use crate::audio::ReverbSend;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
+use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::effects::{Eq, InputEffects, ReadyMade, Source};
 use nmp_core::instrument::Instrument;
 
@@ -70,8 +71,8 @@ fn ready_made(sound: ReadyMade) -> (InputEffects, ReverbSend) {
     (effects, ReverbSend { on, amount })
 }
 
-/// The same sound with a real amp, one of those included with EpicJam (`included_amps`): its
-/// name, and the effects around it. Set by measuring them next to the built-in version, for
+/// The same sound with a real amp, included with EpicJam (`included_amps`) or that it can
+/// download (`online_amps`): its name, and the effects around it. Set by measuring them next to the built-in version, for
 /// the same loudness and about the same balance of lows, mids and highs.
 fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
     // (file, drive, tone, level, EQ), the rest staying as it is.
@@ -91,12 +92,13 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
             0.0,
             Some([2.0, 1.0, -1.0]),
         ),
+        // Not an amp with more gain: it evens out the notes, and the palm mutes lose their punch.
         ReadyMade::PunkRock => (
-            "4 Rock - Splawn Pro Mod.nam",
+            "3 Crunch - Marshall JCM2000.nam",
+            0.4,
             0.45,
-            0.35,
-            0.5,
-            Some([3.0, 4.0, -1.0]),
+            -1.0,
+            Some([3.0, 0.0, 2.0]),
         ),
         ReadyMade::Lead => (
             "4 Rock - Marshall JCM2000 lead.nam",
@@ -151,6 +153,8 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
     }
     match sound {
         ReadyMade::Funk => effects.cabinet.bright = 0.5,
+        // More open than the built-in version: with the same balance it sounded muffled.
+        ReadyMade::PunkRock => effects.cabinet.bright = 0.6,
         // Captured with its speaker, and the amp already evens out the notes.
         ReadyMade::BassClean => {
             effects.cabinet.on = false;
@@ -262,6 +266,52 @@ impl ClientApp {
             changed = true;
         }
         changed
+    }
+
+    /// Real amps were just downloaded: the ready-made sounds that did without them, on any
+    /// input, play them from now on. Only those left as they are: once a knob was turned, it is
+    /// the musician's own sound.
+    pub(super) fn upgrade_ready_made(&mut self) {
+        // At another rate, the built-in version is the right one.
+        if self.controls.input_rate().is_some_and(|r| r != SAMPLE_RATE) {
+            return;
+        }
+        let folder = self.amps.folder();
+        let there = |amp: &str| online_amps::find(amp).is_some() && folder.join(amp).exists();
+        let upgrade = |source, effects: &mut InputEffects, reverb: ReverbSend, amp: &mut String| {
+            let bypass = effects.bypass;
+            let now = InputEffects {
+                bypass: false,
+                ..*effects
+            };
+            let same = |s: &&ReadyMade| ready_made(**s) == (now, reverb);
+            let sound = ReadyMade::of(source).iter().find(same);
+            let real = sound.map(|s| with_captured_amp(*s));
+            let Some((file, real)) = real.filter(|(file, _)| amp.is_empty() && there(file)) else {
+                return false;
+            };
+            *effects = InputEffects { bypass, ..real };
+            *amp = file.to_owned();
+            true
+        };
+        let s = &mut self.settings;
+        let mut upgraded = [false; MIXER_STRIPS];
+        for (i, strip) in s.mixer_strips.iter_mut().enumerate() {
+            let (effects, reverb) = (&mut strip.guitar_effects, strip.guitar_reverb);
+            upgraded[i] |= upgrade(Source::Guitar, effects, reverb, &mut s.strip_amps[i]);
+            let (effects, reverb) = (&mut strip.bass_effects, strip.bass_reverb);
+            upgraded[i] |= upgrade(Source::Bass, effects, reverb, &mut s.strip_bass_amps[i]);
+        }
+        for i in 0..s.track_amps.len() {
+            let (effects, reverb) = (&mut s.track_guitar_effects[i], s.track_guitar_reverbs[i]);
+            upgraded[i] |= upgrade(Source::Guitar, effects, reverb, &mut s.track_amps[i]);
+            let (effects, reverb) = (&mut s.track_bass_effects[i], s.track_bass_reverbs[i]);
+            upgraded[i] |= upgrade(Source::Bass, effects, reverb, &mut s.track_bass_amps[i]);
+        }
+        for (input, _) in upgraded.iter().enumerate().filter(|(_, &u)| u) {
+            // "Download it": done.
+            self.clear_amp_notice(input);
+        }
     }
 
     /// The ready-made sound of an input, if it is exactly one, with either amp.
@@ -580,9 +630,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn ready_made_sounds_use_the_included_amps() {
-        // No file of the musician's: only what is in the executable.
+    fn ready_made_sounds_use_real_amps() {
+        use super::super::included_amps;
+        // As if they had been downloaded: the real ones cannot be kept with the sources.
+        let folder = std::env::temp_dir().join(format!("epicjam-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
         let mut app = app();
+        app.amps.folder = Some(folder.clone());
         let guitar = ReadyMade::of(Source::Guitar).iter();
         for &sound in guitar.chain(ReadyMade::of(Source::Bass)) {
             let bass = ReadyMade::of(Source::Bass).contains(&sound);
@@ -593,6 +647,20 @@ pub(super) mod tests {
             let speaker = file.starts_with("6 Bass - RiffSmith");
             assert!(effects.drive.on, "{sound:?}");
             assert_eq!(effects.cabinet.on, !speaker, "{sound:?}");
+            if included_amps::find(file).is_none() {
+                assert!(online_amps::find(file).is_some(), "{file}");
+                // Not there yet: the built-in version, and how to get the real one.
+                if !folder.join(file).exists() {
+                    app.load_ready_made(0, sound);
+                    app.send_effects();
+                    assert_eq!(app.amp(0), "");
+                    assert_eq!(*app.effects_mut(0).0, ready_made(sound).0);
+                    let warning = app.amp_warning(0).unwrap();
+                    assert!(warning.contains("download it"), "{warning}");
+                }
+                let any = crate::captured_amp::tests::standard_file();
+                std::fs::write(folder.join(file), any).unwrap();
+            }
             app.load_ready_made(0, sound);
             app.send_effects();
             assert_eq!(app.amp_mut(0), file);
@@ -621,6 +689,67 @@ pub(super) mod tests {
             app.send_effects();
             assert_eq!((app.amp(0), app.amp_warning(0)), (file, None));
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// After the download, the ready-made sounds change by themselves, on every input and for
+    /// both instruments, and nothing else does.
+    #[test]
+    fn ready_made_sounds_take_their_real_amp_once_downloaded() {
+        let folder = std::env::temp_dir().join(format!("epicjam-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for mixer in [false, true] {
+            let mut app = app();
+            app.amps.folder = Some(folder.clone());
+            app.settings.mixer = mixer;
+            app.settings.input_mode = super::super::InputMode::Split;
+            let instrument = |app: &mut ClientApp, input: usize, key: &str| {
+                app.settings.instruments[input] = key.into();
+                app.settings.strip_instruments[input] = key.into();
+            };
+            // Chosen before: the built-in versions.
+            for (input, key, sound) in [
+                (0, "bass", ReadyMade::BassSixties),
+                (0, "electric-guitar", ReadyMade::PunkRock),
+                (1, "electric-guitar", ReadyMade::Lead),
+            ] {
+                instrument(&mut app, input, key);
+                app.load_ready_made(input, sound);
+                app.send_effects();
+                assert_eq!(app.amp(input), "", "{sound:?}");
+            }
+            assert!(app.amp_warning(0).is_some());
+            app.effects_mut(0).0.bypass = true;
+            // Changed by the musician.
+            app.effects_mut(1).0.drive.amount = 0.33;
+            app.upgrade_ready_made();
+            assert_eq!(app.amp(0), "", "nothing was downloaded");
+
+            for amp in online_amps::missing(&folder) {
+                let any = crate::captured_amp::tests::standard_file();
+                std::fs::write(folder.join(amp.name), any).unwrap();
+            }
+            app.controls.set_input_rate(44_100);
+            app.upgrade_ready_made();
+            assert_eq!(app.amp(0), "", "it could not play them");
+            app.controls.set_input_rate(48_000);
+            app.upgrade_ready_made();
+            app.send_effects();
+            let real = |sound| with_captured_amp(sound).0;
+            assert_eq!(app.amp(0), real(ReadyMade::PunkRock));
+            assert!(app.effects_mut(0).0.bypass, "still comparing");
+            assert_eq!(app.sound_name(0).as_deref(), Some("Punk rock"));
+            assert_eq!(app.amp_warning(0), None);
+            assert_eq!(app.amp(1), "", "the musician's own sound");
+            assert_eq!(app.effects_mut(1).0.drive.amount, 0.33);
+            // The instrument that was not chosen at that time.
+            instrument(&mut app, 0, "bass");
+            assert_eq!(app.amp(0), real(ReadyMade::BassSixties));
+            assert_eq!(app.sound_name(0).as_deref(), Some("Sixties"));
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

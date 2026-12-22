@@ -66,8 +66,7 @@ mkdir -p dist/clients
 cp "$bin" "$dest"
 echo "Packaged $dest"
 
-# Authors and licences of the captured amps inside the client: they must go wherever it goes.
+# Authors and licence of the captured amps inside the client: they must go wherever it goes.
 # The name makes every package take it, and nmp-server not offer it as a client.
 amps=crates/nmp-client/amps
-cat "$amps/CREDITS.txt" "$amps/MIT-RiffSmith.txt" "$amps/GPL-3.0.txt" \
-  > dist/clients/nmp-client-credits.txt
+cat "$amps/CREDITS.txt" "$amps/MIT-RiffSmith.txt" > dist/clients/nmp-client-credits.txt

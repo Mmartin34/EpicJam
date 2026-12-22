@@ -87,13 +87,16 @@ impl Shelf {
         Ok(name.to_owned())
     }
 
+    /// Creates the folder if needed, with its notes.
+    pub fn prepare(&self, folder: &Path) -> std::io::Result<()> {
+        let write = |(name, text): &(&str, &str)| std::fs::write(folder.join(name), text);
+        std::fs::create_dir_all(folder).and_then(|()| self.notes.iter().try_for_each(write))
+    }
+
     /// Opens the folder in the file manager.
     pub fn open(&self) {
         let folder = self.folder();
-        let write = |(name, text): &(&str, &str)| std::fs::write(folder.join(name), text);
-        let ready =
-            std::fs::create_dir_all(&folder).and_then(|()| self.notes.iter().try_for_each(write));
-        if let Err(e) = ready {
+        if let Err(e) = self.prepare(&folder) {
             tracing::warn!("cannot create the folder of the {}: {e}", self.folder);
             return;
         }

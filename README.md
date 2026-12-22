@@ -549,10 +549,13 @@ For a bass plugged straight into the interface (instrument input):
 - **Cabinet**: a bass speaker, or your own files, as for a guitar.
 
 **Captured amps** are real amps and pedals learned by a small neural network: the `.nam` files
-of [Neural Amp Modeler](https://www.neuralampmodeler.com/). The client includes 18 of them, from
-a clean Fender to a bass rig: nothing to download. Many others are free, for example on
+of [Neural Amp Modeler](https://www.neuralampmodeler.com/). The client includes a bass
+rig, clean and driven, and downloads 16 other amps if you ask for them: **Download 16 real amps**,
+under the effects, or in the menu of the Amp card. They come straight from
+[where they are published](https://github.com/pelennor2170/NAM_models), under the GNU GPL v3, and
+are not part of EpicJam. Many others are free, for example on
 [TONE3000](https://www.tone3000.com): drop one on the window, or put it in the folder that the
-menu of the Amp card opens. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
+same menu opens. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
 come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
 speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
 always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
@@ -566,8 +569,10 @@ back, or save under the same name to replace it. Each instrument has its own lis
 are also ready-made sounds to start from: **Clean**, **Funk** (snappy, for sixteenth notes),
 **Crunch**, **Punk rock** (tight, bright power chords) and **Lead** for an electric guitar;
 **Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock** and **Punk rock** for a bass. They replace the settings of its effects, except
-its cabinet file, and use the included captured amps. If your interface does not run at 48 kHz,
-they change to settings made for the built-in amp, and the client says so.
+its cabinet file, and use captured amps, most of which are to download first (above). Without them,
+or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the
+client says so. After the download, the ready-made sounds in use change to the real amps by
+themselves; those whose settings you changed stay as they are.
 
 The band hears them, and so do you in your local monitor. The sound itself is not delayed by
 any of them: only the echoes and the reverb come after it. With direct monitoring you hear
@@ -689,8 +694,9 @@ buffering, copying or a hop on the audio path must justify it.
 
 ## License
 
-[MIT](LICENSE), except the captured amps included in the client
-([crates/nmp-client/amps](crates/nmp-client/amps/CREDITS.txt)), which keep the licence of their
-authors: GNU GPL v3 for most of them, MIT for the two of RiffSmith. The client shows these
+[MIT](LICENSE). The two captured amps included in the client
+([crates/nmp-client/amps](crates/nmp-client/amps/CREDITS.txt)) are those of RiffSmith, also under
+MIT. The ones it can download are under the GNU GPL v3: they are neither in this repository nor in
+the packages, and each musician gets them from their original site. The client shows these
 credits and licences (**Credits and licences**, at the bottom of Setup), and the packages have
 them in `nmp-client-credits.txt`: give that file along with the client.

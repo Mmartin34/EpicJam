@@ -96,7 +96,7 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   The GUI has four views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
   Mixer (`gui/mixer_view`, strips in `gui/mixer_strip`; only open while the input mixer is
   chosen in Setup), Effects (`gui/effects`: effects of each input by instrument, never one that
-  delays the sound; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: any new one needs a licence that allows it and a line in `CREDITS.txt`, which `gui/credits` shows), both kept by `gui/files`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
+  delays the sound; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: only with a licence as free as MIT, and a line in `CREDITS.txt`, which `gui/credits` shows; GPL ones are never in the repository nor in the packages: `gui/online_amps` downloads them from their original site when the musician asks), both kept by `gui/files`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
   scrolling (`gui/fit_tests`).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card

@@ -455,7 +455,11 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   that learned a real amp) can take the place of the built-in amp of a guitar or bass
   (`captured_amp.rs`, inference by the `nam-rs` crate; files in `gui/amps.rs`,
   those inside the executable in `gui/included_amps.rs`, read from memory and never written to
-  disk). The network is
+  disk). Most of those that the ready-made sounds use are under the GNU GPL: they are not
+  distributed with EpicJam, but downloaded by the musicians who ask for them
+  (`gui/online_amps.rs`: helper thread, HTTPS from the original repository at a fixed commit,
+  SHA-256 checked, saved in the folder of their captured amps). The ready-made sounds in use
+  then take them by themselves, unless a setting was changed (`upgrade_ready_made`). The network is
   causal, so there is no lookahead. It runs on the samples the device has just delivered, at
   most 64 at a time, which is many times cheaper than one by one and **waits for nothing**:
   `InputChain` is cut in two around the amp (`before_amp`, `after_amp`), the first half and the

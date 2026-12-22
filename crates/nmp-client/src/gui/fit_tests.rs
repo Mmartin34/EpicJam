@@ -456,6 +456,24 @@ fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
 }
 
 #[test]
+fn the_offer_of_real_amps_fits() {
+    for key in ["electric-guitar", "bass"] {
+        for size in [WINDOW, vec2(WINDOW.x, 520.0), vec2(1280.0, 720.0)] {
+            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            app.settings.instruments[0] = key.into();
+            assert!(app.offers_download());
+            assert_fits(&mut app, size, &format!("{key}, {size:?}"));
+        }
+        // Narrow: the view scrolls, but nothing is cut.
+        let mut app = app(View::Effects, 2, InputMode::Mono, false);
+        app.settings.instruments[0] = key.into();
+        excess_height(&mut app, MIN_WINDOW);
+        let overflows = OVERFLOWS.take();
+        assert!(overflows.is_empty(), "{key}: {overflows:#?}");
+    }
+}
+
+#[test]
 fn the_longest_message_about_an_amp_fits() {
     let mut app = app(View::Effects, 2, InputMode::Mono, false);
     app.settings.instruments[0] = "electric-guitar".into();
@@ -464,6 +482,10 @@ fn the_longest_message_about_an_amp_fits() {
                 sound again.";
     app.set_amp_notice(0, text.into());
     assert_fits(&mut app, WINDOW, "amp message");
+    let text = "Built-in amp used instead. 3 Crunch - Magnatone Super 59 pushed is not on this \
+                computer: download it from the menu of the Amp card.";
+    app.set_amp_notice(0, text.into());
+    assert_fits(&mut app, WINDOW, "download message");
 }
 
 #[test]

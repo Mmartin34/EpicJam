@@ -54,6 +54,7 @@ mod layout;
 mod levels;
 mod mixer_strip;
 mod mixer_view;
+mod online_amps;
 mod sounds;
 mod tuner_head;
 mod tuner_panel;
@@ -327,6 +328,8 @@ pub struct ClientApp {
     last_sound: String,
     sound_dialog: Option<SoundDialog>,
     credits_open: bool,
+    /// Of the captured amps that are not included.
+    download: online_amps::Download,
     state: State,
     error: Option<String>,
     input_meter: f32,
@@ -481,6 +484,7 @@ impl ClientApp {
             last_sound: String::new(),
             sound_dialog: None,
             credits_open: false,
+            download: Default::default(),
             state: State::Idle,
             error: None,
             input_meter: 0.0,
@@ -1997,6 +2001,7 @@ impl ClientApp {
                     });
                 self.show_sound_dialog(ui.ctx());
                 self.show_credits(ui.ctx());
+                self.show_download(ui.ctx());
                 view.content_size.y - height
             })
             .inner

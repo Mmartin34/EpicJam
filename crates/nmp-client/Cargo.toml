@@ -17,10 +17,15 @@ tracing = { workspace = true }
 cpal = "0.18"
 rtrb = "0.4"
 ctrlc = "3"
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "x11"] }
 getrandom = "0.4"
 # Captured amps (Neural Amp Modeler files): pure Rust, no allocation nor lock while playing.
 nam-rs = "0.5.1"
+# Their download, on a helper thread and only when the musician asks: HTTPS in pure Rust
+# (rustls + ring, as in the server), nothing to install. The system checks the certificates:
+# it knows those of the antivirus programs and proxies that inspect the traffic.
+ureq = { version = "3.6", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 thread-priority = "3.1.1"
 socket2 = "0.6.5"
 # Instrument pictures in the GUI (UI only, never on the audio path): SVG icons through
