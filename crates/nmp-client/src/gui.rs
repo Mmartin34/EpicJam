@@ -2,9 +2,9 @@
 //! sizes on a near-black canvas, big tabular numbers, one accent colour. The palette
 //! matches the server web panel (`crates/nmp-server/web/index.html`).
 //!
-//! Three views, so that nothing needs scrolling: **Setup** (session, audio interface,
+//! Four views, so that nothing needs scrolling: **Setup** (session, audio interface,
 //! and what one sends and hears, see `levels`), **Mixer** (`mixer_view`: only while the
-//! input mixer is chosen in Setup) and **Diagnostics**. The connection stays in the
+//! input mixer is chosen in Setup), **Effects** (`effects`) and **Diagnostics**. The connection stays in the
 //! header and the link's health in the status bar, in every view. The cards of Setup and
 //! Diagnostics fold and move as the user likes (`layout`).
 //!
@@ -14,7 +14,8 @@
 //! handshake runs on a helper thread so the window stays responsive.
 
 use crate::audio::{
-    self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMode, MixerStrip, MIXER_STRIPS,
+    self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMix, InputMode, MixerStrip,
+    ReverbSend, MIXER_STRIPS,
 };
 use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::instrument_pictures as pictures;
@@ -28,10 +29,12 @@ use eframe::egui::{
 use layout::{Card, CardLayout, Zone};
 use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::diag::{Analysis, LatencyReport, Path};
+use nmp_core::effects::InputEffects;
 use nmp_core::instrument::Instrument;
 use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use serde::{Deserialize, Serialize};
+use sounds::{SavedSound, SoundDialog};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -39,12 +42,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tuner_panel::OpenTuner;
 
+mod cabinets;
+mod effects;
 #[cfg(test)]
 mod fit_tests;
 mod layout;
 mod levels;
 mod mixer_strip;
 mod mixer_view;
+mod sounds;
 mod tuner_head;
 mod tuner_panel;
 mod widgets;
@@ -92,7 +98,7 @@ const PAD: i8 = 12;
 const HEADER_H: f32 = 32.0;
 const STATUS_H: f32 = 28.0;
 /// Below these widths the tabs go under the logo, and the status bar is abridged.
-const MIN_HEADER_WIDTH: f32 = 620.0;
+const MIN_HEADER_WIDTH: f32 = 690.0;
 const MIN_STATUS_WIDTH: f32 = 640.0;
 /// How long the results of a soundcheck stay in the header.
 const SOUNDCHECK_SHOWN: Duration = Duration::from_secs(60);
@@ -138,6 +144,14 @@ struct Settings {
     /// Instrument of each mixer strip (`Instrument::key`): the server shows what
     /// stands for them all (`ClientApp::sent_instruments`).
     strip_instruments: [String; MIXER_STRIPS],
+    /// Cabinet file of the electric guitars (`cabinets`), per track and per strip; empty:
+    /// the built-in speaker. Then the same for the basses.
+    track_cabinets: [String; 2],
+    strip_cabinets: [String; MIXER_STRIPS],
+    track_bass_cabinets: [String; 2],
+    strip_bass_cabinets: [String; MIXER_STRIPS],
+    /// Sounds saved by the musician (`sounds`).
+    saved_sounds: Vec<SavedSound>,
     /// Device buffer in frames, 0 = driver default.
     buffer: u32,
     jitter_frames: u32,
@@ -146,6 +160,19 @@ struct Settings {
     /// Input gain of tracks 1 and 2 (dB): the GAIN knobs of the server's console.
     input_gain_db: [f32; 2],
     monitor_gain: f32,
+    /// Reverb and other effects of tracks 1 and 2 (the strips of the input mixer have their
+    /// own) while they are a voice, then while they are an electric guitar, a bass, an
+    /// acoustic guitar.
+    track_reverbs: [ReverbSend; 2],
+    track_effects: [InputEffects; 2],
+    track_guitar_reverbs: [ReverbSend; 2],
+    track_guitar_effects: [InputEffects; 2],
+    track_bass_reverbs: [ReverbSend; 2],
+    track_bass_effects: [InputEffects; 2],
+    track_acoustic_reverbs: [ReverbSend; 2],
+    track_acoustic_effects: [InputEffects; 2],
+    /// The local monitor plays the reverb and the echoes alone, while there are some.
+    monitor_reverb_only: bool,
     /// Headphones level (linear).
     output_gain: f32,
     self_monitor: bool,
@@ -200,11 +227,25 @@ impl Default for Settings {
             layout: CardLayout::default(),
             mixer_strips: [MixerStrip::default(); MIXER_STRIPS],
             strip_instruments: Default::default(),
+            track_cabinets: Default::default(),
+            strip_cabinets: Default::default(),
+            track_bass_cabinets: Default::default(),
+            strip_bass_cabinets: Default::default(),
+            saved_sounds: Vec::new(),
             buffer: 128,
             jitter_frames: 2,
             auto_jitter: true,
             input_gain_db: [0.0; 2],
             monitor_gain: 0.0,
+            track_reverbs: Default::default(),
+            track_effects: Default::default(),
+            track_guitar_reverbs: Default::default(),
+            track_guitar_effects: Default::default(),
+            track_bass_reverbs: Default::default(),
+            track_bass_effects: Default::default(),
+            track_acoustic_reverbs: Default::default(),
+            track_acoustic_effects: Default::default(),
+            monitor_reverb_only: false,
             output_gain: 1.0,
             self_monitor: false,
             local_click: true,
@@ -223,6 +264,7 @@ enum View {
     Setup,
     /// Only while the input mixer is on.
     Mixer,
+    Effects,
     Diagnostics,
 }
 
@@ -262,6 +304,14 @@ pub struct ClientApp {
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
     view: View,
+    /// Input shown in the Effects view.
+    effects_input: usize,
+    /// Cabinet files handed to the audio callback, and why the last one could not be.
+    cabinets_sent: [String; MIXER_STRIPS],
+    cabinet_error: Option<String>,
+    /// Saved sound chosen last: the name proposed by "Save as…".
+    last_sound: String,
+    sound_dialog: Option<SoundDialog>,
     state: State,
     error: Option<String>,
     input_meter: f32,
@@ -409,6 +459,11 @@ impl ClientApp {
             controls,
             test_tone: false,
             view: View::Setup,
+            effects_input: 0,
+            cabinets_sent: Default::default(),
+            cabinet_error: None,
+            last_sound: String::new(),
+            sound_dialog: None,
             state: State::Idle,
             error: None,
             input_meter: 0.0,
@@ -694,6 +749,20 @@ impl ClientApp {
         })
     }
 
+    /// Level of each input in what is sent and in its reverb, if its instrument has one.
+    fn input_mix(&self) -> InputMix {
+        let mode = self.settings.input_mode;
+        let count = self.mixer_strip_count();
+        if count == 0 {
+            return audio::reverb_coefficients([0, 1].map(|t| self.reverb_of(t)), mode);
+        }
+        let mut reverbs = [ReverbSend::default(); MIXER_STRIPS];
+        for (i, r) in reverbs[..count].iter_mut().enumerate() {
+            *r = self.reverb_of(i);
+        }
+        audio::mixer_coefficients(&self.settings.mixer_strips[..count], &reverbs, mode)
+    }
+
     fn update_meters(&mut self) {
         self.input_meter = (self.input_meter * METER_DECAY).max(self.controls.take_input_peak());
         self.input_meter_2 =
@@ -712,10 +781,13 @@ impl ClientApp {
                 *hold = (peak, now);
             }
         }
-        // Mixer levels are applied live: a few atomic stores per redraw.
-        let strips = &self.settings.mixer_strips[..self.mixer_strip_count()];
-        self.controls
-            .set_mixer(&audio::mixer_coefficients(strips, self.settings.input_mode));
+        // Mixer levels and effects are applied live: a few atomic stores per redraw.
+        self.controls.set_input_mix(&self.input_mix());
+        self.controls.set_input_effects(&self.input_effects());
+        self.send_cabinets();
+        // Without a reverb or echoes to play, the monitor must not go silent.
+        let reverb_only = self.settings.monitor_reverb_only && self.tails_in_use();
+        self.controls.set_monitor_reverb_only(reverb_only);
         // What the band sees follows the strips and their tracks.
         if let Some(session) = self.session() {
             session.set_instruments(self.sent_instruments());
@@ -769,6 +841,7 @@ impl ClientApp {
                 for (view, name) in [
                     (View::Setup, "Setup"),
                     (View::Mixer, "Mixer"),
+                    (View::Effects, "Effects"),
                     (View::Diagnostics, "Diagnostics"),
                 ] {
                     let on = self.view == view;
@@ -1903,8 +1976,10 @@ impl ClientApp {
                     .show(ui, |ui| match self.view {
                         View::Setup => self.setup_view(ui),
                         View::Mixer => self.mixer_view(ui, height),
+                        View::Effects => self.effects_view(ui, height),
                         View::Diagnostics => self.diagnostics_view(ui),
                     });
+                self.show_sound_dialog(ui.ctx());
                 view.content_size.y - height
             })
             .inner
@@ -2328,6 +2403,17 @@ mod tests {
             !current.local_click,
             "a choice saved by this version is kept"
         );
+    }
+
+    #[test]
+    fn settings_saved_before_the_guitar_effects_still_load() {
+        let mut storage = Memory::default();
+        let text = "(track_reverbs: ((on: true, amount: 0.6), (on: false, amount: 0.25)), \
+                    track_effects: ((bypass: false, low_cut: (on: true, hz: 120.0)), ()))";
+        eframe::Storage::set_string(&mut storage, eframe::APP_KEY, text.to_owned());
+        let old: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert!(old.track_reverbs[0].on && old.track_effects[0].low_cut.on);
+        assert_eq!(old.track_guitar_effects, <[InputEffects; 2]>::default());
     }
 
     /// Settings file in memory.

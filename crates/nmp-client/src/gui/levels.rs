@@ -3,7 +3,7 @@
 
 use super::mixer_strip::{instrument_menu, tune_button};
 use super::palette::*;
-use super::widgets::{meter, row, row_text};
+use super::widgets::{fit_slider, meter, row, row_text};
 use super::{toggle, tuner_panel, ClientApp, State, View, MAX_JITTER_FRAMES};
 use crate::audio::InputMode;
 use crate::instrument_pictures as pictures;
@@ -89,12 +89,17 @@ impl ClientApp {
     pub(super) fn hear_card(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
         row(ui, "Local monitor", |ui| {
+            if self.tails_in_use() {
+                monitor_menu(ui, &mut self.settings.monitor_reverb_only);
+                fit_slider(ui);
+            }
             let gain = &mut self.settings.monitor_gain;
             if ui
                 .add(egui::Slider::new(gain, 0.0..=1.5).trailing_fill(true))
                 .on_hover_text(
                     "Hear yourself locally without network delay. Prefer your \
-                     interface's direct monitoring if it has one (0 here).",
+                     interface's direct monitoring if it has one (0 here, or \
+                     \"Reverb, delay\" if an input has one of them).",
                 )
                 .changed()
             {
@@ -214,11 +219,13 @@ impl ClientApp {
         })
     }
 
-    /// Instrument of each track: a picture on the musician's strip in the server console.
-    /// With the input mixer it is only shown: the instruments are chosen on the strips.
+    /// Instrument of each track: a picture on the musician's strip in the server console,
+    /// and its effects if it has any. With the input mixer it is only shown: the
+    /// instruments (and their effects) are chosen on the strips.
     fn instrument_rows(&mut self, ui: &mut Ui, two: bool) {
         let mixer = self.mixer_strip_count() > 0;
         let sent = self.sent_instruments();
+        let mut open = None;
         for (t, instrument) in sent.into_iter().take(if two { 2 } else { 1 }).enumerate() {
             let name = if two {
                 format!("Instrument {}", t + 1)
@@ -228,18 +235,29 @@ impl ClientApp {
             row(ui, &name, |ui| {
                 if mixer {
                     mixed_instrument(ui, instrument);
-                } else {
-                    // Live: sent with the next ping.
-                    instrument_menu(
-                        ui,
-                        ("instrument", t),
-                        &mut self.settings.instruments[t],
-                        ui.available_width().min(220.0),
-                        false,
-                        "Shown with this picture on your strip in the server's console.",
-                    );
+                    return;
+                }
+                // Always the same width: the menu does not move when the effects appear.
+                let width = (0.48 * ui.available_width()).min(160.0);
+                let key = &mut self.settings.instruments[t];
+                // Live: sent with the next ping.
+                instrument_menu(
+                    ui,
+                    ("instrument", t),
+                    key,
+                    width,
+                    false,
+                    "Shown with this picture on your strip in the server's console.",
+                );
+                if let Some(on) = self.effects_on(t) {
+                    if effects_button(ui, &on).clicked() {
+                        open = Some(t);
+                    }
                 }
             });
+        }
+        if let Some(t) = open {
+            self.open_effects(t);
         }
     }
 
@@ -302,6 +320,54 @@ impl ClientApp {
             self.toggle_tuner(i, name);
         }
     }
+}
+
+/// Opens the effects of an input, and says which ones are on (`on`: their names).
+fn effects_button(ui: &mut Ui, on: &str) -> egui::Response {
+    let (text, fill, line) = if on.is_empty() {
+        ("Effects".to_owned(), CARD_2, LINE)
+    } else {
+        (format!("FX: {on}"), ACCENT.gamma_multiply(0.3), ACCENT)
+    };
+    let button = egui::Button::new(RichText::new(text).size(12.5).color(FG))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, line))
+        .truncate()
+        .min_size(egui::vec2(
+            ui.available_width(),
+            ui.spacing().interact_size.y,
+        ));
+    ui.add(button).on_hover_text(if on.is_empty() {
+        "Effects of this input: opens the Effects tab.".to_owned()
+    } else {
+        format!("Effects of this input: {on}.\nOpens the Effects tab.")
+    })
+}
+
+/// What the local monitor plays when an input has a reverb or a delay.
+fn monitor_menu(ui: &mut Ui, reverb_only: &mut bool) {
+    const ALL: &str = "Everything";
+    const TAIL: &str = "Reverb, delay";
+    egui::ComboBox::from_id_salt("monitor-source")
+        .width(118.0)
+        .selected_text(RichText::new(if *reverb_only { TAIL } else { ALL }).size(12.5))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(reverb_only, false, format!("{ALL} (direct monitoring off)"));
+            ui.selectable_value(
+                reverb_only,
+                true,
+                format!("{TAIL} only (direct monitoring on)"),
+            );
+        })
+        .response
+        .on_hover_text(
+            "What you hear of yourself; the band always hears your inputs with their effects.\n\
+             Everything: your inputs with their effects. Switch off your interface's direct \
+             monitoring, or you hear yourself twice.\n\
+             Reverb, delay only: your interface's direct monitoring already gives you your \
+             inputs, the reverb and the echoes are added to them. The others (EQ, drive…) \
+             change the sound itself: only the band hears them.",
+        );
 }
 
 /// The picture the band sees for a track of the input mixer.

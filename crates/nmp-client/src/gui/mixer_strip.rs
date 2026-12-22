@@ -17,8 +17,8 @@ use nmp_core::dsp::to_dbfs;
 use nmp_core::instrument::Instrument;
 
 /// Strip width range: strips share the card's width, and scroll below the minimum.
-/// 8 of them fit in a window well under the default width.
-pub(super) const MIN_WIDTH: f32 = 54.0;
+/// 8 of them fit in a window well under the default width. Room for three buttons.
+pub(super) const MIN_WIDTH: f32 = 70.0;
 pub(super) const MAX_WIDTH: f32 = 108.0;
 pub(super) const GAP: f32 = 5.0;
 /// Column of the dB scale, left of the first strip.
@@ -129,16 +129,27 @@ pub(super) struct StripView {
     pub size: egui::Vec2,
     /// The tuner is open on this input; `None`: not connected.
     pub tuning: Option<bool>,
+    /// Names of the effects that are on; `None`: the instrument has no effects.
+    pub effects: Option<String>,
 }
 
-/// Draws the strip. Returns true on a click on Tune (guitars and basses only), and the
-/// fader's vertical range for [`fader_scale`].
+/// What a click on a strip asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StripAction {
+    /// Guitars and basses only.
+    Tune,
+    /// Instruments with effects only.
+    Effects,
+}
+
+/// Draws the strip. Returns what was clicked, and the fader's vertical range for
+/// [`fader_scale`].
 pub(super) fn mixer_strip(
     ui: &mut Ui,
     view: &StripView,
     s: &mut MixerStrip,
     instrument: &mut String,
-) -> (bool, Rangef) {
+) -> (Option<StripAction>, Rangef) {
     let index = view.index;
     let (rect, _) = ui.allocate_exact_size(view.size, egui::Sense::hover());
     ui.painter().rect(
@@ -167,10 +178,19 @@ pub(super) fn mixer_strip(
     let current = Instrument::from_key(instrument).unwrap_or_default();
 
     let half = (inner - 4.0) / 2.0;
-    let tune = at(ui, parts.buttons, |ui| {
+    let action = at(ui, parts.buttons, |ui| {
         let tunable = tuner_panel::is_tunable(current);
-        let width = if tunable { half } else { inner.min(46.0) };
-        if !tunable {
+        let count = 1 + usize::from(tunable) + usize::from(view.effects.is_some());
+        let width = match count {
+            1 => inner.min(46.0),
+            2 => half,
+            // An electric guitar has them all: closer to each other.
+            _ => {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                (inner - 4.0) / 3.0
+            }
+        };
+        if count == 1 {
             // Centred: the only button of the strip.
             ui.add_space((inner - width) / 2.0);
         }
@@ -180,9 +200,26 @@ pub(super) fn mixer_strip(
         {
             s.mute = !s.mute;
         }
+        let mut action = None;
+        if let Some(on) = &view.effects {
+            let hint = if on.is_empty() {
+                "Effects of this input: none on".to_owned()
+            } else {
+                format!("Effects of this input: {on}")
+            };
+            if strip_button(ui, width, "FX", !on.is_empty(), ACCENT)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                action = Some(StripAction::Effects);
+            }
+        }
         let on = view.tuning == Some(true);
-        let text = if roomy { "Tune" } else { "" };
-        tunable && tune_button(ui, half, text, on, view.tuning.is_some()).clicked()
+        let text = if roomy && count == 2 { "Tune" } else { "" };
+        if tunable && tune_button(ui, width, text, on, view.tuning.is_some()).clicked() {
+            action = Some(StripAction::Tune);
+        }
+        action
     });
 
     let mut panning = false;
@@ -273,7 +310,7 @@ pub(super) fn mixer_strip(
         Instrument::None => format!("Input {}", index + 1),
         i => format!("Input {}: {}", index + 1, i.label()),
     });
-    (tune, parts.fader.y_range())
+    (action, parts.fader.y_range())
 }
 
 /// Names of a strip, from the most to the least complete.

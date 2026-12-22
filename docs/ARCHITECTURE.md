@@ -83,7 +83,7 @@ generation) are deterministic and tested without sockets or sound cards.
 
 On the client, `session.rs` owns one live connection (cpal streams + network
 threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`; its
-levels and Mixer view in `gui/levels.rs` and `gui/mixer_view.rs`)
+levels, Mixer and Effects views in `gui/levels.rs`, `gui/mixer_view.rs` and `gui/effects.rs`)
 never touches samples: live settings (gains, test tone) and meters go through
 `AudioControls` atomics read once per audio callback; the blocking handshake runs on
 a helper thread so the window stays responsive. The cards of its Setup and Diagnostics views follow a user layout
@@ -413,6 +413,61 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
   the console, `instrument_pictures.rs`) is a label for the musician: the server
   shows one instrument per track, deduced from them (`Instrument::of_mix`).
+* **Input effects (client only).** Offered for the inputs whose instrument is Voice,
+  Electric guitar, Acoustic guitar or Bass (`gui/effects.rs` says which effects each has; an input keeps
+  separate settings for each). Each one goes through its own `nmp_core::effects::InputChain` as
+  soon as it is read, at the device's rate, sample by sample: noise gate, low cut (40-240
+  Hz, 12 dB/octave), octaver, auto-wah, compressor (soft knee, 5 ms attack, 120 ms release, **no lookahead**;
+  its detector hears the input with the track's GAIN), gain, drive, cabinet, three-band EQ,
+  chorus and delay. The amp has two saturating stages: lows are cut and upper mids pushed
+  before them, the lows come back after. They run at 8 times the rate against aliasing,
+  without the usual delay of oversampling: the extra points are interpolated between the
+  previous sample and the current one, and a recursive filter is the only one before coming
+  back down. The built-in cabinet is made of recursive filters; a cabinet file (IR, at most
+  21 ms, silence at its start removed) is applied by direct convolution, not by blocks. It
+  reaches the callback through a `try_lock` and a version, and is copied into memory
+  allocated beforehand. Amp and cabinet round off an attack like the ones they imitate: the
+  sound starts at the same sample, half of a click is out 7 samples (0.15 ms) later with
+  the whole guitar chain, and the phase of their filters is worth about 0.3 ms between 1
+  and 2.5 kHz and 1 ms at 220 Hz. Low cuts also hold back the body of the notes just above them
+  (their attack and upper partials are not), by 8 ms on the low E with steep ones as in real
+  amps and speakers. So the only one before the distortion is of the first order, and the
+  built-in cabinet has none: with the ready-made sounds, about 3 ms at 82 Hz, 2 ms at 110 Hz,
+  1 ms at 147 Hz (tested). For a **bass** the amp lets the lows (one-pole split at 350 Hz) go around
+  the distortion, clean, a gentle treble cut (first order, 1.3 kHz) before it keeps the hiss
+  of the pickups from being brought up behind the notes, and its cabinet has no low cut, so that the body of a note is less
+  than 1.5 ms late down to 41 Hz (tested too). The octaver flips the polarity of the lowest
+  partial one cycle out of two, like the first octave pedals, instead of shifting the pitch,
+  which would need to hear some cycles first; the auto-wah is a resonant filter (up to 5 ms
+  at its resonance, that is its sound), and part of the bass goes around it. GAIN comes after the
+  amp: it changes its loudness, not its sound. Every output sample comes
+  from the current input sample and past ones, so no added latency. The echoes are
+  returned apart and added to the sound. The delay follows the band's tempo if asked: the
+  GUI turns the beat of `ClickInfo` into a time. Settings reach the callback as plain
+  numbers (`InputEffects::to_params`) through atomics, read once per block; switches fade
+  over ~5 ms and a new delay time crossfades. Measured per 64 samples at ~3.5 µs
+  with every voice effect on, ~13 µs with every guitar effect and a cabinet file, ~20 µs with every bass effect (more
+  with a long cabinet file). With everything off the input is sent bit-exact.
+* **Input reverb (client only).** After the effects above. The
+  input callback computes six signals instead of two (`audio::Bus`): the two sent
+  channels, their echoes, and what feeds the reverb of each one (voice and echoes, after the strip's fader and mute, times
+  the loudness chosen for that input; the pan does not apply). `nmp_core::reverb` returns the **tail alone**, which is added to
+  the sent channels: the voice never goes through a delay line, so no added latency, and
+  the protocol, the upload and the server are unchanged. It is a feedback delay network
+  (four all-pass diffusers, eight damped lines of 24 to 71 ms, Hadamard matrix; ~1.5 s
+  of decay) with preallocated memory, measured at ~2 µs per 64 samples. Mono and stereo
+  use one reverb (a wide tail in stereo); "2 tracks" mode has one per track, so that a
+  track never carries the tail of the other. With a tail, the sum goes through the same
+  memoryless limiter as the input mixer; without one (switched off, or silence for
+  ~0.1 s after the tail) the reverb sleeps and the inputs are sent bit-exact. It runs at
+  48 kHz, after the device-rate conversion. The local monitor plays what is sent, or with
+  "Reverb, delay" (offered while an input has one of them on) the tail and echoes alone, for musicians who hear their voice through their
+  interface's direct monitoring: the few ms of the software monitor then only add to the
+  pre-delay of the reverb. The test tone never feeds the reverb. A
+  test runs the whole capture path without and with each effect, then all of them: every packet
+  must leave after the same input sample, and the voice stay at the same place in it. In the GUI, `gui/effects.rs` maps each instrument to its effects
+  (`effects_for`); an effect that would delay the sound (lookahead, block processing) has
+  no place there.
 * **Tuner (client only).** While it is open on an input, the input callback copies that
   input's raw samples (before any gain) into a lock-free ring and zeroes its level in
   what is sent (`audio::Router::tune`): its mixer strip, its track, or both sides of a

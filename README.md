@@ -453,9 +453,9 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
-The window has three views. **Setup** holds the session, the audio interface, and what
+The window has four views. **Setup** holds the session, the audio interface, and what
 you send and hear. **Mixer** can be opened when **Mixer** is chosen under Channels: the
-faders of your inputs. **Diagnostics** shows where the latency comes from. **Connect** is
+faders of your inputs. **Effects** holds the effects of your voice, guitars and bass. **Diagnostics** shows where the latency comes from. **Connect** is
 at the top right, in every view. The bar at the bottom always shows the round trip,
 jitter buffer, device block and dropouts; a click on it opens Diagnostics.
 
@@ -485,9 +485,13 @@ strip in the console; with the mixer it follows from the instruments of its stri
 of a drum kit show as Drums, a guitar and a voice as Guitar + voice, other mixes as
 Other), **Input gain** (one per track in "2 tracks" mode; it is also your
 strip's GAIN knob in the console, which an admin or a soundcheck may set: the slider
-follows), the level sent, and a test tone.
+follows), the level sent, and a test tone. An instrument that has
+effects (for now **Voice**, **Electric guitar**, **Acoustic guitar** and **Bass**) shows an **Effects** button next to it, with the ones that are on.
 
-*You hear*: local monitor (prefer your interface's direct monitoring), **Output**
+*You hear*: local monitor (prefer your interface's direct monitoring). While an input has its
+reverb or delay on, a menu chooses what the local monitor plays: **Everything** (direct monitoring
+off, or you hear yourself twice) or **Reverb, delay** only (direct monitoring on: your interface
+already gives you your sound, without delay), **Output**
 (headphones level), **Return mix** (stereo, or mono for half the download), jitter buffer
 with **Auto** mode (it then shows the size it chose; off: a fixed size of your choice) and
 the local click. **Local click** (ahead of time, on by default) plays the
@@ -504,9 +508,58 @@ only. **Half step down** is for E flat tuning, **Chromatic** takes any note, and
 has **4** or **5 strings**. The band does not hear that input until you close the tuner;
 your other inputs are still sent.
 
-**Mixer**: one strip per input — instrument picture, mute, tuner, pan or track, fader,
-input meter — then the master gain (the input gain of *You send*) and the level sent. A
+**Mixer**: one strip per input — instrument picture, mute, tuner, **FX** (effects of a voice, a
+guitar or a bass), pan or track, fader, input meter — then the master gain (the input gain of *You
+send*) and the level sent. A
 taller window gives longer faders. The mix goes on whatever the view shown.
+
+**Effects**: your inputs on the left, the effects of the chosen one on the right, each with
+its switch and knobs (drag up or down, double-click for the default), and **All effects** to
+compare with the plain sound. Each input has its own, in the order the sound goes through
+them. For a voice:
+
+- **Low cut**: removes pops, rumble and stand noise.
+- **Compressor**: evens out soft and loud notes. Set your input gain first (or run a
+  soundcheck): it works on the level you send.
+- **EQ**: low, mid and high.
+- **Delay**: echoes, at a free time or on the band's tempo (1/4, dotted 1/8 or 1/8 note;
+  known once connected, with **Local click** on).
+- **Reverb**: the sound of a room.
+
+For an electric guitar plugged straight into the interface (instrument input):
+
+- **Noise gate**: silence between the notes. Raise the threshold until the noise stops.
+- **Gain**: pushes the amp harder; **Compress** evens out the notes, for clean sounds.
+- **Amp**: **Clean**, **Crunch** (British rock amp) or **Lead**.
+- **Cabinet**: the sound of a guitar speaker. Keep it on with the amp; leave both off if
+  your own amplifier or pedalboard already does it. To use your own cabinet responses (IR,
+  WAV files), drop them on the window or put them in the folder that the menu opens.
+- **EQ**, **Delay** and **Reverb** as above, and **Chorus**: wider, slightly moving.
+
+For an acoustic guitar: **Low cut** (boom of the body), **Compressor**, **EQ**, **Chorus** and
+**Reverb**, as above.
+
+For a bass plugged straight into the interface (instrument input):
+
+- **Noise gate**, **Compressor** and **EQ** as above, the EQ tuned for a bass.
+- **Octaver**: adds the note one octave below. One note at a time, no chords.
+- **Auto-wah**: a filter that opens with each note, for funk. **Sense** sets how easily.
+- **Amp**: distorts what is above the lows, which go around it and keep their weight.
+- **Cabinet**: a bass speaker, or your own files, as for a guitar.
+
+The menu at the top holds the sounds. **Save as…** keeps all the settings of the input's
+effects under a name (with the cabinet file of a guitar or bass); choose it again later to get them
+back, or save under the same name to replace it. Each instrument has its own list. There
+are also ready-made sounds to start from: **Clean**, **Funk** (snappy, for sixteenth notes),
+**Crunch**, **Punk rock** (tight, bright power chords) and **Lead** for an electric guitar;
+**Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock** and **Punk rock** for a bass. They replace the settings of its effects, except
+its cabinet file.
+
+The band hears them, and so do you in your local monitor. The sound itself is not delayed by
+any of them: only the echoes and the reverb come after it. With direct monitoring you hear
+your plain sound: the effects other than delay and reverb are then for the band only. To
+play with the amp in your ears, switch direct monitoring off and raise the local monitor,
+which adds the delay of your audio buffer: keep that one small.
 
 **Diagnostics**: tiles show round trip (with the link mode of each direction),
 jitter buffer, device block and **dropouts of the last 20 s** with a per-second curve
