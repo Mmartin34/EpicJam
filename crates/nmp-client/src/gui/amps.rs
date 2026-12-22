@@ -28,11 +28,21 @@ pub(super) const SHELF: Shelf = Shelf {
     ],
 };
 
-/// The amps to choose from: the included ones and those of `folder`.
-pub(super) fn list(folder: &Path) -> Vec<String> {
+/// Whether a capture that EpicJam includes or downloads was made for a bass (their names say it);
+/// `None`: one of the musician's own files, which could be for anything.
+fn for_bass(name: &str) -> Option<bool> {
+    let known = included_amps::find(name).is_some() || online_amps::find(name).is_some();
+    known.then(|| name.starts_with("6 Bass"))
+}
+
+/// The amps to choose from for an instrument: the included ones and those of `folder`, but not
+/// those made for the other instrument, unless it is the `current` one.
+pub(super) fn list(folder: &Path, source: Source, current: &str) -> Vec<String> {
     let mut names = SHELF.list(folder);
     let included = included_amps::ALL.iter().map(|amp| amp.name.to_owned());
     names.extend(included);
+    let bass = source == Source::Bass;
+    names.retain(|name| for_bass(name).is_none_or(|b| b == bass) || name == current);
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
     names
@@ -442,13 +452,34 @@ pub(super) mod tests {
     fn included_amps_need_no_file_and_the_musicians_come_first() {
         let folder = std::env::temp_dir().join(format!("epicjam-included-{}", std::process::id()));
         let name = included_amps::ALL[0].name;
-        assert_eq!(list(&folder).len(), included_amps::ALL.len());
+        let bass = |folder: &Path| list(folder, Source::Bass, "");
+        assert_eq!(bass(&folder).len(), included_amps::ALL.len());
         assert_ne!(load(&folder, name).unwrap().has_cabinet, Some(false));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(name), standard_file()).unwrap();
         std::fs::write(folder.join("Mine.nam"), rig_file()).unwrap();
-        assert_eq!(list(&folder).len(), included_amps::ALL.len() + 1);
+        assert_eq!(bass(&folder).len(), included_amps::ALL.len() + 1);
         assert_eq!(load(&folder, name).unwrap().has_cabinet, Some(false));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn each_instrument_has_its_own_amps() {
+        let folder = std::env::temp_dir().join(format!("epicjam-lists-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        const BASS: &str = "6 Bass - Tech21 dUg DP3X.nam";
+        const GUITAR: &str = "4 Rock - Marshall JVM.nam";
+        const MINE: &str = "6 Bass amp of mine.nam";
+        for name in [BASS, GUITAR, MINE] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        assert_eq!(list(&folder, Source::Guitar, ""), [GUITAR, MINE]);
+        let bass = list(&folder, Source::Bass, "");
+        assert_eq!(bass.len(), included_amps::ALL.len() + 2);
+        assert!(bass.contains(&BASS.into()) && bass.contains(&MINE.into()));
+        assert!(!bass.contains(&GUITAR.into()));
+        // Chosen before: it stays in sight.
+        assert_eq!(list(&folder, Source::Guitar, BASS), [GUITAR, BASS, MINE]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

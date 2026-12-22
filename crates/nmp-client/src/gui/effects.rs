@@ -929,7 +929,7 @@ fn amp_menu(
                 chosen = Some(AmpChoice::Download);
             }
         }
-        for file in amps::list(folder) {
+        for file in amps::list(folder, source, captured) {
             let label = ui.selectable_label(file == captured, amps::title(&file));
             if label.clicked() {
                 chosen = Some(AmpChoice::Amp(file));

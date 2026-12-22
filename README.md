@@ -555,7 +555,8 @@ under the effects, or in the menu of the Amp card. They come straight from
 [where they are published](https://github.com/pelennor2170/NAM_models), under the GNU GPL v3, and
 are not part of EpicJam. Many others are free, for example on
 [TONE3000](https://www.tone3000.com): drop one on the window, or put it in the folder that the
-same menu opens. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
+same menu opens. The menu of a guitar does not show the bass amps, nor the other way round; your own files
+are in both. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
 come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
 speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
 always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
