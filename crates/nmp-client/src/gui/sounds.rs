@@ -241,11 +241,14 @@ impl ClientApp {
 
     /// The ready-made sounds whose real amp cannot play here become their built-in version:
     /// the settings made for one amp are wrong for another. Checked at every redraw: the rate
-    /// of the interface is only known once it is opened. `true` if there were some.
+    /// of the interface is only known once it is opened. An amp found too heavy may only have
+    /// been measured at a bad time: that is no reason to change what is saved. `true` if there
+    /// were some.
     pub(super) fn fit_ready_made(&mut self) -> bool {
         let mut changed = false;
         for input in 0..self.effect_inputs() {
-            if !self.has_cabinet(input) || self.amp(input).is_empty() {
+            let amp = self.amp(input);
+            if !self.has_cabinet(input) || amp.is_empty() || self.amps.too_heavy(amp) {
                 continue;
             }
             let Some(mut problem) = self.amp_problem(input) else {
@@ -689,6 +692,33 @@ pub(super) mod tests {
             app.send_effects();
             assert_eq!((app.amp(0), app.amp_warning(0)), (file, None));
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_busy_computer_does_not_change_the_settings() {
+        use super::super::amps::tests::refuse_as_too_heavy;
+        let folder = std::env::temp_dir().join(format!("epicjam-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = app();
+        app.amps.folder = Some(folder.clone());
+        app.settings.instruments[0] = "electric-guitar".into();
+        let (file, effects) = with_captured_amp(ReadyMade::PunkRock);
+        let any = crate::captured_amp::tests::standard_file();
+        std::fs::write(folder.join(file), any).unwrap();
+        refuse_as_too_heavy(&mut app, file);
+        *app.amp_mut(0) = file.into();
+        app.set_sound(0, effects, ready_made(ReadyMade::PunkRock).1);
+        app.send_effects();
+        assert!(app.amp_warning(0).unwrap().contains("choose the same"));
+        assert_eq!(app.amp(0), file);
+        assert_eq!(*app.effects_mut(0).0, effects);
+        assert_eq!(app.sound_name(0).as_deref(), Some("Punk rock"));
+        // Chosen again, at a better time.
+        app.load_ready_made(0, ReadyMade::PunkRock);
+        app.send_effects();
+        assert_eq!((app.amp(0), app.amp_warning(0)), (file, None));
+        assert!(app.amps.get(file).is_some());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

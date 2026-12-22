@@ -426,7 +426,8 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   back down. The built-in cabinet is made of recursive filters; a cabinet file (IR, at most
   21 ms, silence at its start removed) is applied by direct convolution, not by blocks. It
   reaches the callback through a `try_lock` and a version, and is copied into memory
-  allocated beforehand. Amp and cabinet round off an attack like the ones they imitate: the
+  allocated beforehand, between a fade out and a fade in of ~5 ms if the cabinet is heard
+  (`leave_cabinet`, `set_cabinet`): an instant change would click. Amp and cabinet round off an attack like the ones they imitate: the
   sound starts at the same sample, half of a click is out 7 samples (0.15 ms) later with
   the whole guitar chain, and the phase of their filters is worth about 0.3 ms between 1
   and 2.5 kHz and 1 ms at 220 Hz. Low cuts also hold back the body of the notes just above them
@@ -476,9 +477,12 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   it would add delay on both sides, so a capture made at another rate than the device's is not
   played, the built-in amp is, and the GUI says why. In that case the cabinet comes back if the
   capture had its own (`ClientApp::needs_cabinet`), and a ready-made sound changes to its
-  built-in version (`fit_ready_made`), as settings made for one amp are wrong for another. A
+  built-in version (`fit_ready_made`), as settings made for one amp are wrong for another. Not
+  when it was refused for its load, though: the computer may only have been busy at that time. The
+  file is measured again at once, then when the musician chooses it again, and the settings stay. A
   file is measured once, then remembered, even refused, and a step of the measure gives up after
-  half a second: the window waits meanwhile. New amps are read before any setting is sent, so
+  half a second, the silence that settles the network included (`starts_quickly`): the window
+  waits meanwhile. New amps are read before any setting is sent, so
   that the old amp is never heard with the settings of the next one.
 * **Input reverb (client only).** After the effects above. The
   input callback computes six signals instead of two (`audio::Bus`): the two sent
@@ -493,8 +497,9 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   memoryless limiter as the input mixer; without one (switched off, or silence for
   ~0.1 s after the tail) the reverb sleeps and the inputs are sent bit-exact. It runs at
   48 kHz, after the device-rate conversion. The local monitor plays what is sent, or with
-  "Reverb, delay" (offered while an input has one of them on) the tail and echoes alone, for musicians who hear their voice through their
-  interface's direct monitoring: the few ms of the software monitor then only add to the
+  "Reverb, delay" (offered while an input has one of them on) the tail and echoes alone, even once
+  they are switched off (the plain sound would come back on top of the direct one), for musicians
+  who hear their voice through their interface's direct monitoring: the few ms of the software monitor then only add to the
   pre-delay of the reverb. The test tone never feeds the reverb. A
   test runs the whole capture path without and with each effect, then all of them: every packet
   must leave after the same input sample, and the voice stay at the same place in it. In the GUI, `gui/effects.rs` maps each instrument to its effects

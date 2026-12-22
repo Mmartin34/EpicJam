@@ -5,7 +5,7 @@
 use super::files::Shelf;
 use super::{included_amps, online_amps};
 use super::{ClientApp, InputMode, MIXER_STRIPS};
-use crate::captured_amp::{AmpFile, MAX_FILE_BYTES};
+use crate::captured_amp::{AmpFile, Refused, MAX_FILE_BYTES};
 use nmp_core::effects::{Drive, Source};
 use std::borrow::Cow;
 use std::path::Path;
@@ -79,7 +79,7 @@ fn missing(folder: &Path, name: &str) -> bool {
     online_amps::find(name).is_some() && !folder.join(name).exists()
 }
 
-fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, String> {
+fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, Refused> {
     // The musician's own file first, if both have the same name.
     let bytes = match (SHELF.read(folder, name), included_amps::find(name)) {
         (Ok(bytes), _) => Cow::Owned(bytes),
@@ -88,11 +88,12 @@ fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, String> {
             return Err(format!(
                 "{} is not on this computer: download it from the menu of the Amp card.",
                 title(name)
-            ));
+            )
+            .into());
         }
-        (Err(e), None) => return Err(e),
+        (Err(e), None) => return Err(e.into()),
     };
-    let file = AmpFile::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+    let file = AmpFile::from_bytes(&bytes).map_err(|e| e.about(name))?;
     tracing::info!(name, load = file.load, "captured amp");
     Ok(Arc::new(file))
 }
@@ -102,7 +103,7 @@ fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, String> {
 pub(super) struct Amps {
     /// Those that were read, by name, or why they cannot be played: never measured again
     /// unless the musician asks for it.
-    files: Vec<(String, Result<Arc<AmpFile>, String>)>,
+    files: Vec<(String, Result<Arc<AmpFile>, Refused>)>,
     /// Handed to the audio callback; empty: the built-in amp.
     sent: [Option<String>; MIXER_STRIPS],
     /// What else there is to say about the amp of an input, for the instrument it had.
@@ -120,12 +121,22 @@ impl Amps {
         SHELF.folder()
     }
 
-    fn read(&self, name: &str) -> Option<&Result<Arc<AmpFile>, String>> {
+    fn read(&self, name: &str) -> Option<&Result<Arc<AmpFile>, Refused>> {
         self.files.iter().find(|(n, _)| n == name).map(|(_, f)| f)
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<AmpFile>> {
         self.read(name)?.as_ref().ok()
+    }
+
+    /// Why a file cannot be played, once it was read.
+    fn refused(&self, name: &str) -> Option<&Refused> {
+        self.read(name)?.as_ref().err()
+    }
+
+    /// Refused for the time it took, perhaps only because the computer was busy.
+    pub fn too_heavy(&self, name: &str) -> bool {
+        self.refused(name).is_some_and(|e| e.too_heavy)
     }
 }
 
@@ -194,6 +205,12 @@ impl ClientApp {
     pub(super) fn amp_problem(&self, input: usize) -> Option<String> {
         let file = match self.amps.read(self.amp(input))? {
             Ok(file) => file,
+            Err(e) if e.too_heavy => {
+                return Some(format!(
+                    "Built-in amp used instead. {e}. If the computer was only busy with \
+                     something else, choose the same amp or sound again."
+                ));
+            }
             Err(e) => return Some(format!("Built-in amp used instead. {e}")),
         };
         let khz = |rate: u32| rate as f32 / 1000.0;
@@ -223,7 +240,7 @@ impl ClientApp {
     /// New files came: the amps that could not be read are read again.
     pub(super) fn retry_amps(&mut self) {
         for input in 0..self.effect_inputs() {
-            if matches!(self.amps.read(self.amp(input)), Some(Err(_))) {
+            if self.amps.refused(self.amp(input)).is_some() {
                 self.reload_amp(input);
             }
         }
@@ -236,8 +253,7 @@ impl ClientApp {
     /// Another sound was chosen: its amp is read, or read again if it could not be.
     pub(super) fn set_amp(&mut self, input: usize, amp: String) {
         self.amps.notices[input] = None;
-        let failed = matches!(self.amps.read(&amp), Some(Err(_)));
-        if failed || self.amp(input) != amp {
+        if self.amps.refused(&amp).is_some() || self.amp(input) != amp {
             *self.amp_mut(input) = amp;
             self.reload_amp(input);
         }
@@ -246,9 +262,13 @@ impl ClientApp {
     /// The amp of an input changed: its file is read again, even if it is the same one.
     pub(super) fn reload_amp(&mut self, input: usize) {
         let name = self.amp_mut(input).clone();
+        // The other inputs that wait for this file get it too. If it already plays there, it is
+        // not interrupted.
+        let refused = self.amps.refused(&name).is_some();
         self.amps.files.retain(|(n, _)| *n != name);
         for slot in 0..MIXER_STRIPS {
-            if self.input_of_slot(slot) == Some(input) {
+            let waits = refused && self.amps.sent[slot].as_ref() == Some(&name);
+            if waits || self.input_of_slot(slot) == Some(input) {
                 self.amps.sent[slot] = None;
             }
         }
@@ -276,7 +296,10 @@ impl ClientApp {
 
     pub(super) fn drop_amp(&mut self, input: usize, source: &Path) {
         // Measured once it is chosen, like the others.
-        let check = |bytes: &[u8]| AmpFile::from_bytes(bytes).map(|_| ());
+        let check = |bytes: &[u8]| match AmpFile::from_bytes(bytes) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
         match SHELF.import(&SHELF.folder(), source, check) {
             Ok(name) => self.choose_amp(input, name),
             Err(e) => self.set_amp_notice(input, e),
@@ -325,7 +348,7 @@ impl ClientApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Settings, View};
     use super::*;
     use crate::captured_amp::tests::{plain, rig_file, standard, standard_file};
@@ -338,6 +361,13 @@ mod tests {
         let mut app = ClientApp::with_settings(settings, false);
         app.view = View::Effects;
         app
+    }
+
+    /// As if the computer had been busy while the file was measured.
+    pub(in super::super) fn refuse_as_too_heavy(app: &mut ClientApp, name: &str) {
+        let refused = Refused::too_heavy("60 % of a processor core").about(name);
+        app.amps.files.retain(|(n, _)| n != name);
+        app.amps.files.push((name.into(), Err(refused)));
     }
 
     /// As if the file had been read.
@@ -428,7 +458,10 @@ mod tests {
         let (folder, elsewhere) = (root.join("amps"), root.join("downloads"));
         std::fs::create_dir_all(&elsewhere).unwrap();
         let source = elsewhere.join("Plexi.nam");
-        let check = |bytes: &[u8]| AmpFile::from_bytes(bytes).map(|_| ());
+        let check = |bytes: &[u8]| {
+            let read = AmpFile::from_bytes(bytes);
+            read.map(|_| ()).map_err(|e| e.to_string())
+        };
         std::fs::write(&source, "not a capture").unwrap();
         assert!(SHELF.import(&folder, &source, check).is_err());
         assert!(SHELF.list(&folder).is_empty());
@@ -550,6 +583,37 @@ mod tests {
         *app.amp_mut(0) = "Gone.nam".into();
         app.send_effects();
         assert!(cabinet(&app));
+    }
+
+    #[test]
+    fn a_file_that_comes_is_played_by_every_input_that_waited_for_it() {
+        let folder = std::env::temp_dir().join(format!("epicjam-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for retry in [(|app| app.retry_amps()) as fn(&mut ClientApp), |app| {
+            app.set_amp(0, "Shared.nam".into())
+        }] {
+            let mut app = guitar(false);
+            app.settings.instruments[1] = "electric-guitar".into();
+            app.settings.input_mode = InputMode::Split;
+            app.amps.folder = Some(folder.clone());
+            for input in 0..2 {
+                *app.amp_mut(input) = "Shared.nam".into();
+            }
+            app.send_effects();
+            assert!(app.amp_warning(0).is_some() && app.amp_warning(1).is_some());
+            std::fs::write(folder.join("Shared.nam"), rig_file()).unwrap();
+            retry(&mut app);
+            let sent = app.read_amps();
+            let playing = sent.iter().filter(|(_, file)| file.is_some());
+            assert!(playing.map(|(slot, _)| *slot).eq([0, 1]));
+            assert_eq!((app.amp_warning(0), app.amp_warning(1)), (None, None));
+            // Chosen again by one of them: the other one goes on playing.
+            app.reload_amp(0);
+            let sent = app.read_amps();
+            assert_eq!(sent.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0]);
+            std::fs::remove_file(folder.join("Shared.nam")).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

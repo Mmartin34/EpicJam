@@ -1324,6 +1324,10 @@ struct Speaker {
     built_in: [Biquad; 8],
     bright: Biquad,
     response: Response,
+    /// Fade around a change of response, which would click.
+    level: f32,
+    /// Another response is waiting: fades out.
+    leaving: bool,
 }
 
 impl Speaker {
@@ -1332,6 +1336,8 @@ impl Speaker {
             built_in: Default::default(),
             bright: Biquad::default(),
             response: Response::new(),
+            level: 1.0,
+            leaving: false,
         }
     }
 
@@ -1339,6 +1345,7 @@ impl Speaker {
         self.built_in = Default::default();
         self.bright = Biquad::default();
         self.response.past.fill(0.0);
+        (self.level, self.leaving) = (1.0, false);
     }
 
     fn design(&mut self, source: Source, bright: f32, rate: f32) {
@@ -1376,7 +1383,8 @@ impl Speaker {
         } else {
             self.built_in.iter_mut().fold(x, |x, b| b.process(x))
         };
-        self.bright.process(x)
+        self.level = towards(self.level, if self.leaving { 0.0 } else { 1.0 });
+        self.bright.process(self.level * x)
     }
 }
 
@@ -1680,10 +1688,25 @@ impl InputChain {
         self.echo_time = ((ms / 1000.0 * rate) as usize).clamp(1, self.echo.line.len() - 1);
     }
 
+    /// Another cabinet response is waiting: the current one fades out over the next samples
+    /// (~5 ms). `true`: it is silent, call [`Self::set_cabinet`].
+    pub fn leave_cabinet(&mut self) -> bool {
+        let (switch, speaker) = &mut self.cabinet;
+        speaker.leaving = switch.wet > 0.0;
+        !speaker.leaving || speaker.level == 0.0
+    }
+
     /// Cabinet response of this input, at 48 kHz (`crate::cabinet`); empty: the built-in
-    /// speaker. Copied: neither allocates nor blocks.
+    /// speaker. Copied: neither allocates nor blocks. It fades in if the cabinet is heard; see
+    /// [`Self::leave_cabinet`] for the one before.
     pub fn set_cabinet(&mut self, ir: &[f32]) {
-        self.cabinet.1.response.load(ir, self.rate);
+        let (switch, speaker) = &mut self.cabinet;
+        speaker.response.load(ir, self.rate);
+        for filter in &mut speaker.built_in {
+            filter.z = [0.0; 2];
+        }
+        speaker.level = if switch.wet > 0.0 { 0.0 } else { 1.0 };
+        speaker.leaving = false;
     }
 
     /// Something is on, fading out or still echoing.
@@ -2157,6 +2180,50 @@ mod tests {
         let mut c = chain(|s| s.cabinet.on = true);
         c.set_cabinet(&[f32::NAN; 3 * MAX_TAPS]);
         assert_eq!(c.process(0.5, 1.0).0, 0.5 * (1.0 - Switch::STEP));
+    }
+
+    #[test]
+    fn a_cabinet_changes_without_a_click() {
+        const BLOCK: usize = 64;
+        let ir = |sign: f32| -> Vec<f32> {
+            let tap = |i: usize| sign * 0.05 * (-(i as f32) / 40.0).exp();
+            (0..500).map(tap).collect()
+        };
+        let input = |i: usize| 0.3 * (std::f32::consts::TAU * 110.0 * i as f32 / 48_000.0).sin();
+        let responses = [vec![], ir(1.0), ir(-1.0)];
+        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+            let mut c = chain(|s| s.cabinet.on = true);
+            c.set_cabinet(&responses[from]);
+            let mut waiting = false;
+            let mut out = Vec::new();
+            for block in 0..300 {
+                waiting |= block == 100;
+                if waiting && c.leave_cabinet() {
+                    c.set_cabinet(&responses[to]);
+                    waiting = false;
+                    assert!((104..=106).contains(&block), "{block}");
+                }
+                out.extend((0..BLOCK).map(|i| c.process(input(block * BLOCK + i), 1.0).0));
+            }
+            assert!(!waiting);
+            // No step larger than those of the sound itself.
+            let step = |out: &[f32]| {
+                let steps = out.windows(2).map(|y| (y[1] - y[0]).abs());
+                steps.fold(0.0, f32::max)
+            };
+            let steady = step(&out[50 * BLOCK..100 * BLOCK]).max(step(&out[200 * BLOCK..]));
+            let change = step(&out[99 * BLOCK..200 * BLOCK]);
+            assert!(change < 1.3 * steady, "{from} to {to}: {change} {steady}");
+            // Then exactly the new one, at its full level.
+            let mut fresh = chain(|s| s.cabinet.on = true);
+            fresh.set_cabinet(&responses[to]);
+            for (i, y) in out.iter().enumerate() {
+                let wanted = fresh.process(input(i), 1.0).0;
+                assert!(i < 200 * BLOCK || (y - wanted).abs() < 1e-4, "{i}");
+            }
+        }
+        // Not heard: at once.
+        assert!(chain(|_| {}).leave_cabinet());
     }
 
     #[test]

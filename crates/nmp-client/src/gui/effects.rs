@@ -231,12 +231,15 @@ impl ClientApp {
             if self.cabinets_sent[slot].as_ref() == Some(&name) {
                 continue;
             }
-            let ir = cabinets::load(&cabinets::SHELF.folder(), &name).unwrap_or_else(|e| {
-                tracing::warn!("cabinet file: {e}");
-                self.cabinet_error = Some(format!("Built-in cabinet used instead. {e}"));
-                Vec::new()
-            });
-            self.controls.set_cabinet(slot, &ir);
+            let read = cabinets::load(&cabinets::SHELF.folder(), &name);
+            if let Some(input) = input {
+                self.cabinet_errors[input] = read.as_ref().err().map(|e| {
+                    tracing::warn!("cabinet file: {e}");
+                    let text = format!("Built-in cabinet used instead. {e}.");
+                    (self.source(input), text)
+                });
+            }
+            self.controls.set_cabinet(slot, &read.unwrap_or_default());
             // Even if it failed: the file is not read again at every redraw, but when the
             // musician asks for it (`reload_cabinet`).
             self.cabinets_sent[slot] = Some(name);
@@ -251,7 +254,22 @@ impl ClientApp {
                 self.cabinets_sent[slot] = None;
             }
         }
-        self.cabinet_error = None;
+        self.cabinet_errors[input] = None;
+    }
+
+    /// Why the chosen cabinet or amp of an input is not heard, or may not be heard well.
+    pub(super) fn sound_problem(&self, input: usize) -> Option<String> {
+        if !self.has_cabinet(input) {
+            return None;
+        }
+        let source = self.source(input);
+        let cabinet = self.cabinet_errors[input].as_ref();
+        let cabinet = cabinet.filter(|(s, _)| *s == source);
+        match (cabinet, self.amp_warning(input)) {
+            (Some((_, cabinet)), Some(amp)) => Some(format!("{cabinet} {amp}")),
+            (Some((_, cabinet)), None) => Some(cabinet.clone()),
+            (None, amp) => amp,
+        }
     }
 
     /// A cabinet or a captured amp dropped on the window goes to the guitar or bass that is
@@ -275,7 +293,7 @@ impl ClientApp {
                 self.effects_mut(input).0.cabinet.on = true;
                 self.reload_cabinet(input);
             }
-            Err(e) => self.cabinet_error = Some(e),
+            Err(e) => self.cabinet_errors[input] = Some((self.source(input), e)),
         }
     }
 
@@ -492,10 +510,7 @@ impl ClientApp {
             .with_min_y(area.top() + HEAD_H + rows * (EFFECT_H + GAP))
             .with_max_y(area.bottom() - TIP_H);
         let tip = area.with_min_y(area.bottom() - TIP_H + GAP);
-        let mut problem = None;
-        if self.has_cabinet(input) {
-            problem = self.cabinet_error.clone().or(self.amp_warning(input));
-        }
+        let problem = self.sound_problem(input);
         if self.has_cabinet(input) && self.offers_download() {
             if free.height() >= OFFER_H {
                 self.download_offer(ui, free.with_max_y(free.top() + OFFER_H));
@@ -786,13 +801,19 @@ impl ClientApp {
                 "The band hears your effects. To hear them too, raise Local monitor in Setup."
             };
             (text, WARN)
-        } else if self.settings.monitor_reverb_only && self.tails_in_use() {
+        } else if self.settings.monitor_reverb_only {
             if amp {
                 // An amp that is not heard is not what a guitarist expects.
                 let text = "You only hear the reverb and delay from here. To hear the amp, \
                             choose Everything next to Local monitor, in Setup, and switch off \
                             your interface's direct monitoring.";
                 return (text, WARN);
+            }
+            if !self.tails_in_use() {
+                let text = "You hear nothing of yourself from here: Local monitor, in Setup, \
+                            plays the reverb and delay alone, and none is on. Your interface's \
+                            direct monitoring gives you your sound.";
+                return (text, MUTED);
             }
             let text = "You hear the reverb and delay alone from here, over your interface's \
                         direct monitoring. The other effects are for the band.";

@@ -29,7 +29,7 @@ use eframe::egui::{
 use layout::{Card, CardLayout, Zone};
 use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::diag::{Analysis, LatencyReport, Path};
-use nmp_core::effects::InputEffects;
+use nmp_core::effects::{InputEffects, Source};
 use nmp_core::instrument::Instrument;
 use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
@@ -320,9 +320,10 @@ pub struct ClientApp {
     view: View,
     /// Input shown in the Effects view.
     effects_input: usize,
-    /// Cabinet files handed to the audio callback, and why the last one could not be.
+    /// Cabinet files handed to the audio callback.
     cabinets_sent: [Option<String>; MIXER_STRIPS],
-    cabinet_error: Option<String>,
+    /// Why the one of an input could not be, for the instrument it had.
+    cabinet_errors: [Option<(Source, String)>; MIXER_STRIPS],
     amps: amps::Amps,
     /// Saved sound chosen last: the name proposed by "Save as…".
     last_sound: String,
@@ -479,7 +480,7 @@ impl ClientApp {
             view: View::Setup,
             effects_input: 0,
             cabinets_sent: Default::default(),
-            cabinet_error: None,
+            cabinet_errors: Default::default(),
             amps: Default::default(),
             last_sound: String::new(),
             sound_dialog: None,
@@ -804,9 +805,10 @@ impl ClientApp {
         }
         // Mixer levels and effects are applied live: a few atomic stores per redraw.
         self.send_effects();
-        // Without a reverb or echoes to play, the monitor must not go silent.
-        let reverb_only = self.settings.monitor_reverb_only && self.tails_in_use();
-        self.controls.set_monitor_reverb_only(reverb_only);
+        // Even without a reverb or echoes left to play: who chose that has direct monitoring
+        // on, and would hear their inputs twice.
+        self.controls
+            .set_monitor_reverb_only(self.settings.monitor_reverb_only);
         // What the band sees follows the strips and their tracks.
         if let Some(session) = self.session() {
             session.set_instruments(self.sent_instruments());

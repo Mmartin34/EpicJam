@@ -425,6 +425,11 @@ impl AudioControls {
         self.monitor_reverb_only.store(on, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn monitor_reverb_only(&self) -> bool {
+        self.monitor_reverb_only.load(Ordering::Relaxed)
+    }
+
     /// Linear headphones level, clamped to 0..=2.
     pub fn set_output_gain(&self, g: f32) {
         store_f32(&self.output_gain, sanitize(g, 2.0));
@@ -1467,7 +1472,8 @@ impl Capture {
             .zip(&mut self.cabinet_versions);
         for (chain, (slot, seen)) in self.effects.iter_mut().zip(cabinets) {
             let version = slot.version.load(Ordering::Acquire);
-            if version != *seen {
+            // The one that is heard fades out first, over the next blocks.
+            if version != *seen && chain.leave_cabinet() {
                 // Being written: at the next block.
                 if let Ok(ir) = slot.ir.try_lock() {
                     chain.set_cabinet(&ir);

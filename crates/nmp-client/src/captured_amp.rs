@@ -10,7 +10,7 @@
 //! [`AmpFile`] is read and measured on the UI thread, which also builds every [`LoadedAmp`]
 //! and frees the ones no longer used; the input callback only swaps them in.
 
-use nam_rs::{Model, NamModel};
+use nam_rs::{Lstm, Model, ModelConfig, NamModel, WaveNet};
 use nmp_core::effects::{InputChain, InputEffects, Source};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,46 @@ fn drive_gain(amount: f32) -> f32 {
     gain(DRIVE_DB.0 + (DRIVE_DB.1 - DRIVE_DB.0) * amount)
 }
 
+/// Why a capture cannot be played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    why: String,
+    /// It took too long to compute: perhaps only because the computer was busy just then.
+    pub too_heavy: bool,
+}
+
+impl Refused {
+    pub fn too_heavy(why: &str) -> Self {
+        Self {
+            why: format!("too heavy for this computer ({why})"),
+            too_heavy: true,
+        }
+    }
+
+    /// The same, about the file `name`.
+    pub fn about(self, name: &str) -> Self {
+        Self {
+            why: format!("{name}: {}", self.why),
+            ..self
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            too_heavy: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// A capture, checked and measured.
 #[derive(Debug)]
 pub struct AmpFile {
@@ -57,32 +97,39 @@ pub struct AmpFile {
 }
 
 impl AmpFile {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
         let model = NamModel::from_slice(bytes).map_err(|e| format!("not usable ({e})"))?;
-        let mut amp = Model::from_nam(&model).map_err(|e| format!("not usable ({e})"))?;
+        // Too heavy: once more, in case something else kept the computer busy.
+        match Self::measure(&model) {
+            Err(e) if e.too_heavy => Self::measure(&model),
+            measured => measured,
+        }
+    }
+
+    fn measure(model: &NamModel) -> Result<Self, Refused> {
+        // `Model::from_nam` cannot be stopped, and could take minutes.
+        if !starts_quickly(model) {
+            return Err(Refused::too_heavy("it takes too long to start"));
+        }
+        let mut amp = Model::from_nam(model).map_err(|e| format!("not usable ({e})"))?;
         let rate = model.expected_sample_rate().round() as u32;
         if !(8_000..=384_000).contains(&rate) {
-            return Err(format!("made for an unusual rate, {rate} Hz"));
+            return Err(format!("made for an unusual rate, {rate} Hz").into());
         }
         let has_cabinet = model.includes_cab();
         let speaker = has_cabinet != Some(true);
         let mut rest = [0.0];
         amp.process_buffer(&mut rest);
         let [rest] = rest;
-        let too_heavy = |load: &str| {
-            Err(format!(
-                "too heavy for this computer ({load} % of a processor core)"
-            ))
-        };
+        let too_heavy =
+            |load: &str| Err(Refused::too_heavy(&format!("{load} % of a processor core")));
         let Some(late) = delay(&mut amp, rest) else {
             return too_heavy("over 100");
         };
         let late = late as f32 / rate as f32;
         if late > MAX_DELAY {
             let ms = late * 1000.0;
-            return Err(format!(
-                "recorded {ms:.1} ms late, which would delay your sound"
-            ));
+            return Err(format!("recorded {ms:.1} ms late, which would delay your sound").into());
         }
         let input = chord(rate);
         let wanted = loudness(built_in(&input, rate));
@@ -103,7 +150,7 @@ impl AmpFile {
             }
             let level = loudness(sound);
             if !level.is_finite() || level < 1e-5 {
-                return Err("no sound comes out of it".to_owned());
+                return Err("no sound comes out of it".to_owned().into());
             }
             *trim = (wanted / level).min(gain(40.0));
         }
@@ -111,7 +158,7 @@ impl AmpFile {
             return too_heavy(&format!("{:.0}", load * 100.0));
         }
         Ok(Self {
-            model,
+            model: model.clone(),
             rate,
             has_cabinet,
             load,
@@ -130,6 +177,41 @@ impl AmpFile {
             trim: self.trim,
             rest: self.rest,
         }))
+    }
+}
+
+/// Whether the silence that settles a new model takes less than [`PATIENCE`] to compute. A
+/// file can ask for 20 s of it, of a network of any size.
+fn starts_quickly(model: &NamModel) -> bool {
+    let mut parts = Vec::new();
+    parts_of(model, &mut parts);
+    // In a chain of models, each one also waits for those before it to settle.
+    let samples = |amp: &Model| amp.prewarm_samples() + amp.receptive_field();
+    let all: usize = parts.iter().map(samples).sum();
+    let start = Instant::now();
+    parts.iter_mut().all(|amp| {
+        let mut left = all;
+        while left > 0 && start.elapsed() < PATIENCE {
+            let block = left.min(BLOCK);
+            amp.process_buffer(&mut [0.0; BLOCK][..block]);
+            left -= block;
+        }
+        left == 0
+    })
+}
+
+/// The networks a model is made of, not settled. Those that cannot be built are left out:
+/// `Model::from_nam` then says why.
+fn parts_of(model: &NamModel, parts: &mut Vec<Model>) {
+    match &model.config {
+        ModelConfig::WaveNet(_) => {
+            parts.extend(WaveNet::new(model).map(|m| Model::WaveNet(Box::new(m))));
+        }
+        ModelConfig::Lstm(_) => parts.extend(Lstm::new(model).map(Model::Lstm)),
+        ModelConfig::Slimmable(all) => all.submodels.iter().for_each(|m| parts_of(&m.model, parts)),
+        ModelConfig::Sequential(all) => all.models.iter().for_each(|m| parts_of(m, parts)),
+        // A plain response has nothing to settle.
+        _ => {}
     }
 }
 
@@ -459,7 +541,8 @@ pub mod tests {
                 "config": { "receptive_field": 1000, "bias": false },
                 "weights": weights,
             });
-            AmpFile::from_bytes(file.to_string().as_bytes()).map(|_| ())
+            let read = AmpFile::from_bytes(file.to_string().as_bytes());
+            read.map(|_| ()).map_err(|e| e.to_string())
         };
         assert_eq!(late(0), Ok(()));
         assert_eq!(late(40), Ok(()));
@@ -508,8 +591,37 @@ pub mod tests {
         let start = Instant::now();
         let e = AmpFile::from_bytes(file.as_bytes()).unwrap_err();
         println!("{e}, in {:?}", start.elapsed());
-        assert!(e.contains("too heavy"), "{e}");
-        assert!(start.elapsed() < 4 * PATIENCE);
+        assert!(e.too_heavy, "{e}");
+        assert!(start.elapsed() < 6 * PATIENCE);
+    }
+
+    /// A small file, but 22 s of silence to compute before its first sound.
+    #[test]
+    fn a_capture_far_too_long_to_start_is_refused_quickly() {
+        let mut file: serde_json::Value = serde_json::from_str(&standard_file()).unwrap();
+        for layer in file["config"]["layers"].as_array_mut().unwrap() {
+            let dilations = layer["dilations"].as_array_mut().unwrap();
+            *dilations.last_mut().unwrap() = 250_000.into();
+        }
+        let bytes = file.to_string();
+        let model = NamModel::from_slice(bytes.as_bytes()).unwrap();
+        let samples = WaveNet::new(&model).unwrap().prewarm_samples();
+        assert!(samples > 500_000, "{samples}");
+        let start = Instant::now();
+        let e = AmpFile::from_bytes(bytes.as_bytes()).unwrap_err();
+        println!("{e}, in {:?}", start.elapsed());
+        assert!(e.too_heavy && e.to_string().contains("to start"), "{e}");
+        assert!(start.elapsed() < 6 * PATIENCE);
+        // A usual one, alone or in a chain, is not.
+        let usual: serde_json::Value = serde_json::from_str(&standard_file()).unwrap();
+        let chain = serde_json::json!({
+            "version": "0.7.0", "architecture": "Sequential", "sample_rate": 48_000,
+            "config": { "models": [usual, usual] }, "weights": [],
+        });
+        for file in [usual, chain] {
+            let model = NamModel::from_slice(file.to_string().as_bytes()).unwrap();
+            assert!(starts_quickly(&model));
+        }
     }
 
     #[test]
@@ -527,7 +639,7 @@ pub mod tests {
             &standard_file().replace("48000", "1"),
             &standard_file().replace("WaveNet", "Unknown"),
         ] {
-            let e = AmpFile::from_bytes(bad.as_bytes()).unwrap_err();
+            let e = AmpFile::from_bytes(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.len() < 300, "{e}");
         }
         let mute = serde_json::json!({
@@ -535,6 +647,6 @@ pub mod tests {
             "config": { "receptive_field": 1, "bias": false }, "weights": [0.0],
         });
         let e = AmpFile::from_bytes(mute.to_string().as_bytes()).unwrap_err();
-        assert!(e.contains("no sound"), "{e}");
+        assert!(e.to_string().contains("no sound"), "{e}");
     }
 }

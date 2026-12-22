@@ -491,7 +491,7 @@ effects (for now **Voice**, **Electric guitar**, **Acoustic guitar** and **Bass*
 *You hear*: local monitor (prefer your interface's direct monitoring). While an input has its
 reverb or delay on, a menu chooses what the local monitor plays: **Everything** (direct monitoring
 off, or you hear yourself twice) or **Reverb, delay** only (direct monitoring on: your interface
-already gives you your sound, without delay), **Output**
+already gives you your sound, without delay; it stays so when you switch the effects off), **Output**
 (headphones level), **Return mix** (stereo, or mono for half the download), jitter buffer
 with **Auto** mode (it then shows the size it chose; off: a fixed size of your choice) and
 the local click. **Local click** (ahead of time, on by default) plays the

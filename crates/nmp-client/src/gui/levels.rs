@@ -89,7 +89,8 @@ impl ClientApp {
     pub(super) fn hear_card(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
         row(ui, "Local monitor", |ui| {
-            if self.tails_in_use() {
+            // Chosen, it must stay in sight: the monitor may have nothing to play.
+            if self.tails_in_use() || self.settings.monitor_reverb_only {
                 monitor_menu(ui, &mut self.settings.monitor_reverb_only);
                 fit_slider(ui);
             }

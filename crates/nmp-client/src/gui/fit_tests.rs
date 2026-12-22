@@ -269,8 +269,7 @@ fn the_reverb_follows_the_instrument() {
     }; 2];
     assert_eq!(sends(&app)[..2], [[0.5, 0.0], [0.0; 2]]);
     assert!(app.tails_in_use());
-    // No voice left: no reverb, and the monitor plays everything again.
-    app.settings.monitor_reverb_only = true;
+    // No voice left: no reverb.
     app.settings.instruments[0] = "piano".into();
     assert_eq!(sends(&app)[..2], [[0.0; 2]; 2]);
     assert!(!app.tails_in_use());
@@ -434,25 +433,67 @@ fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
     app.settings.track_cabinets[0] = "no such file.wav".into();
     app.settings.instruments[0] = "voice".into();
     app.send_cabinets();
-    assert_eq!(app.cabinet_error, None, "only for a guitar");
+    assert_eq!(app.sound_problem(0), None, "only for a guitar");
     app.settings.instruments[0] = "electric-guitar".into();
     app.send_cabinets();
-    assert!(app.cabinet_error.take().unwrap().contains("no such file"));
+    assert!(app.sound_problem(0).unwrap().contains("no such file"));
     // Both sides of the mono source; read once, not at every redraw.
     assert_eq!(
         app.cabinets_sent[..3],
         ["no such file.wav", "no such file.wav", ""].map(|name| Some(name.to_owned()))
     );
+    app.cabinet_errors[0] = None;
     app.send_cabinets();
-    assert_eq!(app.cabinet_error, None);
+    assert_eq!(app.sound_problem(0), None);
     // Asked for again: it is read again, in case it is back.
     app.reload_cabinet(0);
     app.send_cabinets();
-    assert!(app.cabinet_error.take().is_some());
+    assert!(app.sound_problem(0).is_some());
     // The message fits, and the choice is kept for when the file is back.
-    app.cabinet_error = Some("Built-in cabinet used instead. A long name.wav: ".repeat(3));
+    let long = "Built-in cabinet used instead. A long name.wav: ".repeat(3);
+    app.cabinet_errors[0] = Some((app.source(0), long));
     assert_fits(&mut app, WINDOW, "error");
     assert_eq!(app.settings.track_cabinets[0], "no such file.wav");
+}
+
+#[test]
+fn a_cabinet_error_is_only_shown_for_its_input() {
+    let mut app = app(View::Effects, 2, InputMode::Split, false);
+    app.settings.instruments = ["electric-guitar".into(), "bass".into()];
+    app.settings.track_cabinets[0] = "gone.wav".into();
+    app.choose_amp(1, "Gone.nam".into());
+    app.send_effects();
+    let problem = |app: &ClientApp, input| app.sound_problem(input).unwrap_or_default();
+    assert!(problem(&app, 0).contains("gone.wav"));
+    assert!(!problem(&app, 1).contains("gone.wav") && problem(&app, 1).contains("Gone.nam"));
+    // Both on the same input: one does not hide the other, and it fits.
+    app.choose_amp(0, "Gone too.nam".into());
+    app.send_effects();
+    let both = problem(&app, 0);
+    assert!(both.contains("gone.wav") && both.contains("Gone too.nam"));
+    app.effects_input = 0;
+    assert_fits(&mut app, WINDOW, "both");
+    // Another instrument has nothing to do with it.
+    app.settings.instruments[0] = "bass".into();
+    assert_eq!(app.sound_problem(0), None);
+}
+
+/// With direct monitoring on, the plain sound must not come back into the monitor when the
+/// effects are switched off to compare, nor when the last reverb is.
+#[test]
+fn the_monitor_keeps_playing_the_tails_alone() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.instruments[0] = "electric-guitar".into();
+    app.settings.track_guitar_reverbs[0].on = true;
+    app.settings.monitor_reverb_only = true;
+    app.settings.monitor_gain = 1.0;
+    for bypass in [false, true] {
+        app.settings.track_guitar_effects[0].bypass = bypass;
+        assert_eq!(app.tails_in_use(), !bypass);
+        assert_fits(&mut app, WINDOW, "monitor");
+        app.update_meters();
+        assert!(app.controls.monitor_reverb_only(), "{bypass}");
+    }
 }
 
 #[test]
