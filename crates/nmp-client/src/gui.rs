@@ -307,7 +307,7 @@ pub struct ClientApp {
     /// Input shown in the Effects view.
     effects_input: usize,
     /// Cabinet files handed to the audio callback, and why the last one could not be.
-    cabinets_sent: [String; MIXER_STRIPS],
+    cabinets_sent: [Option<String>; MIXER_STRIPS],
     cabinet_error: Option<String>,
     /// Saved sound chosen last: the name proposed by "Save as…".
     last_sound: String,

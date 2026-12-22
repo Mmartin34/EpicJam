@@ -226,7 +226,7 @@ impl ClientApp {
         for slot in 0..MIXER_STRIPS {
             let input = self.input_of_slot(slot).filter(|&i| self.has_cabinet(i));
             let name = input.map_or("", |i| self.cabinet_mut(i)).to_owned();
-            if name == self.cabinets_sent[slot] {
+            if self.cabinets_sent[slot].as_ref() == Some(&name) {
                 continue;
             }
             let ir = cabinets::load(&cabinets::folder(), &name).unwrap_or_else(|e| {
@@ -235,8 +235,21 @@ impl ClientApp {
                 Vec::new()
             });
             self.controls.set_cabinet(slot, &ir);
-            self.cabinets_sent[slot] = name;
+            // Even if it failed: the file is not read again at every redraw, but when the
+            // musician asks for it (`reload_cabinet`).
+            self.cabinets_sent[slot] = Some(name);
         }
+    }
+
+    /// The cabinet of an input was chosen: its file is read again, even if it is the same
+    /// one. It may have been missing or damaged the last time.
+    pub(super) fn reload_cabinet(&mut self, input: usize) {
+        for slot in 0..MIXER_STRIPS {
+            if self.input_of_slot(slot) == Some(input) {
+                self.cabinets_sent[slot] = None;
+            }
+        }
+        self.cabinet_error = None;
     }
 
     /// A cabinet file dropped on the window goes to the guitar or bass that is shown.
@@ -254,7 +267,7 @@ impl ClientApp {
             Ok(name) => {
                 *self.cabinet_mut(input) = name;
                 self.effects_mut(input).0.cabinet.on = true;
-                self.cabinet_error = None;
+                self.reload_cabinet(input);
             }
             Err(e) => self.cabinet_error = Some(e),
         }
@@ -278,7 +291,9 @@ impl ClientApp {
         self.session().and_then(|s| s.beat_ms())
     }
 
-    /// At least one input has something that is added to it: a reverb or a delay.
+    /// At least one input has something that is added to it: a reverb or a delay. Muted, or
+    /// with its level at 0, it still counts: the monitor would go from the tails to every
+    /// input, which the musician already hears through the interface.
     pub(super) fn tails_in_use(&self) -> bool {
         (0..self.effect_inputs()).any(|i| {
             let (effects, reverb) = self.effects_of(i);
@@ -464,6 +479,7 @@ impl ClientApp {
         let beat = self.beat_ms();
         let source = self.source(input);
         let mut cabinet_file = self.cabinet_mut(input).clone();
+        let mut cabinet_chosen = false;
         let (settings, reverb) = self.effects_mut(input);
         let live = !settings.bypass;
         let name = effect.name();
@@ -537,8 +553,8 @@ impl ClientApp {
             }
             Effect::Cabinet => {
                 let cabinet = &mut settings.cabinet;
-                let file = &mut cabinet_file;
-                let menu = |ui: &mut Ui| cabinet_menu(ui, id, source, file);
+                let (file, chosen) = (&mut cabinet_file, &mut cabinet_chosen);
+                let menu = |ui: &mut Ui| *chosen = cabinet_menu(ui, id, source, file);
                 effect_frame(ui, rect, name, live, &mut cabinet.on, menu, |ui, row| {
                     let about = "Dark to bright. Keep the cabinet on with the amp, which buzzes \
                                  without it, and off if your own amp or pedalboard has one.";
@@ -706,9 +722,9 @@ impl ClientApp {
                 );
             }
         }
-        if cabinet_file != *self.cabinet_mut(input) {
+        if cabinet_chosen {
             *self.cabinet_mut(input) = cabinet_file;
-            self.cabinet_error = None;
+            self.reload_cabinet(input);
         }
     }
 
@@ -804,8 +820,10 @@ fn channel_menu(ui: &mut Ui, id: egui::Id, channel: &mut AmpChannel) {
     );
 }
 
-/// `file`: name in the musician's folder, empty for the built-in speaker.
-fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) {
+/// `file`: name in the musician's folder, empty for the built-in speaker. `true` when one
+/// was chosen, the same or another.
+fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) -> bool {
+    let mut chosen = false;
     let built_in = if source == Source::Bass {
         "Built-in 8x10"
     } else {
@@ -818,9 +836,9 @@ fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) {
     };
     let text = RichText::new(shown).color(FG);
     card_menu(ui, id, text, |ui| {
-        ui.selectable_value(file, String::new(), built_in);
+        chosen |= (ui.selectable_value(file, String::new(), built_in)).clicked();
         for name in cabinets::list(&cabinets::folder()) {
-            ui.selectable_value(file, name.clone(), name);
+            chosen |= (ui.selectable_value(file, name.clone(), name)).clicked();
         }
         ui.separator();
         if ui.button("Open the folder…").clicked() {
@@ -831,6 +849,7 @@ fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) {
         "The speaker. To use your own cabinet responses (IR, WAV files), drop them on \
          this window or put them in the folder.",
     );
+    chosen
 }
 
 /// Whether the echoes follow the band's tempo (`beat`, if it is known).

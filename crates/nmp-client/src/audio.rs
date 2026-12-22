@@ -811,7 +811,7 @@ pub fn start(
         Router::Pair {
             channel: opts.input_channel,
             channel_2: second,
-            single: !two,
+            mode: opts.input_mode,
         }
     } else {
         let mut sources = [0; MIXER_STRIPS];
@@ -1195,6 +1195,33 @@ struct BlockSettings {
     monitor_reverb_only: bool,
 }
 
+/// Inputs through their effects: each one's sound, and its echoes apart.
+trait Effects {
+    fn one(&mut self, input: usize, x: f32) -> (f32, f32);
+    /// The two sides of a stereo source, inputs 0 and 1.
+    fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2];
+}
+
+struct Chains<'a> {
+    chains: &'a mut [InputChain],
+    gain: &'a [f32; MIXER_STRIPS],
+}
+
+impl Effects for Chains<'_> {
+    #[inline]
+    fn one(&mut self, input: usize, x: f32) -> (f32, f32) {
+        self.chains[input].process(x, self.gain[input])
+    }
+
+    #[inline]
+    fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2] {
+        let [left, right, ..] = &mut *self.chains else {
+            return x.map(|x| (x, 0.0));
+        };
+        InputChain::process_pair(left, right, x, self.gain[0])
+    }
+}
+
 /// Where the two sent channels (L/R, or tracks 1/2) come from.
 enum Router {
     /// Two device channels as they are (equal in mono mode: the source lands on both
@@ -1202,8 +1229,8 @@ enum Router {
     Pair {
         channel: usize,
         channel_2: usize,
-        /// Both sides are one and the same source (mono).
-        single: bool,
+        /// One source on both sides (mono), the two sides of one, or two sources.
+        mode: InputMode,
     },
     /// The input mixer: strip `i` reads device channel `sources[i]`, `i < len`.
     Mixer {
@@ -1248,28 +1275,28 @@ impl Router {
     }
 
     /// The [`Bus`] of one device frame; `sample(ch)` reads device channel `ch`,
-    /// `effects(input, x)` returns an input through its effects, and its echoes. Mixer:
-    /// `peaks` gets each strip's input level.
+    /// `effects` returns an input through its effects, and its echoes. Mixer: `peaks`
+    /// gets each strip's input level.
     #[inline]
     fn route(
         &self,
         sample: impl Fn(usize) -> f32,
         mix: &InputMix,
-        mut effects: impl FnMut(usize, f32) -> (f32, f32),
+        mut effects: impl Effects,
         peaks: &mut [f32; MIXER_STRIPS],
     ) -> Bus {
         match self {
             Self::Pair {
                 channel,
                 channel_2,
-                single,
+                mode,
             } => {
-                let (a, echo_a) = effects(0, sample(*channel));
-                // Mono: the effects of a single source are computed once.
-                let (b, echo_b) = if *single {
-                    (a, echo_a)
-                } else {
-                    effects(1, sample(*channel_2))
+                let left = sample(*channel);
+                let [(a, echo_a), (b, echo_b)] = match mode {
+                    // The effects of a single source are computed once.
+                    InputMode::Mono => [effects.one(0, left); 2],
+                    InputMode::Stereo => effects.pair([left, sample(*channel_2)]),
+                    InputMode::Split => [effects.one(0, left), effects.one(1, sample(*channel_2))],
                 };
                 let send = |i: usize| (a + echo_a) * mix[0][i] + (b + echo_b) * mix[1][i];
                 [a, b, send(2), send(3), echo_a, echo_b]
@@ -1280,7 +1307,7 @@ impl Router {
                 for (i, ((&ch, m), p)) in strips.enumerate() {
                     let x = sample(ch);
                     *p = p.max(x.abs());
-                    let (x, echo) = effects(i, x);
+                    let (x, echo) = effects.one(i, x);
                     out[0] += x * m[0];
                     out[1] += x * m[1];
                     out[2] += (x + echo) * m[2];
@@ -1381,7 +1408,10 @@ impl Capture {
         strip_peak: &mut [f32; MIXER_STRIPS],
         peak: &mut [f32; 2],
     ) {
-        let effects = |i: usize, x: f32| self.effects[i].process(x, block.effect_gain[i]);
+        let effects = Chains {
+            chains: &mut self.effects,
+            gain: &block.effect_gain,
+        };
         let mut x = self.router.route(sample, &block.mix, effects, strip_peak);
         for (i, x) in x.iter_mut().enumerate() {
             *x *= block.gain[i % 2];
@@ -1462,7 +1492,8 @@ impl CaptureSink {
         let [l, r] = add_tail(voice, tail, peak);
         // Whole pairs only, so L/R never swap; ring full -> drop (output not consuming).
         if block.monitor && self.monitor.slots() >= 2 {
-            let [ml, mr] = if block.monitor_reverb_only {
+            // The test tone has no tail: it would not be heard.
+            let [ml, mr] = if block.monitor_reverb_only && !block.tone {
                 tail
             } else {
                 [l, r]
@@ -1800,7 +1831,7 @@ mod tests {
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
-            single: false,
+            mode: InputMode::Split,
         };
         assert_eq!(
             pair.route(sample, &[[0.0; 4]; MIXER_STRIPS], dry, &mut peaks),
@@ -1830,9 +1861,102 @@ mod tests {
         assert_eq!(peaks[1], 0.5);
     }
 
+    impl<F: FnMut(usize, f32) -> (f32, f32)> Effects for F {
+        fn one(&mut self, input: usize, x: f32) -> (f32, f32) {
+            self(input, x)
+        }
+
+        fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2] {
+            [self(0, x[0]), self(1, x[1])]
+        }
+    }
+
     /// No effects.
     fn dry(_: usize, x: f32) -> (f32, f32) {
         (x, 0.0)
+    }
+
+    /// A stereo source goes through linked effects, two tracks each through their own.
+    #[test]
+    fn only_a_stereo_source_has_linked_effects() {
+        let balance = |mode| {
+            let mut settings = InputEffects::default();
+            settings.compressor.on = true;
+            let mut chains = input_chains(SAMPLE_RATE);
+            for chain in &mut chains {
+                chain.set(&settings.to_params());
+            }
+            let router = Router::Pair {
+                channel: 0,
+                channel_2: 1,
+                mode,
+            };
+            let mut bus = [0.0; 6];
+            for _ in 0..SAMPLE_RATE / 2 {
+                let effects = Chains {
+                    chains: &mut chains,
+                    gain: &[1.0; MIXER_STRIPS],
+                };
+                let mix = [[0.0; 4]; MIXER_STRIPS];
+                bus = router.route(
+                    |ch| [0.8, 0.08][ch],
+                    &mix,
+                    effects,
+                    &mut [0.0; MIXER_STRIPS],
+                );
+            }
+            bus[1] / bus[0]
+        };
+        assert!((balance(InputMode::Stereo) - 0.1).abs() < 1e-5);
+        assert!(balance(InputMode::Split) > 0.15);
+    }
+
+    #[test]
+    fn the_test_tone_is_heard_in_the_local_monitor() {
+        for reverb_only in [false, true] {
+            let setup = |c: &AudioControls| {
+                c.set_test_tone(true);
+                c.set_monitor_reverb_only(reverb_only);
+            };
+            let (off, none) = (ReverbSend::default(), InputEffects::default());
+            let (_, heard) =
+                capture_run_with(setup, SAMPLE_RATE, false, off, none, &[], &[0.0; 2000]);
+            let peak = heard.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.05, "reverb only {reverb_only}: {peak}");
+        }
+    }
+
+    /// With direct monitoring on, the interface already plays the inputs: only what is
+    /// added to them is heard, whether another strip is muted or not.
+    #[test]
+    fn the_tails_alone_never_play_an_input_without_effects() {
+        for voice_muted in [false, true] {
+            let voice = MixerStrip {
+                mute: voice_muted,
+                ..MixerStrip::default()
+            };
+            let reverb = ReverbSend {
+                on: true,
+                amount: 1.0,
+            };
+            let strips = [voice, MixerStrip::default()];
+            let sends = [reverb, ReverbSend::default()];
+            let mix = mixer_coefficients(&strips, &sends, InputMode::Mono);
+            let router = Router::Mixer {
+                sources: [0, 1, 0, 0, 0, 0, 0, 0],
+                len: 2,
+            };
+            // The voice is silent, the keyboard of the second strip plays.
+            let mut chains = input_chains(SAMPLE_RATE);
+            let mut peaks = [0.0; MIXER_STRIPS];
+            let effects = Chains {
+                chains: &mut chains,
+                gain: &[1.0; MIXER_STRIPS],
+            };
+            let bus = router.route(|ch| ch as f32 * 0.5, &mix, effects, &mut peaks);
+            assert_eq!(bus[0], 0.5, "sent to the band, muted: {voice_muted}");
+            assert_eq!(bus[2..], [0.0; 4], "tails, muted: {voice_muted}");
+        }
     }
 
     #[test]
@@ -1840,7 +1964,7 @@ mod tests {
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
-            single: false,
+            mode: InputMode::Split,
         };
         let run = |router: &Router, input, split| {
             let (mut gain, mut mix) = ([0.5; 2], [[1.0; 4]; MIXER_STRIPS]);
@@ -1883,7 +2007,7 @@ mod tests {
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
-            single: false,
+            mode: InputMode::Split,
         };
         let route = |voice, mode| {
             let mix = reverb_coefficients(voice, mode);
@@ -1944,6 +2068,18 @@ mod tests {
         ir: &[f32],
         input: &[f32],
     ) -> (Vec<u64>, Vec<f32>) {
+        capture_run_with(|_| {}, rate, mixer, reverb, effects, ir, input)
+    }
+
+    fn capture_run_with(
+        setup: impl Fn(&AudioControls),
+        rate: u32,
+        mixer: bool,
+        reverb: ReverbSend,
+        effects: InputEffects,
+        ir: &[f32],
+        input: &[f32],
+    ) -> (Vec<u64>, Vec<f32>) {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(peer.local_addr().unwrap()).unwrap();
@@ -1958,6 +2094,7 @@ mod tests {
         for input in 0..MIXER_STRIPS {
             controls.set_cabinet(input, ir);
         }
+        setup(&controls);
         let (monitor, mut heard) = rtrb::RingBuffer::new(1 << 16);
         let router = if mixer {
             Router::Mixer {
@@ -1968,7 +2105,7 @@ mod tests {
             Router::Pair {
                 channel: 0,
                 channel_2: 0,
-                single: true,
+                mode: InputMode::Mono,
             }
         };
         let mut capture = Capture {

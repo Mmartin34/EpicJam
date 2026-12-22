@@ -757,6 +757,14 @@ impl Switch {
         self.on || self.wet > 0.0
     }
 
+    /// `true`: the effect comes back after it was not computed for a while. It must then
+    /// start afresh, or the end of what it heard before would come out.
+    fn set(&mut self, on: bool) -> bool {
+        let back = on && !self.active();
+        self.on = on;
+        back
+    }
+
     #[inline]
     fn apply(&mut self, x: f32, effect: impl FnOnce(f32) -> f32) -> f32 {
         if !self.active() {
@@ -771,6 +779,19 @@ impl Switch {
             x + self.wet * (y - x)
         }
     }
+}
+
+/// Switches an effect that only remembers numbers.
+fn switch<T: Default>((switch, effect): &mut (Switch, T), on: bool) {
+    if switch.set(on) {
+        *effect = T::default();
+    }
+}
+
+/// One step of a straight ramp from `x` to `target`.
+#[inline]
+fn towards(x: f32, target: f32) -> f32 {
+    x + (target - x).clamp(-Switch::STEP, Switch::STEP)
 }
 
 /// Feed-forward compressor: soft knee, no lookahead (a sharp attack goes through for a
@@ -802,10 +823,11 @@ impl Squeeze {
         self.makeup_db = 0.6 * usual + level_db;
     }
 
-    /// `gain`: applied to the voice later on; the detector must hear what is sent.
+    /// `key`: level of the source ([`InputChain::frame`]). `gain`: applied to the voice later
+    /// on; the detector must hear what is sent.
     #[inline]
-    fn process(&mut self, x: f32, gain: f32) -> f32 {
-        let level = 20.0 * (x.abs() * gain).max(1e-6).log10();
+    fn process(&mut self, x: f32, key: f32, gain: f32) -> f32 {
+        let level = 20.0 * (key * gain).max(1e-6).log10();
         let over = level - self.threshold_db + Self::KNEE_DB / 2.0;
         let target = if over <= 0.0 {
             0.0
@@ -851,8 +873,8 @@ impl GateState {
     }
 
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        self.level = settle(self.level - self.release * self.level).max(x.abs());
+    fn process(&mut self, x: f32, key: f32) -> f32 {
+        self.level = settle(self.level - self.release * self.level).max(key);
         // Closes 6 dB lower than it opens: a dying note does not make it flutter.
         if self.level > self.threshold {
             self.open = true;
@@ -899,15 +921,16 @@ impl Divider {
         self.rumble.high_pass(22.0, rate);
     }
 
+    /// `source`: what the octave is made from, both sides of a stereo source together.
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let mut low = x;
+    fn process(&mut self, x: f32, source: f32) -> f32 {
+        let mut low = source;
         for stage in &mut self.low {
             *stage = settle(*stage + self.low_share * (low - *stage));
             low = *stage;
         }
         let keep = 1.0 - self.release;
-        self.level = settle(keep * self.level).max(x.abs());
+        self.level = settle(keep * self.level).max(source.abs());
         self.peak = settle(keep * self.peak).max(low.abs());
         self.dip = settle(keep * self.dip).max(-low);
         // Once per cycle, where the signal is zero: no jump. A second partial makes smaller
@@ -954,10 +977,10 @@ impl AutoWah {
         self.release = share(0.120, rate);
     }
 
-    /// `gain`: as for [`Squeeze::process`].
+    /// `key`, `gain`: as for [`Squeeze::process`].
     #[inline]
-    fn process(&mut self, x: f32, gain: f32, rate: f32) -> f32 {
-        let level = x.abs() * gain;
+    fn process(&mut self, x: f32, key: f32, gain: f32, rate: f32) -> f32 {
+        let level = key * gain;
         let speed = if level > self.level {
             self.attack
         } else {
@@ -989,9 +1012,9 @@ struct Pedal {
 
 impl Pedal {
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
+    fn process(&mut self, x: f32, key: f32) -> f32 {
         let x = match &mut self.squeeze {
-            Some(squeeze) => squeeze.process(x, 1.0),
+            Some(squeeze) => squeeze.process(x, key, 1.0),
             None => x,
         };
         x * self.gain
@@ -1257,6 +1280,12 @@ impl Speaker {
         }
     }
 
+    fn clear(&mut self) {
+        self.built_in = Default::default();
+        self.bright = Biquad::default();
+        self.response.past.fill(0.0);
+    }
+
     fn design(&mut self, source: Source, bright: f32, rate: f32) {
         let [cut, thump, box_, bite, dip, top @ ..] = &mut self.built_in;
         // No steep cut under the lowest note, as a real cabinet has: it would hold the body of
@@ -1309,6 +1338,8 @@ struct Double {
     depth: f32,
     depth_wanted: f32,
     depth_share: f32,
+    /// Fades the sound into the line: the second guitar does not come in at once.
+    feed: f32,
 }
 
 impl Double {
@@ -1325,7 +1356,13 @@ impl Double {
             depth: 0.0,
             depth_wanted: 0.0,
             depth_share: share(0.050, rate),
+            feed: 0.0,
         }
+    }
+
+    fn clear(&mut self) {
+        self.line.fill(0.0);
+        (self.depth, self.feed) = (0.0, 0.0);
     }
 
     fn design(&mut self, rate_hz: f32, depth: f32) {
@@ -1344,7 +1381,8 @@ impl Double {
         let late = (Self::LATE_S + Self::SWING_S * swing) * self.rate;
         let (whole, part) = (late as usize, late.fract());
         let len = self.line.len();
-        self.line[self.pos] = x;
+        self.feed = towards(self.feed, 1.0);
+        self.line[self.pos] = self.feed * x;
         let back = |n: usize| {
             let i = self.pos + len - n;
             self.line[if i >= len { i - len } else { i }]
@@ -1374,6 +1412,11 @@ struct Echo {
     /// Fade from `old_time` to `time`, 1 = done.
     fade: f32,
     fed: bool,
+    repeat_wanted: f32,
+    mix_wanted: f32,
+    /// What is applied: follows the switch and the knobs in ~5 ms, a jump would be heard as
+    /// a click in every echo.
+    feed: f32,
     repeat: f32,
     mix: f32,
     /// Each echo is a little darker than the previous one.
@@ -1399,6 +1442,9 @@ impl Echo {
             old_time: 1,
             fade: 1.0,
             fed: false,
+            repeat_wanted: 0.0,
+            mix_wanted: 0.0,
+            feed: 0.0,
             repeat: 0.0,
             mix: 0.0,
             dark: 0.0,
@@ -1421,8 +1467,15 @@ impl Echo {
     /// `time`: the one asked for, in samples.
     #[inline]
     fn process(&mut self, x: f32, time: usize) -> f32 {
-        let x = if self.fed { x } else { 0.0 };
+        self.feed = towards(self.feed, f32::from(u8::from(self.fed)));
+        self.repeat = towards(self.repeat, self.repeat_wanted);
+        self.mix = towards(self.mix, self.mix_wanted);
+        let x = self.feed * x;
         if x.abs() > Self::SILENCE {
+            if self.asleep() {
+                // Nothing to fade out: another time would be the start of this very note.
+                (self.old_time, self.time, self.fade) = (time, time, 1.0);
+            }
             self.quiet = 0;
         } else if self.asleep() {
             return 0.0;
@@ -1509,10 +1562,23 @@ impl InputChain {
         let db = |x| bound(x, -MAX_EQ_DB, MAX_EQ_DB, 0.0);
         let unit = |x| bound(x, 0.0, 1.0, 0.0);
 
-        self.gate.0.on = gate > 0.0;
+        switch(&mut self.gate, gate > 0.0);
+        switch(&mut self.low_cut, cut > 0.0);
+        switch(&mut self.octave, octave > 0.0);
+        switch(&mut self.wah, wah > 0.0);
+        switch(&mut self.compressor, comp > 0.0);
+        switch(&mut self.boost, boost > 0.0);
+        switch(&mut self.drive, drive > 0.0);
+        if self.cabinet.0.set(cabinet > 0.0) {
+            self.cabinet.1.clear();
+        }
+        switch(&mut self.eq, eq > 0.0);
+        if self.chorus.0.set(chorus > 0.0) {
+            self.chorus.1.clear();
+        }
+
         let threshold = bound(threshold, GATE_DB.0, GATE_DB.1, GATE_DB.0);
         self.gate.1.design(threshold, rate);
-        self.boost.0.on = boost > 0.0;
         let compress = unit(compress);
         self.boost.1.gain = 10f32.powf(bound(boost_db, 0.0, MAX_BOOST_DB, 0.0) / 20.0);
         self.boost.1.squeeze = (compress > 0.0).then(|| {
@@ -1521,7 +1587,6 @@ impl InputChain {
             squeeze.design(compress, 0.0, rate);
             squeeze
         });
-        self.drive.0.on = drive > 0.0;
         let level_db = db(drive_level);
         let voicing = if source == Source::Bass {
             Voicing::BASS
@@ -1529,34 +1594,27 @@ impl InputChain {
             AmpChannel::from_param(channel).voicing()
         };
         (self.drive.1).design(voicing, unit(drive_amount), unit(tone), level_db, rate);
-        self.cabinet.0.on = cabinet > 0.0;
         self.cabinet.1.design(source, unit(bright), rate);
-        self.octave.0.on = octave > 0.0;
         self.octave.1.design(unit(sub), unit(dry), rate);
-        self.wah.0.on = wah > 0.0;
         self.wah.1.design(unit(sense), unit(peak), rate);
-        self.chorus.0.on = chorus > 0.0;
         let chorus_hz = bound(chorus_hz, CHORUS_HZ.0, CHORUS_HZ.1, 0.8);
         self.chorus.1.design(chorus_hz, unit(depth));
 
-        let (switch, filter) = &mut self.low_cut;
-        switch.on = cut > 0.0;
-        if switch.on {
-            filter.high_pass(bound(cut, LOW_CUT_HZ.0, LOW_CUT_HZ.1, 100.0), rate);
+        // Switched off, it fades out as it was.
+        if cut > 0.0 {
+            let hz = bound(cut, LOW_CUT_HZ.0, LOW_CUT_HZ.1, 100.0);
+            self.low_cut.1.high_pass(hz, rate);
         }
-        let (switch, squeeze) = &mut self.compressor;
-        switch.on = comp > 0.0;
-        squeeze.design(unit(amount), db(level), rate);
-        let (switch, bands) = &mut self.eq;
-        switch.on = eq > 0.0;
+        self.compressor.1.design(unit(amount), db(level), rate);
+        let bands = &mut self.eq.1;
         let hz = source.eq_hz();
         bands[0].shelf(hz[0], rate, db(low), 1.0);
         bands[1].peak(hz[1], rate, 0.7, db(mid));
         bands[2].shelf(hz[2], rate, db(high), -1.0);
 
         self.echo.fed = repeat >= 0.0;
-        self.echo.repeat = bound(repeat, 0.0, MAX_REPEAT, 0.0);
-        self.echo.mix = unit(mix);
+        self.echo.repeat_wanted = bound(repeat, 0.0, MAX_REPEAT, 0.0);
+        self.echo.mix_wanted = unit(mix);
         let ms = bound(time, MIN_DELAY_MS, MAX_DELAY_MS, 330.0);
         self.echo_time = ((ms / 1000.0 * rate) as usize).clamp(1, self.echo.line.len() - 1);
     }
@@ -1580,6 +1638,7 @@ impl InputChain {
             || self.eq.0.active()
             || self.chorus.0.active()
             || self.echo.fed
+            || self.echo.feed > 0.0
             || !self.echo.asleep()
     }
 
@@ -1588,37 +1647,82 @@ impl InputChain {
     /// ignores it: GAIN and soundchecks must change its loudness, not its sound.
     #[inline]
     pub fn process(&mut self, x: f32, gain: f32) -> (f32, f32) {
-        if !self.active() {
-            return (x, 0.0);
+        let [out] = Self::frame([self], [x], gain);
+        out
+    }
+
+    /// The same for the two sides of a stereo source, whose chains have the same settings.
+    #[inline]
+    pub fn process_pair(
+        left: &mut Self,
+        right: &mut Self,
+        x: [f32; 2],
+        gain: f32,
+    ) -> [(f32, f32); 2] {
+        Self::frame([left, right], x, gain)
+    }
+
+    /// One sample of each channel of a source. What follows the level of the notes follows
+    /// the loudest channel, the same for all: each on its own, the sound would move from
+    /// side to side.
+    #[inline]
+    fn frame<const N: usize>(
+        mut chains: [&mut Self; N],
+        mut x: [f32; N],
+        gain: f32,
+    ) -> [(f32, f32); N] {
+        if !chains.iter().any(|c| c.active()) {
+            return x.map(|x| (x, 0.0));
         }
         // A NaN from a driver would stay in the filters for ever.
-        let x = if x.is_finite() {
-            x.clamp(-4.0, 4.0)
-        } else {
-            0.0
-        };
-        let (switch, gate) = &mut self.gate;
-        let x = switch.apply(x, |x| gate.process(x));
-        let (switch, filter) = &mut self.low_cut;
-        let x = switch.apply(x, |x| filter.process(x));
+        for x in &mut x {
+            *x = if x.is_finite() {
+                x.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
+        }
+        let loudest = |x: &[f32; N]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+
+        let key = loudest(&x);
+        for (c, x) in chains.iter_mut().zip(&mut x) {
+            let (switch, gate) = &mut c.gate;
+            *x = switch.apply(*x, |x| gate.process(x, key));
+            let (switch, filter) = &mut c.low_cut;
+            *x = switch.apply(*x, |x| filter.process(x));
+        }
         // Before the compressor: both follow how the notes are played.
-        let (switch, octave) = &mut self.octave;
-        let x = switch.apply(x, |x| octave.process(x));
-        let (switch, wah) = &mut self.wah;
-        let x = switch.apply(x, |x| wah.process(x, gain, self.rate));
-        let (switch, squeeze) = &mut self.compressor;
-        let x = switch.apply(x, |x| squeeze.process(x, gain));
-        let (switch, boost) = &mut self.boost;
-        let x = switch.apply(x, |x| boost.process(x));
-        let (switch, amp) = &mut self.drive;
-        let x = switch.apply(x, |x| amp.process(x));
-        let (switch, speaker) = &mut self.cabinet;
-        let x = switch.apply(x, |x| speaker.process(x));
-        let (switch, bands) = &mut self.eq;
-        let x = switch.apply(x, |x| bands.iter_mut().fold(x, |x, b| b.process(x)));
-        let (switch, double) = &mut self.chorus;
-        let x = switch.apply(x, |x| double.process(x));
-        (x, self.echo.process(x, self.echo_time))
+        let source = x.iter().sum::<f32>() / N as f32;
+        for (c, x) in chains.iter_mut().zip(&mut x) {
+            let (switch, octave) = &mut c.octave;
+            *x = switch.apply(*x, |x| octave.process(x, source));
+        }
+        let key = loudest(&x);
+        for (c, x) in chains.iter_mut().zip(&mut x) {
+            let (switch, wah) = &mut c.wah;
+            *x = switch.apply(*x, |x| wah.process(x, key, gain, c.rate));
+        }
+        let key = loudest(&x);
+        for (c, x) in chains.iter_mut().zip(&mut x) {
+            let (switch, squeeze) = &mut c.compressor;
+            *x = switch.apply(*x, |x| squeeze.process(x, key, gain));
+        }
+        let key = loudest(&x);
+        let mut out = [(0.0, 0.0); N];
+        for ((c, x), out) in chains.iter_mut().zip(x).zip(&mut out) {
+            let (switch, boost) = &mut c.boost;
+            let x = switch.apply(x, |x| boost.process(x, key));
+            let (switch, amp) = &mut c.drive;
+            let x = switch.apply(x, |x| amp.process(x));
+            let (switch, speaker) = &mut c.cabinet;
+            let x = switch.apply(x, |x| speaker.process(x));
+            let (switch, bands) = &mut c.eq;
+            let x = switch.apply(x, |x| bands.iter_mut().fold(x, |x, b| b.process(x)));
+            let (switch, double) = &mut c.chorus;
+            let x = switch.apply(x, |x| double.process(x));
+            *out = (x, c.echo.process(x, c.echo_time));
+        }
+        out
     }
 }
 
@@ -2280,6 +2384,124 @@ mod tests {
         }
         assert!(!c.active());
         assert_eq!(c.process(0.5, 1.0), (0.5, 0.0));
+    }
+
+    /// What comes before the first echo is not one: it would double the attack.
+    #[test]
+    fn the_first_note_has_no_false_echo() {
+        let mut c = chain(|s| {
+            s.delay.on = true;
+            s.delay.mix = 1.0;
+        });
+        for _ in 0..1000 {
+            c.process(0.0, 1.0);
+        }
+        let first = (0..RATE / 2).position(|i| c.process(bass_note(110.0, i), 1.0).1 != 0.0);
+        let late = first.unwrap() as f32 / RATE as f32;
+        assert!((late - 0.330).abs() < 0.001, "first echo after {late} s");
+    }
+
+    #[test]
+    fn switching_the_delay_while_playing_does_not_click() {
+        let mut settings = InputEffects::default();
+        settings.delay = Delay {
+            time_ms: 50.0,
+            repeat: 0.8,
+            mix: 1.0,
+            ..settings.delay
+        };
+        let mut c = InputChain::new(RATE as u32);
+        let (mut last, mut jump) = (0.0f32, 0.0f32);
+        for i in 0..4 * RATE {
+            // Now on, now off, wherever the wave is.
+            if i % 12_007 == 0 {
+                settings.delay.on = !settings.delay.on;
+                c.set(&settings.to_params());
+            }
+            let x = 0.2 * (std::f32::consts::TAU * (100.0 * i as f32 / RATE as f32).fract()).sin();
+            let echo = c.process(x, 1.0).1;
+            jump = jump.max((echo - last).abs());
+            last = echo;
+        }
+        // The steepest slope of these waves is 0.0026 per echo that is heard.
+        println!("largest step of the echoes: {jump:.4}");
+        assert!(jump < 0.02, "{jump}");
+    }
+
+    /// An effect that comes back must not play what it heard before it was switched off.
+    #[test]
+    fn an_effect_that_comes_back_starts_afresh() {
+        type Edit = fn(&mut InputEffects);
+        let effects: [(&str, Edit); 4] = [
+            ("chorus", |s| s.chorus.on = true),
+            ("cabinet", |s| s.cabinet.on = true),
+            ("own cabinet", |s| s.cabinet.on = true),
+            ("octaver", |s| s.octave.on = true),
+        ];
+        for (name, edit) in effects {
+            let mut settings = InputEffects::default();
+            edit(&mut settings);
+            let mut c = InputChain::new(RATE as u32);
+            if name == "own cabinet" {
+                c.set_cabinet(&[0.05; 1000]);
+            }
+            c.set(&settings.to_params());
+            for i in 0..RATE {
+                c.process(bass_note(110.0, i), 1.0);
+            }
+            c.set(&settings.switched_off().to_params());
+            for _ in 0..RATE {
+                c.process(0.0, 1.0);
+            }
+            c.set(&settings.to_params());
+            let heard = (0..RATE / 10).fold(0.0f32, |m, _| m.max(c.process(0.0, 1.0).0.abs()));
+            println!("{name}: {heard} heard after it came back");
+            assert!(heard < 1e-6, "{name}: {heard}");
+        }
+    }
+
+    /// A stereo source stays where it is, whatever its level.
+    #[test]
+    fn stereo_does_not_move() {
+        type Edit = fn(&mut InputEffects);
+        let effects: [(&str, Edit); 5] = [
+            ("gate", |s| s.gate.on = true),
+            ("compressor", |s| s.compressor.on = true),
+            ("pedal", |s| {
+                s.boost.on = true;
+                s.boost.compress = 0.6;
+            }),
+            ("auto-wah", |s| s.wah.on = true),
+            ("all but the octaver", |s| {
+                s.gate.on = true;
+                s.compressor.on = true;
+                s.wah.on = true;
+                s.eq.on = true;
+                s.chorus.on = true;
+            }),
+        ];
+        for (name, edit) in effects {
+            let (mut left, mut right) = (chain(edit), chain(edit));
+            for i in 0..3 * RATE {
+                // More on the left; dies away through the threshold of the gate.
+                let x = bass_note(110.0, i) * (-2.0 * i as f32 / RATE as f32).exp();
+                let [l, r] = InputChain::process_pair(&mut left, &mut right, [x, 0.25 * x], 1.0);
+                let moved = (r.0 - 0.25 * l.0).abs();
+                assert!(moved <= 1e-5 * l.0.abs().max(0.01), "{name}: {l:?} {r:?}");
+            }
+        }
+        // The octave is the same on both sides, never one against the other.
+        let octave = |s: &mut InputEffects| {
+            s.octave.on = true;
+            s.octave.dry = 0.0;
+        };
+        let (mut left, mut right) = (chain(octave), chain(octave));
+        for i in 0..RATE {
+            let x = [bass_note(110.0, i), 0.5 * bass_note(110.0, i + 30)];
+            let [l, r] = InputChain::process_pair(&mut left, &mut right, x, 1.0);
+            // Past the fade that switches it on.
+            assert!(i < 1000 || l.0 == r.0, "{l:?} {r:?}");
+        }
     }
 
     #[test]

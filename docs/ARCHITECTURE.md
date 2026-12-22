@@ -441,7 +441,10 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   which would need to hear some cycles first; the auto-wah is a resonant filter (up to 5 ms
   at its resonance, that is its sound), and part of the bass goes around it. GAIN comes after the
   amp: it changes its loudness, not its sound. Every output sample comes
-  from the current input sample and past ones, so no added latency. The echoes are
+  from the current input sample and past ones, so no added latency. The two sides of a
+  stereo source share what follows the level of the notes (gate, compressor, auto-wah,
+  octaver), or the sound would move from side to side; two tracks do not. An effect that is
+  switched on again starts with an empty memory. The echoes are
   returned apart and added to the sound. The delay follows the band's tempo if asked: the
   GUI turns the beat of `ClickInfo` into a time. Settings reach the callback as plain
   numbers (`InputEffects::to_params`) through atomics, read once per block; switches fade

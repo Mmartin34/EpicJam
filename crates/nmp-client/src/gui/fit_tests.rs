@@ -295,6 +295,11 @@ fn the_reverb_follows_the_instrument() {
         amount: 1.0,
     };
     assert_eq!(sends(&app)[..3], [[0.25, 0.0], [0.0; 2], [1.0, 0.0]]);
+    // Muting the voices does not bring the direct sound back into the monitor.
+    for strip in &mut app.settings.mixer_strips {
+        strip.mute = true;
+    }
+    assert!(app.tails_in_use());
 }
 
 #[test]
@@ -436,10 +441,14 @@ fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
     // Both sides of the mono source; read once, not at every redraw.
     assert_eq!(
         app.cabinets_sent[..3],
-        ["no such file.wav", "no such file.wav", ""]
+        ["no such file.wav", "no such file.wav", ""].map(|name| Some(name.to_owned()))
     );
     app.send_cabinets();
     assert_eq!(app.cabinet_error, None);
+    // Asked for again: it is read again, in case it is back.
+    app.reload_cabinet(0);
+    app.send_cabinets();
+    assert!(app.cabinet_error.take().is_some());
     // The message fits, and the choice is kept for when the file is back.
     app.cabinet_error = Some("Built-in cabinet used instead. A long name.wav: ".repeat(3));
     assert_fits(&mut app, WINDOW, "error");
@@ -455,7 +464,7 @@ fn a_guitar_and_a_bass_have_their_own_cabinet_file() {
             app.settings.strip_instruments[0] = key.into();
             *app.cabinet_mut(0) = file.into();
             app.send_cabinets();
-            assert_eq!(app.cabinets_sent[0], file);
+            assert_eq!(app.cabinets_sent[0].as_deref(), Some(file));
         }
         app.settings.instruments[0] = "electric-guitar".into();
         app.settings.strip_instruments[0] = "electric-guitar".into();

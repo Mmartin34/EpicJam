@@ -121,7 +121,7 @@ impl ClientApp {
         self.set_sound(input, sound.effects, sound.reverb);
         if self.has_cabinet(input) {
             *self.cabinet_mut(input) = sound.cabinet;
-            self.cabinet_error = None;
+            self.reload_cabinet(input);
         }
         self.last_sound = sound.name;
     }
