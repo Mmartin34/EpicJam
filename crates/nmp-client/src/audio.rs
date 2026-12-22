@@ -2291,7 +2291,7 @@ mod tests {
         }
         setup(&controls);
         let mode = if mixer { None } else { Some(InputMode::Mono) };
-        let (mut capture, stats, mut heard) = capture_for_tests(controls, rate, mode);
+        let (mut capture, stats, mut heard, _peer) = capture_for_tests(controls, rate, mode);
         let mut sent_after = Vec::new();
         for &x in input {
             capture.process(1, |_, _| x, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
@@ -2302,12 +2302,18 @@ mod tests {
     }
 
     /// The capture path of a device that delivers channels 0 and 1, what it sent, and what
-    /// the local monitor gets. `mode`: `None` for the mixer, with one strip.
+    /// the local monitor gets. `mode`: `None` for the mixer, with one strip. The last one is
+    /// where the packets go: keep it until the end, or Linux and macOS refuse some of them.
     fn capture_for_tests(
         controls: Arc<AudioControls>,
         rate: u32,
         mode: Option<InputMode>,
-    ) -> (Capture, Arc<NetStats>, rtrb::Consumer<f32>) {
+    ) -> (
+        Capture,
+        Arc<NetStats>,
+        rtrb::Consumer<f32>,
+        std::net::UdpSocket,
+    ) {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(peer.local_addr().unwrap()).unwrap();
@@ -2345,7 +2351,7 @@ mod tests {
             channels: 1,
             controls,
         };
-        (capture, stats, heard)
+        (capture, stats, heard, peer)
     }
 
     fn with_amp() -> InputEffects {
@@ -2365,7 +2371,7 @@ mod tests {
         controls.set_input_effects(&[with_amp(); MIXER_STRIPS]);
         let amp = Arc::new(captured_amp::tests::standard());
         controls.set_amps((0..2).map(|i| (i, Some(amp.clone()))).collect());
-        let (mut capture, _, mut heard) = capture_for_tests(controls, SAMPLE_RATE, mode);
+        let (mut capture, _, mut heard, _peer) = capture_for_tests(controls, SAMPLE_RATE, mode);
         for block in input.chunks(frames) {
             let read = |i: usize, ch: usize| block[i][ch];
             capture.process(block.len(), read, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
@@ -2410,7 +2416,8 @@ mod tests {
         let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
         controls.set_input_effects(&[with_amp(); MIXER_STRIPS]);
         let mode = Some(InputMode::Mono);
-        let (mut capture, _, mut heard) = capture_for_tests(controls.clone(), SAMPLE_RATE, mode);
+        let (mut capture, _, mut heard, _peer) =
+            capture_for_tests(controls.clone(), SAMPLE_RATE, mode);
         let standard = Arc::new(captured_amp::tests::standard());
         let plain = Arc::new(captured_amp::tests::plain(SAMPLE_RATE));
         let other_rate = Arc::new(captured_amp::tests::plain(44_100));
