@@ -2404,6 +2404,7 @@ dependencies = [
  "egui_extras",
  "epaint",
  "image",
+ "libc",
  "nam-rs",
  "nmp-core",
  "nmp-icon",
@@ -2417,6 +2418,7 @@ dependencies = [
  "thread-priority",
  "tracing",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

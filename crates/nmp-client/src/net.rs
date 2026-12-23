@@ -27,8 +27,11 @@ use tracing::{debug, info, warn};
 
 const PING_INTERVAL: Duration = Duration::from_millis(REPORT_INTERVAL_MS);
 const HELLO_RETRY: Duration = Duration::from_millis(250);
-/// Receive timeout so background threads can notice the shutdown flag.
+/// Longest sleep of the receive thread, so that it can notice the shutdown flag.
 const POLL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Shortest time between two warnings about receive errors: a lasting one comes back up to
+/// 1000 times a second and would flood the log.
+const RECEIVE_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 /// Pong samples kept during a diagnosis (fixed capacity: the receive thread never
 /// allocates).
 pub const DIAG_MAX_PONGS: usize = 256;
@@ -349,7 +352,8 @@ impl AudioSender {
     /// stereo (2x uplink bandwidth).
     pub fn new(conn: &Connection, stats: Arc<NetStats>, stereo: bool) -> Result<Self> {
         let socket = conn.socket()?;
-        // Never block the audio callback: if the OS send buffer is full, drop the frame.
+        // Never block the audio callback: if the OS send buffer is full, drop the frame. This
+        // also goes for the receive thread, whose handle is on the same socket (`receive`).
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
@@ -439,6 +443,45 @@ pub trait FrameSink: Send + 'static {
     }
 }
 
+/// Next packet from a socket that does not block; `None`: nothing yet, after having slept
+/// until something comes or `POLL_TIMEOUT`. `last_warning`: when an error was last logged.
+fn receive(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    last_warning: &mut Option<Instant>,
+) -> Option<usize> {
+    match socket.recv(buf) {
+        Ok(len) => return Some(len),
+        // Nothing left to read: the packets already there never waited.
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            crate::rt::wait_for_packet(socket, POLL_TIMEOUT);
+        }
+        // An earlier packet did not reach the server (ICMP): reading it cleared it.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+            ) => {}
+        Err(e) => {
+            if warning_due(last_warning, Instant::now()) {
+                warn!("receive error: {e}");
+            }
+            // It may last: this thread has real-time priority, it must not spin.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    None
+}
+
+/// Whether a receive error may be logged at `now`, which `last` then remembers.
+fn warning_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|t| now.saturating_duration_since(t) >= RECEIVE_WARNING_INTERVAL);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
 /// Spawns the receive thread: decodes mix packets into `sink`, handles Pong for RTT
 /// and the link mode, diagnosis replies, and the server's sealed control packets:
 /// GAIN changes go to `on_gains` (wire gains, `GAIN_UNCHANGED` = keep).
@@ -450,7 +493,7 @@ pub fn spawn_receiver<S: FrameSink>(
     mut on_gains: impl FnMut([i16; 2]) + Send + 'static,
 ) -> Result<JoinHandle<()>> {
     let socket = conn.socket()?;
-    socket.set_read_timeout(Some(POLL_TIMEOUT))?;
+    socket.set_nonblocking(true)?;
     let token = conn.token;
     let session_key = conn.session_key;
     let handle = std::thread::Builder::new()
@@ -459,27 +502,14 @@ pub fn spawn_receiver<S: FrameSink>(
             // Frames must reach the jitter buffer as soon as they arrive.
             crate::rt::promote_current_thread();
             let mut buf = [0u8; 2048];
+            let mut last_warning = None;
             let mut decoder = LinkDecoder::new(FRAME_SIZE);
             let mut jitter = JitterEstimator::default();
             // Server clock offset: minimum over the current and the previous window.
             let (mut off_cur, mut off_prev, mut off_since) = (i64::MAX, i64::MAX, now_us());
             while !shutdown.load(Ordering::Relaxed) {
-                let len = match socket.recv(&mut buf) {
-                    Ok(len) => len,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::WouldBlock
-                                | ErrorKind::TimedOut
-                                | ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        continue
-                    }
-                    Err(e) => {
-                        warn!("receive error: {e}");
-                        continue;
-                    }
+                let Some(len) = receive(&socket, &mut buf, &mut last_warning) else {
+                    continue;
                 };
                 let now = now_us();
                 // GAIN changes and soundcheck: only with our session's tag.
@@ -666,6 +696,63 @@ fn version_mismatch(n: VersionNotice<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receive thread has real-time priority: awake all the time, it can freeze the whole
+    /// desktop. The audio sender makes the socket they share non-blocking.
+    #[test]
+    fn the_receiver_sleeps_until_a_packet_comes() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server.local_addr().unwrap()).unwrap();
+        server.connect(socket.local_addr().unwrap()).unwrap();
+        let conn = Connection {
+            socket,
+            session_key: Default::default(),
+            token: 0,
+            client_id: 0,
+        };
+        let _sender = AudioSender::new(&conn, Arc::default(), false).unwrap();
+        let ours = conn.socket().unwrap();
+        let mut buf = [0u8; 16];
+        let start = Instant::now();
+        let mut turns = 0;
+        while start.elapsed() < 2 * POLL_TIMEOUT {
+            assert_eq!(receive(&ours, &mut buf, &mut None), None);
+            turns += 1;
+        }
+        assert!(turns <= 4, "{turns} turns with nothing to receive");
+
+        // Woken up by the packet, not at the end of the wait.
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            let other = server.try_clone().unwrap();
+            let sent = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let now = Instant::now();
+                other.send(b"hello").unwrap();
+                now
+            });
+            let len =
+                std::iter::repeat_with(|| receive(&ours, &mut buf, &mut None)).find_map(|len| len);
+            let received = Instant::now();
+            assert_eq!(len, Some(5));
+            waits.push(received.saturating_duration_since(sent.join().unwrap()));
+        }
+        let best = waits.iter().min().unwrap();
+        println!("woken up {best:?} after the packet was sent");
+        assert!(*best < Duration::from_millis(20), "{waits:?}");
+    }
+
+    #[test]
+    fn a_lasting_receive_error_does_not_flood_the_log() {
+        let start = Instant::now();
+        let mut last = None;
+        // Ten seconds of an error that comes back every millisecond.
+        let logged = (0..10_000)
+            .filter(|&ms| warning_due(&mut last, start + Duration::from_millis(ms)))
+            .count();
+        assert_eq!(logged, 2);
+    }
 
     #[test]
     fn version_mismatch_says_which_side_to_update() {

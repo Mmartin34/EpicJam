@@ -45,6 +45,11 @@ nmp-icon = { workspace = true }
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18", features = ["asio"] }
+# Waiting for a packet (`rt::wait_for_packet`).
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Linux: PipeWire (low-latency quantum per stream, ASIO-like on modern distros) with
 # real-time scheduling of the audio threads; ALSA stays available as a fallback.

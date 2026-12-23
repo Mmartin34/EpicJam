@@ -120,7 +120,11 @@ from blocking tasks.
 The engine thread asks for **real-time scheduling** (`rt.rs`: SCHED_FIFO 70 on Linux,
 highest priority on Windows; best effort). In Docker this only needs the `rtprio`
 ulimit (no capability, non-root user), in systemd `LimitRTPRIO`. The client's
-network receive thread does the same, so frames reach its jitter buffer on time.
+network receive thread does the same, so frames reach its jitter buffer on time. That thread
+must **sleep between packets** (`net::receive`, `rt::wait_for_packet`: the system wakes it as
+a packet arrives). Its socket is shared with the audio callback's sender, which makes it
+non-blocking: a plain `recv` loop would never sleep, and with real-time priority (granted to
+audio users by Ubuntu Studio) it would starve the whole desktop, except the audio.
 On the client the jitter buffer is owned by the audio output callback
 (`nmp-client/src/playback.rs`): the receive thread hands decoded frames over, with
 their arrival time, through a wait-free ring drained before each pop; target changes
