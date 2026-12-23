@@ -66,7 +66,8 @@ pub fn wait_for_packet(socket: &UdpSocket, timeout: Duration) {
         // SAFETY: one valid descriptor, borrowed for the call.
         unsafe { WSAPoll(&mut wanted, 1, ms) }
     };
-    if ready < 0 {
+    // Interrupted by a signal: the caller asks the socket again at once.
+    if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
         // It cannot wait: still never a busy loop.
         std::thread::sleep(Duration::from_millis(1));
     }

@@ -29,6 +29,9 @@ const PING_INTERVAL: Duration = Duration::from_millis(REPORT_INTERVAL_MS);
 const HELLO_RETRY: Duration = Duration::from_millis(250);
 /// Longest sleep of the receive thread, so that it can notice the shutdown flag.
 const POLL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Shortest time between two warnings about receive errors: a lasting one comes back up to
+/// 1000 times a second and would flood the log.
+const RECEIVE_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 /// Pong samples kept during a diagnosis (fixed capacity: the receive thread never
 /// allocates).
 pub const DIAG_MAX_PONGS: usize = 256;
@@ -424,8 +427,12 @@ pub trait FrameSink: Send + 'static {
 }
 
 /// Next packet from a socket that does not block; `None`: nothing yet, after having slept
-/// until something comes or `POLL_TIMEOUT`.
-fn receive(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
+/// until something comes or `POLL_TIMEOUT`. `last_warning`: when an error was last logged.
+fn receive(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    last_warning: &mut Option<Instant>,
+) -> Option<usize> {
     match socket.recv(buf) {
         Ok(len) => return Some(len),
         // Nothing left to read: the packets already there never waited.
@@ -439,12 +446,23 @@ fn receive(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
                 ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
             ) => {}
         Err(e) => {
-            warn!("receive error: {e}");
+            if warning_due(last_warning, Instant::now()) {
+                warn!("receive error: {e}");
+            }
             // It may last: this thread has real-time priority, it must not spin.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
     None
+}
+
+/// Whether a receive error may be logged at `now`, which `last` then remembers.
+fn warning_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|t| now.saturating_duration_since(t) >= RECEIVE_WARNING_INTERVAL);
+    if due {
+        *last = Some(now);
+    }
+    due
 }
 
 /// Spawns the receive thread: decodes mix packets into `sink`, handles Pong for RTT
@@ -467,12 +485,13 @@ pub fn spawn_receiver<S: FrameSink>(
             // Frames must reach the jitter buffer as soon as they arrive.
             crate::rt::promote_current_thread();
             let mut buf = [0u8; 2048];
+            let mut last_warning = None;
             let mut decoder = LinkDecoder::new(FRAME_SIZE);
             let mut jitter = JitterEstimator::default();
             // Server clock offset: minimum over the current and the previous window.
             let (mut off_cur, mut off_prev, mut off_since) = (i64::MAX, i64::MAX, now_us());
             while !shutdown.load(Ordering::Relaxed) {
-                let Some(len) = receive(&socket, &mut buf) else {
+                let Some(len) = receive(&socket, &mut buf, &mut last_warning) else {
                     continue;
                 };
                 let now = now_us();
@@ -681,7 +700,7 @@ mod tests {
         let start = Instant::now();
         let mut turns = 0;
         while start.elapsed() < 2 * POLL_TIMEOUT {
-            assert_eq!(receive(&ours, &mut buf), None);
+            assert_eq!(receive(&ours, &mut buf, &mut None), None);
             turns += 1;
         }
         assert!(turns <= 4, "{turns} turns with nothing to receive");
@@ -696,7 +715,8 @@ mod tests {
                 other.send(b"hello").unwrap();
                 now
             });
-            let len = std::iter::repeat_with(|| receive(&ours, &mut buf)).find_map(|len| len);
+            let len =
+                std::iter::repeat_with(|| receive(&ours, &mut buf, &mut None)).find_map(|len| len);
             let received = Instant::now();
             assert_eq!(len, Some(5));
             waits.push(received.saturating_duration_since(sent.join().unwrap()));
@@ -704,6 +724,17 @@ mod tests {
         let best = waits.iter().min().unwrap();
         println!("woken up {best:?} after the packet was sent");
         assert!(*best < Duration::from_millis(20), "{waits:?}");
+    }
+
+    #[test]
+    fn a_lasting_receive_error_does_not_flood_the_log() {
+        let start = Instant::now();
+        let mut last = None;
+        // Ten seconds of an error that comes back every millisecond.
+        let logged = (0..10_000)
+            .filter(|&ms| warning_due(&mut last, start + Duration::from_millis(ms)))
+            .count();
+        assert_eq!(logged, 2);
     }
 
     #[test]
