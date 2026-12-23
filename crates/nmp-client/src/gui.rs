@@ -42,6 +42,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tuner_panel::OpenTuner;
 
+mod amp_block;
+mod amp_drawings;
+mod amp_photos;
 mod amps;
 mod cabinets;
 mod credits;
@@ -325,6 +328,7 @@ pub struct ClientApp {
     /// Why the one of an input could not be, for the instrument it had.
     cabinet_errors: [Option<(Source, String)>; MIXER_STRIPS],
     amps: amps::Amps,
+    gallery: amp_block::Gallery,
     /// Saved sound chosen last: the name proposed by "Save as…".
     last_sound: String,
     sound_dialog: Option<SoundDialog>,
@@ -482,6 +486,7 @@ impl ClientApp {
             cabinets_sent: Default::default(),
             cabinet_errors: Default::default(),
             amps: Default::default(),
+            gallery: Default::default(),
             last_sound: String::new(),
             sound_dialog: None,
             credits_open: false,

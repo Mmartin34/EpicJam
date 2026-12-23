@@ -7,15 +7,15 @@
 
 use super::palette::*;
 use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{amps, cabinets, included_amps, online_amps, toggle, ClientApp, View, GAP};
+use super::{amp_block, amps, cabinets, toggle, ClientApp, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
 use crate::instrument_pictures as pictures;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Stroke, Ui,
 };
 use nmp_core::effects::{
-    self as fx, AmpChannel, Boost, Cabinet, Chorus, Compressor, Delay, DelaySync, Drive, Gate,
-    InputEffects, LowCut, Octave, Source, Wah,
+    self as fx, Boost, Cabinet, Chorus, Compressor, Delay, DelaySync, Gate, InputEffects, LowCut,
+    Octave, Source, Wah,
 };
 use nmp_core::instrument::Instrument;
 
@@ -28,14 +28,11 @@ const HEAD_H: f32 = 38.0;
 const EFFECT_MIN_W: f32 = 142.0;
 const EFFECT_H: f32 = 150.0;
 const TIP_H: f32 = 44.0;
-/// Offer to download the captured amps.
-const OFFER_H: f32 = 42.0;
 const KNOB_R: f32 = 18.0;
 /// A knob with its value and name.
 const KNOB_W: f32 = 40.0;
-const KNOB_H: f32 = 2.0 * KNOB_R + 30.0;
-const UNIT: (f32, f32) = (0.0, 1.0);
-const EQ_RANGE: (f32, f32) = (-fx::MAX_EQ_DB, fx::MAX_EQ_DB);
+pub(super) const UNIT: (f32, f32) = (0.0, 1.0);
+pub(super) const EQ_RANGE: (f32, f32) = (-fx::MAX_EQ_DB, fx::MAX_EQ_DB);
 /// The knob's range; the band's tempo can give more.
 const DELAY_MS: (f32, f32) = (50.0, 800.0);
 
@@ -113,6 +110,12 @@ pub(super) fn effects_for(instrument: Instrument) -> &'static [Effect] {
         ],
         _ => &[],
     }
+}
+
+/// Those shown as cards: the amp has a larger place of its own above them (`amp_block`).
+fn cards_for(instrument: Instrument) -> Vec<Effect> {
+    let effects = effects_for(instrument).iter().copied();
+    effects.filter(|e| *e != Effect::Drive).collect()
 }
 
 impl ClientApp {
@@ -365,6 +368,7 @@ impl ClientApp {
     pub(super) fn open_effects(&mut self, input: usize) {
         self.effects_input = input;
         self.view = View::Effects;
+        self.close_gallery();
     }
 
     /// `height`: what the window offers; both cards take all of it.
@@ -392,9 +396,19 @@ impl ClientApp {
 
     /// Height the effects of the chosen input need in a card of this width.
     fn effects_height(&self, width: f32) -> f32 {
-        let effects = effects_for(self.input_instrument(self.effects_input)).len();
-        let rows = effects.div_ceil(columns(width - 2.0 * EDGE)) as f32;
-        2.0 * EDGE + HEAD_H + rows * (EFFECT_H + GAP) + TIP_H
+        let cards = cards_for(self.input_instrument(self.effects_input)).len();
+        let width = width - 2.0 * EDGE;
+        let rows = cards.div_ceil(columns(width)) as f32;
+        2.0 * EDGE + HEAD_H + self.amp_height(width) + rows * (EFFECT_H + GAP) + TIP_H
+    }
+
+    /// Height of the amp of the chosen input above the cards, gap included.
+    fn amp_height(&self, width: f32) -> f32 {
+        if self.has_cabinet(self.effects_input) {
+            amp_block::height(width) + GAP
+        } else {
+            0.0
+        }
     }
 
     fn input_list(&mut self, ui: &mut Ui, count: usize) {
@@ -450,6 +464,10 @@ impl ClientApp {
 
     fn effect_cards(&mut self, ui: &mut Ui) {
         let input = self.effects_input;
+        if self.gallery_open(input) {
+            self.amp_gallery(ui, input);
+            return;
+        }
         let instrument = self.input_instrument(input);
         let kind = if self.mixer_strip_count() > 0 {
             "Input"
@@ -465,7 +483,7 @@ impl ClientApp {
         );
         head_ui.add(egui::WidgetAtom::new(pictures::atom(instrument, 18.0)));
         let name = format!("{kind} {} · {}", input + 1, instrument.label());
-        let effects = effects_for(instrument);
+        let effects = cards_for(instrument);
         if !effects.is_empty() {
             head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut all = !self.effects_mut(input).0.bypass;
@@ -499,27 +517,22 @@ impl ClientApp {
         }
         let columns = columns(area.width());
         let width = (area.width() - GAP * (columns - 1) as f32) / columns as f32;
+        let amp_height = self.amp_height(area.width());
+        let top = HEAD_H + amp_height;
+        if amp_height > 0.0 {
+            let rect = area
+                .with_min_y(area.top() + HEAD_H)
+                .with_max_y(area.top() + top - GAP);
+            self.amp_block(ui, rect, input);
+        }
         for (i, &effect) in effects.iter().enumerate() {
             let (row, column) = ((i / columns) as f32, (i % columns) as f32);
-            let corner = vec2(column * (width + GAP), HEAD_H + row * (EFFECT_H + GAP));
+            let corner = vec2(column * (width + GAP), top + row * (EFFECT_H + GAP));
             let rect = Rect::from_min_size(area.min + corner, vec2(width, EFFECT_H));
             self.effect_card(ui, rect, effect, input);
         }
-        let rows = effects.len().div_ceil(columns) as f32;
-        let free = area
-            .with_min_y(area.top() + HEAD_H + rows * (EFFECT_H + GAP))
-            .with_max_y(area.bottom() - TIP_H);
         let tip = area.with_min_y(area.bottom() - TIP_H + GAP);
         let problem = self.sound_problem(input);
-        if self.has_cabinet(input) && self.offers_download() {
-            if free.height() >= OFFER_H {
-                self.download_offer(ui, free.with_max_y(free.top() + OFFER_H));
-            } else if problem.is_none() {
-                // A low window: in place of the tip, rather than having to scroll.
-                self.download_offer(ui, tip);
-                return;
-            }
-        }
         let mut tip_ui = ui.new_child(egui::UiBuilder::new().max_rect(tip));
         let (text, color) = match &problem {
             Some(e) => (e.as_str(), WARN),
@@ -533,10 +546,6 @@ impl ClientApp {
         let source = self.source(input);
         let mut cabinet_file = self.cabinet_mut(input).clone();
         let mut cabinet_chosen = false;
-        let amp = self.amp_mut(input).clone();
-        let mut amp_chosen = None;
-        let amp_load = self.amps.get(&amp).map(|f| f.load);
-        let amp_folder = self.amps.folder();
         let (settings, reverb) = self.effects_mut(input);
         let live = !settings.bypass;
         let name = effect.name();
@@ -577,36 +586,8 @@ impl ClientApp {
                     },
                 );
             }
-            Effect::Drive => {
-                let drive = &mut settings.drive;
-                let channel = &mut drive.channel;
-                let menu = |ui: &mut Ui| {
-                    amp_chosen = amp_menu(ui, id, channel, source, &amp_folder, (&amp, amp_load));
-                };
-                effect_frame(ui, rect, name, live, &mut drive.on, menu, |ui, row| {
-                    let default = Drive::default();
-                    let about = if !amp.is_empty() {
-                        "How hard the amp is played: 50 % as it was captured, less for a cleaner \
-                         sound, more for a dirtier one. The loudness stays about the same."
-                    } else if source == Source::Bass {
-                        "How much the amp distorts. The lows go around it, clean."
-                    } else {
-                        "How much the amp distorts. Less than one thinks for power chords: \
-                         the notes stay clear."
-                    };
-                    let amount = Knob::new("Drive", UNIT, default.amount, percent, about);
-                    let about = "Dark to bright.";
-                    let tone = Knob::new("Tone", UNIT, default.tone, percent, about);
-                    let about = "Loudness after the amp.";
-                    let level = Knob::new("Level", EQ_RANGE, default.level_db, decibels, about);
-                    let values = [
-                        (amount, &mut drive.amount),
-                        (tone, &mut drive.tone),
-                        (level, &mut drive.level_db),
-                    ];
-                    row.knobs(ui, id, values);
-                });
-            }
+            // It has its own place: `amp_block`.
+            Effect::Drive => {}
             Effect::Cabinet => {
                 let cabinet = &mut settings.cabinet;
                 let (file, chosen) = (&mut cabinet_file, &mut cabinet_chosen);
@@ -778,11 +759,6 @@ impl ClientApp {
                 );
             }
         }
-        match amp_chosen {
-            Some(AmpChoice::Amp(name)) => self.choose_amp(input, name),
-            Some(AmpChoice::Download) => self.open_download(),
-            None => {}
-        }
         if cabinet_chosen {
             *self.cabinet_mut(input) = cabinet_file;
             self.reload_cabinet(input);
@@ -871,107 +847,6 @@ fn card_menu(
         .response
 }
 
-/// What was chosen in the menu of the amps.
-enum AmpChoice {
-    /// The same or another; empty: the built-in one.
-    Amp(String),
-    /// Those that are not included.
-    Download,
-}
-
-/// The built-in amp, with its channels for a guitar, and the captured ones, included or in
-/// `folder`.
-/// `captured`: name of the current one, empty for the built-in amp, and `load` its share of a
-/// processor core.
-fn amp_menu(
-    ui: &mut Ui,
-    id: egui::Id,
-    channel: &mut AmpChannel,
-    source: Source,
-    folder: &std::path::Path,
-    (captured, load): (&str, Option<f32>),
-) -> Option<AmpChoice> {
-    let name = |c: AmpChannel| match c {
-        AmpChannel::Clean => "Clean",
-        AmpChannel::Crunch => "Crunch",
-        AmpChannel::Lead => "Lead",
-    };
-    let bass = source == Source::Bass;
-    let built_in = captured.is_empty();
-    let shown = match (built_in, bass) {
-        (false, _) => amps::title(captured),
-        (true, true) => "Built-in bass amp",
-        (true, false) => name(*channel),
-    };
-    let text = RichText::new(shown).color(FG);
-    let mut chosen = None;
-    let menu = card_menu(ui, id, text, |ui| {
-        if bass {
-            if ui.selectable_label(built_in, "Built-in bass amp").clicked() {
-                chosen = Some(AmpChoice::Amp(String::new()));
-            }
-        } else {
-            for c in AmpChannel::ALL {
-                let selected = built_in && *channel == c;
-                if ui.selectable_label(selected, name(c)).clicked() {
-                    *channel = c;
-                    // Only another channel: the cabinet stays as it is.
-                    chosen = (!built_in).then(|| AmpChoice::Amp(String::new()));
-                }
-            }
-        }
-        ui.separator();
-        // First: in sight without scrolling.
-        let missing = online_amps::missing(folder).len();
-        if missing > 0 {
-            let text = format!("Download {missing} more amps…");
-            if ui.button(text).clicked() {
-                chosen = Some(AmpChoice::Download);
-            }
-        }
-        for file in amps::list(folder, source, captured) {
-            let label = ui.selectable_label(file == captured, amps::title(&file));
-            if label.clicked() {
-                chosen = Some(AmpChoice::Amp(file));
-            }
-        }
-        if ui.button("Open the folder…").clicked() {
-            amps::SHELF.open();
-        }
-    });
-    menu.on_hover_ui(|ui| {
-        if !built_in {
-            // The card is too narrow for most names.
-            ui.strong(amps::title(captured));
-            if let Some(amp) = included_amps::find(captured) {
-                ui.label(format!(
-                    "Included with EpicJam, captured by {}.",
-                    amp.author
-                ));
-            } else if let Some(amp) = online_amps::find(captured) {
-                ui.label(format!("Captured by {}, licence GNU GPL v3.", amp.author));
-            }
-        }
-        ui.label(if bass {
-            "The built-in amp keeps the lows clean."
-        } else {
-            "Clean: hardly distorts.\nCrunch: British rock amp, for power chords.\n\
-             Lead: high gain, for solos."
-        });
-        ui.label(
-            "Captured amps (Neural Amp Modeler, .nam files): drop them on this window or put \
-             them in the folder. Many are free, for example on tone3000.com.",
-        );
-        if let Some(load) = load {
-            let percent = (load * 100.0).max(1.0);
-            ui.label(format!(
-                "This one takes {percent:.0} % of a processor core."
-            ));
-        }
-    });
-    chosen
-}
-
 /// `file`: name in the musician's folder, empty for the built-in speaker. `true` when one
 /// was chosen, the same or another.
 fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) -> bool {
@@ -1058,8 +933,9 @@ fn effect_frame(
     });
     about(&mut card);
     let row = KnobRow {
-        area: inner.with_min_y(inner.bottom() - KNOB_H),
+        area: inner.with_min_y(inner.bottom() - KnobRow::height(KNOB_R)),
         on: *on && live,
+        radius: KNOB_R,
     };
     #[cfg(test)]
     super::fit_tests::note_overflow(inner.with_max_y(row.area.top()), card.min_rect());
@@ -1068,11 +944,11 @@ fn effect_frame(
     super::fit_tests::note_overflow(inner, card.min_rect());
 }
 
-fn percent(amount: f32) -> String {
+pub(super) fn percent(amount: f32) -> String {
     format!("{:.0} %", amount * 100.0)
 }
 
-fn decibels(db: f32) -> String {
+pub(super) fn decibels(db: f32) -> String {
     // No "-0".
     let db = db.round() + 0.0;
     if db == 0.0 {
@@ -1095,7 +971,7 @@ fn millis(ms: f32) -> String {
 }
 
 /// Range, default and display of a setting turned with a knob.
-struct Knob {
+pub(super) struct Knob {
     name: &'static str,
     range: (f32, f32),
     default: f32,
@@ -1104,7 +980,7 @@ struct Knob {
 }
 
 impl Knob {
-    fn new(
+    pub fn new(
         name: &'static str,
         range: (f32, f32),
         default: f32,
@@ -1122,31 +998,46 @@ impl Knob {
 }
 
 /// Where the knobs of a card go, and whether its effect is heard.
-struct KnobRow {
-    area: Rect,
-    on: bool,
+pub(super) struct KnobRow {
+    pub area: Rect,
+    pub on: bool,
+    pub radius: f32,
 }
 
 impl KnobRow {
+    /// With the value and the name under the knobs.
+    pub const fn height(radius: f32) -> f32 {
+        2.0 * radius + 30.0
+    }
+
     /// Side by side, centred.
-    fn knobs<const N: usize>(self, ui: &mut Ui, id: egui::Id, knobs: [(Knob, &mut f32); N]) {
+    pub fn knobs<const N: usize>(self, ui: &mut Ui, id: egui::Id, knobs: [(Knob, &mut f32); N]) {
         let step = (self.area.width() / N as f32).min(64.0);
         let left = self.area.center().x - step * (N - 1) as f32 / 2.0;
         for (i, (spec, value)) in knobs.into_iter().enumerate() {
-            let center = pos2(left + step * i as f32, self.area.top() + KNOB_R);
-            knob(ui, id.with(spec.name), center, &spec, value, self.on);
+            let center = pos2(left + step * i as f32, self.area.top() + self.radius);
+            let place = (center, self.radius);
+            knob(ui, id.with(spec.name), place, &spec, value, self.on);
         }
     }
 }
 
 /// Rotary knob, with its value and name under it. Dragging up or down turns it from where
 /// it is; double-click: default. Dimmed while its effect is off, but it still turns.
-fn knob(ui: &mut Ui, id: egui::Id, center: Pos2, spec: &Knob, value: &mut f32, on: bool) {
+fn knob(
+    ui: &mut Ui,
+    id: egui::Id,
+    (center, radius): (Pos2, f32),
+    spec: &Knob,
+    value: &mut f32,
+    on: bool,
+) {
     /// Points of drag for the whole range.
     const TRAVEL: f32 = 140.0;
     let (min, max) = spec.range;
-    let top = center - vec2(KNOB_W / 2.0, KNOB_R);
-    let zone = Rect::from_min_size(top, vec2(KNOB_W, KNOB_H));
+    let width = KNOB_W.max(2.0 * radius + 4.0);
+    let top = center - vec2(width / 2.0, radius);
+    let zone = Rect::from_min_size(top, vec2(width, KnobRow::height(radius)));
     let response = ui
         .interact(zone, id, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
@@ -1168,22 +1059,22 @@ fn knob(ui: &mut Ui, id: egui::Id, center: Pos2, spec: &Knob, value: &mut f32, o
         0.0
     };
     // From bottom left, clockwise over the top, to bottom right.
-    let at = |turn: f32, radius: f32| {
+    let at = |turn: f32, distance: f32| {
         let angle = (135.0 + 270.0 * turn).to_radians();
-        center + radius * vec2(angle.cos(), angle.sin())
+        center + distance * vec2(angle.cos(), angle.sin())
     };
     let arc = |from: f32, to: f32| {
-        let point = |i| at(egui::lerp(from..=to, i as f32 / 32.0), KNOB_R);
+        let point = |i| at(egui::lerp(from..=to, i as f32 / 32.0), radius);
         (0..=32).map(point).collect()
     };
     let p = ui.painter();
-    p.circle_filled(center, KNOB_R - 5.0, HOVER);
+    p.circle_filled(center, radius - 5.0, HOVER);
     p.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(3.0, LINE)));
     let color = if on { ACCENT } else { DIM };
     p.add(egui::Shape::line(arc(from, turn), Stroke::new(3.0, color)));
-    let hand = [at(turn, 4.0), at(turn, KNOB_R - 6.0)];
+    let hand = [at(turn, 4.0), at(turn, radius - 6.0)];
     p.line_segment(hand, Stroke::new(2.0, if on { FG } else { MUTED }));
-    let below = |y: f32| center + vec2(0.0, KNOB_R + y);
+    let below = |y: f32| center + vec2(0.0, radius + y);
     let texts = [
         (4.0, (spec.show)(*value), FG),
         (17.0, spec.name.to_owned(), MUTED),

@@ -284,9 +284,18 @@ impl Default for Compressor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadyMade {
     Clean,
+    /// Round and dark, close to the sound of the guitar itself.
+    Jazz,
+    /// Echoes on the band's tempo and much reverb behind an amp hardly pushed: U2, Coldplay.
+    Ambient,
     /// Snappy and thin, for sixteenth notes on the top strings.
     Funk,
+    /// An old valve amp at the edge: clean under a light touch, it sings when played hard.
+    Blues,
     Crunch,
+    /// British amp turned up, forward and open, every string of a chord heard: AC/DC and the
+    /// like. Less gain than one thinks.
+    HardRock,
     /// Tight and bright power chords, dry: "American Idiot" and the like.
     PunkRock,
     /// Much gain, but tight: heavy palm mutes, dry.
@@ -311,8 +320,12 @@ impl ReadyMade {
             Source::Voice | Source::Acoustic => &[],
             Source::Guitar => &[
                 Self::Clean,
+                Self::Jazz,
+                Self::Ambient,
                 Self::Funk,
+                Self::Blues,
                 Self::Crunch,
+                Self::HardRock,
                 Self::PunkRock,
                 Self::Metal,
                 Self::Lead,
@@ -332,7 +345,11 @@ impl ReadyMade {
         match self {
             Self::Clean | Self::BassClean => "Clean",
             Self::Funk | Self::BassFunk => "Funk",
+            Self::Jazz => "Jazz",
+            Self::Ambient => "Ambient",
+            Self::Blues => "Blues",
             Self::Crunch => "Crunch",
+            Self::HardRock => "Hard rock",
             Self::PunkRock | Self::BassPunk => "Punk rock",
             Self::Metal | Self::BassMetal => "Metal",
             Self::Lead => "Lead",
@@ -427,10 +444,14 @@ impl ReadyMade {
         let mut e = InputEffects::default();
         e.drive.on = true;
         e.cabinet.on = true;
-        e.gate.on = !matches!(self, Self::Clean | Self::Funk);
+        e.gate.on = !matches!(self, Self::Clean | Self::Jazz | Self::Ambient | Self::Funk);
         let (channel, amount, tone) = match self {
             Self::Clean => (AmpChannel::Clean, 0.4, 0.55),
+            Self::Jazz => (AmpChannel::Clean, 0.2, 0.2),
+            Self::Ambient => (AmpChannel::Clean, 0.7, 0.6),
+            Self::Blues => (AmpChannel::Crunch, 0.28, 0.4),
             Self::Crunch => (AmpChannel::Crunch, 0.3, 0.5),
+            Self::HardRock => (AmpChannel::Crunch, 0.45, 0.58),
             Self::PunkRock => (AmpChannel::Crunch, 0.55, 0.6),
             Self::Funk => (AmpChannel::Clean, 0.25, 0.7),
             Self::Metal => (AmpChannel::Lead, 0.5, 0.6),
@@ -440,7 +461,11 @@ impl ReadyMade {
         e.drive.level_db = match self {
             Self::Clean => 3.0,
             Self::Funk => 8.0,
+            Self::Jazz => 7.0,
+            Self::Ambient => -3.0,
+            Self::Blues => 3.0,
             Self::Crunch => 5.0,
+            Self::HardRock => 0.5,
             Self::Metal => -1.0,
             _ => 0.0,
         };
@@ -457,6 +482,41 @@ impl ReadyMade {
                 e.chorus.on = true;
                 e.chorus.depth = 0.25;
                 (e, 0.25)
+            }
+            Self::Jazz => {
+                e.boost = Boost {
+                    on: true,
+                    db: 0.0,
+                    compress: 0.4,
+                };
+                e.cabinet.bright = 0.1;
+                // As with the tone knob of the guitar turned down.
+                e.eq = Eq {
+                    on: true,
+                    low_db: 1.0,
+                    mid_db: 3.0,
+                    high_db: -8.0,
+                };
+                (e, 0.15)
+            }
+            Self::Ambient => {
+                // Long, even notes: the echoes need them.
+                e.boost = Boost {
+                    on: true,
+                    db: 0.0,
+                    compress: 0.45,
+                };
+                e.chorus.on = true;
+                e.chorus.depth = 0.2;
+                e.delay = Delay {
+                    on: true,
+                    // The same at 120 beats per minute, until the band's tempo is known.
+                    time_ms: 375.0,
+                    sync: DelaySync::DottedEighth,
+                    repeat: 0.4,
+                    mix: 0.35,
+                };
+                (e, 0.5)
             }
             Self::Funk => {
                 // Even strokes, however light: the compressor makes the snap.
@@ -475,7 +535,34 @@ impl ReadyMade {
                 };
                 (e, 0.12)
             }
+            Self::Blues => {
+                // Just enough for the notes to last: more, and the fingers no longer decide
+                // how much the amp distorts.
+                e.boost = Boost {
+                    on: true,
+                    db: 0.0,
+                    compress: 0.3,
+                };
+                // Warm and forward, without bite.
+                e.eq = Eq {
+                    on: true,
+                    low_db: 1.0,
+                    mid_db: 3.0,
+                    high_db: -2.0,
+                };
+                (e, 0.2)
+            }
             Self::Crunch => (e, 0.1),
+            Self::HardRock => {
+                // The mids carry it through the band; the lows are left to the bass.
+                e.eq = Eq {
+                    on: true,
+                    low_db: 0.0,
+                    mid_db: 4.0,
+                    high_db: 1.0,
+                };
+                (e, 0.1)
+            }
             Self::PunkRock => {
                 e.gate.threshold_db = -55.0;
                 e.eq.on = true;

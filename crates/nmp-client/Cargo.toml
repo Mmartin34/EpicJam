@@ -30,6 +30,8 @@ socket2 = "0.6.5"
 # Instrument pictures in the GUI (UI only, never on the audio path): SVG icons through
 # egui_extras, and color emoji from the system's emoji font (epaint `color_fonts`).
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+# The musician's own pictures of their amps.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 
 [dev-dependencies]

@@ -530,7 +530,9 @@ For an electric guitar plugged straight into the interface (instrument input):
 
 - **Noise gate**: silence between the notes. Raise the threshold until the noise stops.
 - **Gain**: pushes the amp harder; **Compress** evens out the notes, for clean sounds.
-- **Amp**: **Clean**, **Crunch** (British rock amp) or **Lead**, or a **captured amp**, below.
+- **Amp**, at the top with its picture: **Clean**, **Crunch** (British rock amp) or **Lead**, or
+  a **captured amp**, below. Click the picture or the name to choose one in pictures, or go from
+  one to the next with the arrows.
 - **Cabinet**: the sound of a guitar speaker. Keep it on with the amp; leave both off if
   your own amplifier or pedalboard already does it. To use your own cabinet responses (IR,
   WAV files), drop them on the window or put them in the folder that the menu opens.
@@ -551,24 +553,27 @@ For a bass plugged straight into the interface (instrument input):
 **Captured amps** are real amps and pedals learned by a small neural network: the `.nam` files
 of [Neural Amp Modeler](https://www.neuralampmodeler.com/). The client includes a bass
 rig, clean and driven, and downloads 16 other amps if you ask for them: **Download 16 real amps**,
-under the effects, or in the menu of the Amp card. They come straight from
+next to the picture of the amp or where you choose one. They come straight from
 [where they are published](https://github.com/pelennor2170/NAM_models), under the GNU GPL v3, and
 are not part of EpicJam. Many others are free, for example on
-[TONE3000](https://www.tone3000.com): drop one on the window, or put it in the folder that the
-same menu opens. The menu of a guitar does not show the bass amps, nor the other way round; your own files
-are in both. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
+[TONE3000](https://www.tone3000.com): drop one on the window, or put it in the folder that
+**Open the folder…** shows where you choose an amp. A guitar is not offered the bass amps, nor the other way round; your own files
+are offered to both. The pictures are drawings made for EpicJam, which only suggest the look of
+each amp; to see your own picture instead, put it in the same folder under the same name
+(`My amp.nam`, `My amp.jpg` or `.png`): it stays on your computer. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
 come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
 speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
 always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
-adds no latency, but takes some processor time, shown when hovering the menu; one that is too
+adds no latency, but takes some processor time, shown when hovering the name of the amp; one that is too
 heavy for your computer is refused, and so is one that was itself recorded late, by more than 1 ms. Playing them relies on
 [nam-rs](https://github.com/OpenSauce/nam-rs) (MIT).
 
 The menu at the top holds the sounds. **Save as…** keeps all the settings of the input's
 effects under a name (with the cabinet file and the captured amp of a guitar or bass); choose it again later to get them
 back, or save under the same name to replace it. Each instrument has its own list. There
-are also ready-made sounds to start from: **Clean**, **Funk** (snappy, for sixteenth notes),
-**Crunch**, **Punk rock** (tight, bright power chords), **Metal** (much gain, heavy palm mutes) and **Lead** for an electric guitar;
+are also ready-made sounds to start from: **Clean**, **Jazz** (round and dark), **Ambient** (much reverb, dotted 1/8 echoes on
+the band's tempo), **Funk** (snappy, for sixteenth notes),
+**Blues** (clean under a light touch, sings when played hard), **Crunch**, **Hard rock** (a British amp turned up, open chords, mids forward), **Punk rock** (tight, bright power chords), **Metal** (much gain, heavy palm mutes) and **Lead** for an electric guitar;
 **Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock**, **Punk rock** and **Metal** (growling, full lows) for a bass. They replace the settings of its effects, except
 its cabinet file, and use captured amps, most of which are to download first (above). Without them,
 or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the

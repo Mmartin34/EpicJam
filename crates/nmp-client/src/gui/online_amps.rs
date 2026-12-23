@@ -198,40 +198,21 @@ impl ClientApp {
         }
     }
 
-    /// Whether there is something to download, or it is on its way.
-    pub(super) fn offers_download(&self) -> bool {
+    pub(super) fn downloading(&self) -> bool {
         matches!(self.download.state, State::Running { .. })
-            || !missing(&self.amps.folder()).is_empty()
     }
 
-    /// The offer, in sight under the effects: nobody would look for it in a menu.
-    pub(super) fn download_offer(&mut self, ui: &mut Ui, rect: egui::Rect) {
-        ui.painter().rect(
-            rect,
-            egui::CornerRadius::same(10),
-            CARD_2,
-            egui::Stroke::new(1.0, ACCENT),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink2(egui::vec2(12.0, 4.0));
-        let builder = egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::right_to_left(Align::Center));
-        let mut line = ui.new_child(builder);
-        let button = match &self.download.state {
+    /// Whether there is something to download, or it is on its way.
+    pub(super) fn offers_download(&self) -> bool {
+        self.downloading() || !missing(&self.amps.folder()).is_empty()
+    }
+
+    /// What the button that opens the dialog says.
+    pub(super) fn download_label(&self) -> String {
+        match &self.download.state {
             State::Running { saved, total, .. } => format!("Downloading: {saved} of {total}"),
             _ => format!("Download {} real amps", missing(&self.amps.folder()).len()),
-        };
-        let button = egui::Button::new(RichText::new(button).strong().color(BG)).fill(ACCENT);
-        if line.add(button).clicked() {
-            self.open_download();
         }
-        line.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let text = RichText::new("Play your sounds through real amps, for free.");
-            ui.add(egui::Label::new(text.size(13.0).color(FG)).truncate());
-        });
-        #[cfg(test)]
-        super::fit_tests::note_overflow(inner, line.min_rect());
     }
 
     fn start_download(&mut self, ctx: &egui::Context) {
@@ -443,22 +424,24 @@ mod tests {
         super::super::apply_style(&ctx);
         crate::instrument_pictures::install(&ctx);
         draw(&mut app, &ctx, Some("Crunch"));
-        let offer = format!("Download {} more amps…", ALL.len());
+        assert!(app.gallery_open(0));
+        let offer = format!("Download {} real amps", ALL.len());
         draw(&mut app, &ctx, Some(&offer));
         assert!(app.download.open && matches!(app.download.state, State::Asking));
         // Nothing starts before the musician says so.
         draw(&mut app, &ctx, Some("Cancel"));
         assert!(!app.download.open && missing(&folder).len() == ALL.len());
-        // The same, in sight under the effects of a guitar or bass.
-        let in_sight = format!("Download {} real amps", ALL.len());
-        draw(&mut app, &ctx, Some(&in_sight));
+        // The same, in sight above the effects of a guitar or bass.
+        draw(&mut app, &ctx, Some("Close"));
+        assert!(!app.gallery_open(0));
+        draw(&mut app, &ctx, Some(&offer));
         assert!(app.download.open);
         draw(&mut app, &ctx, Some("Cancel"));
 
         // As if it had run meanwhile.
         app.set_amp(0, ALL[0].name.into());
         app.send_effects();
-        assert!(app.amp_warning(0).unwrap().contains("Amp card"));
+        assert!(app.amp_warning(0).unwrap().contains("picture of the amp"));
         let (tx, news) = mpsc::channel();
         app.download.state = State::Running {
             saved: 0,

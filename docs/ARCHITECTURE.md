@@ -467,7 +467,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   network run for those samples, then everything goes on sample by sample. The result does not
   depend on the device's buffer, and a change of the input is heard at that very sample (both
   tested). What it costs is computing time in the callback, before the packets leave: see the
-  load that the menu shows. The file is parsed, checked and measured on the UI thread: load
+  load shown when hovering the name of the amp. The file is parsed, checked and measured on the UI thread: load
   (refused above half a core), delay recorded in the file itself (rare; refused above 1 ms, as
   nothing can remove it), loudness at three positions of the drive knob, so that turning it
   changes the sound more than the level, and output at rest. The callback takes a new amp by
@@ -484,6 +484,12 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   half a second, the silence that settles the network included (`starts_quickly`): the window
   waits meanwhile. New amps are read before any setting is sent, so
   that the old amp is never heard with the settings of the next one.
+* **Pictures of the amps (client only).** `gui/amp_block.rs` shows the amp of a guitar or bass
+  above its other effects and lets one choose in a gallery. The pictures are drawings written in
+  code as small SVG documents (`gui/amp_drawings.rs`: a table of colours and shapes, no logo, a
+  neutral one for amps that EpicJam does not know). An image next to a `.nam` file under the
+  same name takes their place (`gui/amp_photos.rs`: size limits, reduced before it is kept, one
+  file read per frame at most). All of it runs on the UI thread and touches no sample.
 * **Input reverb (client only).** After the effects above. The
   input callback computes six signals instead of two (`audio::Bus`): the two sent
   channels, their echoes, and what feeds the reverb of each one (voice and echoes, after the strip's fader and mute, times

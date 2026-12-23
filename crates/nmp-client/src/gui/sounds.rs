@@ -78,6 +78,21 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
     // (file, drive, tone, level, EQ), the rest staying as it is.
     let (file, amount, tone, level_db, eq) = match sound {
         ReadyMade::Clean => ("1 Clean - Magnatone Super 59.nam", 0.45, 0.42, -0.5, None),
+        ReadyMade::Jazz => (
+            "1 Clean - Fender Twin.nam",
+            0.3,
+            0.05,
+            -3.0,
+            Some([3.0, 5.0, -12.0]),
+        ),
+        // Turned up, it hardly distorts, and answers better than an amp already at its edge.
+        ReadyMade::Ambient => (
+            "1 Clean - Marshall JCM2000.nam",
+            0.85,
+            0.4,
+            -6.5,
+            Some([3.0, 1.0, 0.0]),
+        ),
         ReadyMade::Funk => (
             "1 Clean - Fender Twin.nam",
             0.4,
@@ -85,12 +100,28 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
             -3.0,
             Some([0.0, 2.0, -2.0]),
         ),
+        // It breaks up with the touch. The amp evens out the notes by itself: no compressor.
+        ReadyMade::Blues => (
+            "2 Edge - Sovtek MIG50.nam",
+            0.4,
+            0.25,
+            -1.5,
+            Some([4.0, 4.0, -2.0]),
+        ),
         ReadyMade::Crunch => (
             "3 Crunch - Marshall JCM2000.nam",
             0.4,
             0.35,
             0.0,
             Some([2.0, 1.0, -1.0]),
+        ),
+        // The same amp as for crunch, turned up: one with more gain blurs the chords.
+        ReadyMade::HardRock => (
+            "3 Crunch - Marshall JCM2000.nam",
+            0.6,
+            0.45,
+            -0.5,
+            Some([1.0, 3.0, 0.0]),
         ),
         // Not an amp with more gain: it evens out the notes, and the palm mutes lose their punch.
         ReadyMade::PunkRock => (
@@ -169,7 +200,9 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
         };
     }
     match sound {
+        ReadyMade::Jazz => effects.cabinet.bright = 0.0,
         ReadyMade::Funk => effects.cabinet.bright = 0.5,
+        ReadyMade::Blues => effects.boost.on = false,
         // More open than the built-in version: with the same balance it sounded muffled.
         ReadyMade::PunkRock => effects.cabinet.bright = 0.6,
         ReadyMade::Metal => effects.cabinet.bright = 0.5,
@@ -387,12 +420,15 @@ impl ClientApp {
         let instrument = self.input_instrument(input).key();
         let text = RichText::new(current.as_deref().unwrap_or("Sounds")).size(12.5);
         let mut choice = None;
+        // The musician's own sounds come after the ready-made ones: in sight too, as far as the
+        // window allows.
+        let height = (ui.ctx().content_rect().height() - 120.0).clamp(200.0, 480.0);
         let mine = (self.settings.saved_sounds.iter()).filter(|s| s.instrument == instrument);
         egui::ComboBox::from_id_salt("sounds")
             .width(120.0)
             .truncate()
             .selected_text(text)
-            .height(360.0)
+            .height(height)
             .show_ui(ui, |ui| {
                 ui.set_min_width(170.0);
                 // First: always in sight, however many sounds there are.
@@ -632,7 +668,18 @@ pub(super) mod tests {
         for (key, names) in [
             (
                 "electric-guitar",
-                &["Clean", "Funk", "Crunch", "Punk rock", "Metal", "Lead"][..],
+                &[
+                    "Clean",
+                    "Jazz",
+                    "Ambient",
+                    "Funk",
+                    "Blues",
+                    "Crunch",
+                    "Hard rock",
+                    "Punk rock",
+                    "Metal",
+                    "Lead",
+                ][..],
             ),
             (
                 "bass",

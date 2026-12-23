@@ -303,14 +303,18 @@ fn the_reverb_follows_the_instrument() {
 
 #[test]
 fn the_effects_view_follows_the_inputs() {
-    // Low window, and inputs with and without effects.
+    // Inputs with and without effects.
     for (inputs, mixer) in [(2, false), (18, true)] {
-        for size in [WINDOW, vec2(WINDOW.x, 520.0)] {
-            let mut app = app(View::Effects, inputs, InputMode::Split, mixer);
-            for input in 0..app.effect_inputs() {
-                app.effects_input = input;
-                assert_fits(&mut app, size, &format!("input {input}, {size:?}"));
-            }
+        let mut app = app(View::Effects, inputs, InputMode::Split, mixer);
+        for input in 0..app.effect_inputs() {
+            app.effects_input = input;
+            assert_fits(&mut app, WINDOW, &format!("input {input}"));
+            // Low window: only the amp with its picture makes the view scroll.
+            let low = vec2(WINDOW.x, 520.0);
+            let excess = excess_height(&mut app, low);
+            assert!(excess <= 0.5 || app.has_cabinet(input), "input {input}");
+            let overflows = OVERFLOWS.take();
+            assert!(overflows.is_empty(), "input {input}: {overflows:#?}");
         }
     }
     // The input shown goes away with the mixer.
@@ -497,20 +501,34 @@ fn the_monitor_keeps_playing_the_tails_alone() {
 }
 
 #[test]
-fn the_offer_of_real_amps_fits() {
-    for key in ["electric-guitar", "bass"] {
-        for size in [WINDOW, vec2(WINDOW.x, 520.0), vec2(1280.0, 720.0)] {
+fn the_amps_fit_with_the_offer_of_real_ones() {
+    for (key, gallery) in [
+        ("electric-guitar", false),
+        ("electric-guitar", true),
+        ("bass", false),
+        ("bass", true),
+    ] {
+        for size in [WINDOW, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
             let mut app = app(View::Effects, 2, InputMode::Mono, false);
             app.settings.instruments[0] = key.into();
             assert!(app.offers_download());
-            assert_fits(&mut app, size, &format!("{key}, {size:?}"));
+            if gallery {
+                app.open_gallery(0);
+            }
+            assert_fits(&mut app, size, &format!("{key}, {gallery}, {size:?}"));
+            assert_eq!(app.gallery_open(0), gallery);
         }
-        // Narrow: the view scrolls, but nothing is cut.
-        let mut app = app(View::Effects, 2, InputMode::Mono, false);
-        app.settings.instruments[0] = key.into();
-        excess_height(&mut app, MIN_WINDOW);
-        let overflows = OVERFLOWS.take();
-        assert!(overflows.is_empty(), "{key}: {overflows:#?}");
+        // Low or narrow: the view scrolls, but nothing is cut.
+        for size in [vec2(WINDOW.x, 520.0), MIN_WINDOW] {
+            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            app.settings.instruments[0] = key.into();
+            if gallery {
+                app.open_gallery(0);
+            }
+            excess_height(&mut app, size);
+            let overflows = OVERFLOWS.take();
+            assert!(overflows.is_empty(), "{key}, {gallery}: {overflows:#?}");
+        }
     }
 }
 
@@ -524,7 +542,7 @@ fn the_longest_message_about_an_amp_fits() {
     app.set_amp_notice(0, text.into());
     assert_fits(&mut app, WINDOW, "amp message");
     let text = "Built-in amp used instead. 3 Crunch - Magnatone Super 59 pushed is not on this \
-                computer: download it from the menu of the Amp card.";
+                computer: click the picture of the amp to download it.";
     app.set_amp_notice(0, text.into());
     assert_fits(&mut app, WINDOW, "download message");
 }

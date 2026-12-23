@@ -20,9 +20,12 @@ pub(super) const SHELF: Shelf = Shelf {
             "Put your captured amps here.txt",
             "Captured amps and pedals: .nam files of Neural Amp Modeler. Many are free to \
              download, for example on tone3000.com.\r\n\
-             They then appear in EpicJam: Effects, electric guitar or bass, Amp.\r\n\
+             They then appear in EpicJam: Effects, electric guitar or bass, click the picture \
+             of the amp.\r\n\
              EpicJam includes two, which are not in this folder, and can download others \
-             here: same menu.\r\n",
+             here: same place.\r\n\
+             Your own picture of an amp takes the place of the drawing: put it here under the \
+             same name, for example My amp.nam and My amp.jpg (or .png).\r\n",
         ),
         ("Credits of the captured amps.txt", included_amps::CREDITS),
     ],
@@ -31,8 +34,25 @@ pub(super) const SHELF: Shelf = Shelf {
 /// Whether a capture that EpicJam includes or downloads was made for a bass (their names say it);
 /// `None`: one of the musician's own files, which could be for anything.
 fn for_bass(name: &str) -> Option<bool> {
-    let known = included_amps::find(name).is_some() || online_amps::find(name).is_some();
-    known.then(|| name.starts_with("6 Bass"))
+    known(name).map(|name| name.starts_with("6 Bass"))
+}
+
+/// The name itself, if it is one of a capture that EpicJam includes or downloads.
+fn known(name: &str) -> Option<&'static str> {
+    let included = included_amps::find(name).map(|amp| amp.name);
+    included.or_else(|| online_amps::find(name).map(|amp| amp.name))
+}
+
+/// Whether an amp is offered for an instrument.
+pub(super) fn suits(name: &str, source: Source) -> bool {
+    for_bass(name).is_none_or(|bass| bass == (source == Source::Bass))
+}
+
+/// Kind of sound of a capture that EpicJam includes or downloads, as its name says ("3 Crunch -
+/// Marshall JCM2000"); `None`: one of the musician's own files.
+pub(super) fn style(name: &str) -> Option<&'static str> {
+    let (style, _) = known(name)?.split_once(" - ")?;
+    Some(style.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' '))
 }
 
 /// The amps to choose from for an instrument: the included ones and those of `folder`, but not
@@ -41,8 +61,7 @@ pub(super) fn list(folder: &Path, source: Source, current: &str) -> Vec<String> 
     let mut names = SHELF.list(folder);
     let included = included_amps::ALL.iter().map(|amp| amp.name.to_owned());
     names.extend(included);
-    let bass = source == Source::Bass;
-    names.retain(|name| for_bass(name).is_none_or(|b| b == bass) || name == current);
+    names.retain(|name| suits(name, source) || name == current);
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
     names
@@ -58,6 +77,15 @@ pub(super) fn title(name: &str) -> &str {
         name.get(..end).unwrap_or(name)
     } else {
         name
+    }
+}
+
+/// The same without the kind of sound, which is shown apart: "Marshall JCM2000".
+pub(super) fn short_title(name: &str) -> &str {
+    let title = title(name);
+    match title.split_once(" - ") {
+        Some((_, short)) if style(name).is_some() => short,
+        _ => title,
     }
 }
 
@@ -85,7 +113,7 @@ fn names_cabinet(name: &str) -> bool {
 }
 
 /// Not there, but the client can download it.
-fn missing(folder: &Path, name: &str) -> bool {
+pub(super) fn missing(folder: &Path, name: &str) -> bool {
     online_amps::find(name).is_some() && !folder.join(name).exists()
 }
 
@@ -96,7 +124,7 @@ fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, Refused> {
         (Err(_), Some(amp)) => Cow::Borrowed(amp.bytes),
         (Err(_), None) if missing(folder, name) => {
             return Err(format!(
-                "{} is not on this computer: download it from the menu of the Amp card.",
+                "{} is not on this computer: click the picture of the amp to download it.",
                 title(name)
             )
             .into());
@@ -392,6 +420,23 @@ pub(super) mod tests {
         assert_eq!(title("Plexi.NAM"), "Plexi");
         assert_eq!(title("é.wav"), "é.wav");
         assert_eq!(title(""), "");
+    }
+
+    #[test]
+    fn known_amps_say_their_kind_of_sound() {
+        let known = "3 Crunch - Marshall JCM2000.nam";
+        assert_eq!(
+            (style(known), short_title(known)),
+            (Some("Crunch"), "Marshall JCM2000")
+        );
+        let bass = "6 Bass - RiffSmith clean.nam";
+        assert_eq!(
+            (style(bass), short_title(bass)),
+            (Some("Bass"), "RiffSmith clean")
+        );
+        // The musician's own names are left as they are.
+        let own = "3 Loud - Plexi.nam";
+        assert_eq!((style(own), short_title(own)), (None, "3 Loud - Plexi"));
     }
 
     #[test]
