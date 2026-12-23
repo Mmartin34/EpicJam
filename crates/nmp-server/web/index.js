@@ -19,6 +19,9 @@ const RECONNECT_MS = 1000;
 const HOLD_MS = 800;
 const METER_FLOOR_DB = -60;
 const HOLD_PEAK_MS = 1500;
+// CLIP light switched off by a click: the server repeats the same clipping for 2 s
+// (`CLIP_HOLD_US`), plus the time of a snapshot. Still lit after that: a new one.
+const CLIP_RESET_MS = 2300;
 
 // ---------- dB helpers and fader taper ----------
 // Cubic taper like hardware/REAPER faders: fine resolution around 0 dB.
@@ -187,16 +190,23 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
   const lvl = el.querySelector('.lvl');
   const hold = el.querySelector('.hold');
   const pk = el.querySelector('.pk');
-  const st = { gain: 0, trim: 0, trimEditedAt: 0, trimSent: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0 };
+  const st = { gain: 0, trim: 0, trimEditedAt: 0, trimSent: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0, clipping: false, clipResetAt: -Infinity };
+  if (onTrim) pk.title += ' CLIP: this musician arrives too loud. Lower their GAIN, or the gain of their audio interface: the fader cannot repair it.';
 
   // Numeric value of the held peak, coloured like the meter's top zones.
   const showPeak = () => {
     const on = st.holdDb > METER_FLOOR_DB;
+    pk.classList.toggle('over', st.clipping);
+    if (st.clipping) { pk.textContent = 'CLIP'; return; }
     pk.textContent = on ? `peak ${st.holdDb > -0.05 ? '0.0' : st.holdDb.toFixed(1)}` : '';
     pk.classList.toggle('hot', on && st.holdDb > -12);
     pk.classList.toggle('clip', on && st.holdDb > -1);
   };
-  pk.addEventListener('click', () => { st.holdDb = -Infinity; st.holdAt = 0; showPeak(); });
+  pk.addEventListener('click', () => {
+    st.holdDb = -Infinity; st.holdAt = 0;
+    if (st.clipping) { st.clipping = false; st.clipResetAt = performance.now(); }
+    showPeak();
+  });
   const render = () => {
     cap.style.top = `${(1 - gainToPos(st.gain, maxGain)) * 100}%`;
     readout.textContent = fmtDb(st.gain);
@@ -301,7 +311,9 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
     el,
     // Server -> UI. Skipped while the user is touching this strip. `trim`: GAIN (dB)
     // as applied by the musician's client. `instrument`: key chosen in that client.
-    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, info, trim, instrument: key }) {
+    // `levelDb`: level after the fader; `inputDb` (musicians): before it, the fader and
+    // mute shown here are then applied, so that the meter follows them at once.
+    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, inputDb, clipping, info, trim, instrument: key }) {
       const now = performance.now();
       if (key !== undefined) showInstrument(key);
       // The client confirms within a ping (≤ 0.5 s): hold the local value meanwhile.
@@ -314,7 +326,9 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
         if (onPan && pan !== undefined) { const v = Math.round(pan * 100); panInput.value = v; showPan(v); }
         if (onJb && jb !== undefined) el.querySelector('.jb b').textContent = jb;
       }
+      if (inputDb !== undefined) levelDb = mute.classList.contains('on') ? -Infinity : inputDb + 20 * Math.log10(st.gain);
       const db = levelDb ?? -Infinity;
+      st.clipping = !!clipping && now - st.clipResetAt > CLIP_RESET_MS;
       lvl.style.height = `${meterFrac(db) * 100}%`;
       if (db >= st.holdDb || now - st.holdAt > HOLD_PEAK_MS) { st.holdDb = db; st.holdAt = now; }
       hold.style.bottom = `calc(${meterFrac(st.holdDb) * 100}% - 2px)`;
@@ -930,12 +944,12 @@ function render(state) {
     const click = c.local_click ? '\nlocal click' : '';
     clientStrip(c).update({
       gain: c.gain, muted: c.muted, selfOn: c.self_monitor, pan: c.pan,
-      jb: c.jb_target, levelDb: c.level_dbfs, trim: c.input_gain_db[0], instrument: c.instruments[0],
+      jb: c.jb_target, inputDb: c.level_dbfs, clipping: c.clipping[0], trim: c.input_gain_db[0], instrument: c.instruments[0],
       info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${input}${click}${soundcheckLine(c.soundcheck_change_db[0], c.soundcheck_warnings[0])}`,
     });
     if (c.split) {
       trackStrip(c).update({
-        gain: c.gain_2, muted: c.muted_2, pan: c.pan_2, levelDb: c.level_dbfs_2,
+        gain: c.gain_2, muted: c.muted_2, pan: c.pan_2, inputDb: c.level_dbfs_2, clipping: c.clipping[1],
         trim: c.input_gain_db[1], instrument: c.instruments[1],
         info: `track 2\nsame link as #${c.id}${soundcheckLine(c.soundcheck_change_db[1], c.soundcheck_warnings[1])}`,
       });

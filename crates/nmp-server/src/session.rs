@@ -20,6 +20,8 @@ use nmp_core::stats::JitterEstimator;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+/// How long a clipped frame is reported to the console (its CLIP lights).
+const CLIP_HOLD_US: u64 = 2_000_000;
 /// Peak meter decay per frame: -20 dB/s (`per_frame_factor(0.1)` at 750 frames/s,
 /// checked by a test).
 pub(crate) const PEAK_DECAY: f32 = 0.996_935;
@@ -92,6 +94,9 @@ pub struct ClientSession {
     /// Peak meters: whole source (or track 1 when split), and track 2.
     peak: f32,
     peak_2: f32,
+    /// Arrival of the last clipped frame of each track, and the time of the last tick.
+    clipped_us: [Option<u64>; 2],
+    tick_us: u64,
     /// Adaptive link modes allowed (`EngineConfig::adaptive_codec`).
     adaptive: bool,
     /// Decides the uplink mode from what this server receives.
@@ -164,6 +169,8 @@ impl ClientSession {
             jitter_est: JitterEstimator::default(),
             peak: 0.0,
             peak_2: 0.0,
+            clipped_us: [None; 2],
+            tick_us: 0,
             adaptive: cfg.adaptive_codec,
             up_adapter: LinkAdapter::default(),
             last_adapt: None,
@@ -192,6 +199,8 @@ impl ClientSession {
     ) -> Result<(), CodecError> {
         let frames = self.decoder.frames(codec, payload)?;
         let frame = self.decoder.decode(payload, 0)?;
+        // On the received frame, as the soundcheck: concealment may overshoot.
+        note_clipping(&mut self.clipped_us, self.split, frame, arrival_us);
         if soundcheck {
             feed_tracks(&mut self.meters, self.split, frame, Measure::Peak);
         }
@@ -201,8 +210,11 @@ impl ClientSession {
             if self.jitter.needs(s) {
                 let frame = self.decoder.decode(payload, age)?;
                 // A frame rebuilt from a copy is played: its peak counts too.
-                if self.jitter.recover(s, frame) && soundcheck {
-                    feed_tracks(&mut self.meters, self.split, frame, Measure::Peak);
+                if self.jitter.recover(s, frame) {
+                    note_clipping(&mut self.clipped_us, self.split, frame, arrival_us);
+                    if soundcheck {
+                        feed_tracks(&mut self.meters, self.split, frame, Measure::Peak);
+                    }
                 }
             }
         }
@@ -218,20 +230,10 @@ impl ClientSession {
         let waiting = self.jitter.depth().saturating_sub(1) as f32 * FRAME_DURATION_US as f32;
         self.jb_us += (waiting - self.jb_us) * DIAG_SMOOTHING;
         self.jitter.pop_at(&mut self.frame, tick_us);
-        if self.split {
-            let (l, r) = self
-                .frame
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .fold((0.0f32, 0.0f32), |(l, r), s| {
-                    (l.max(s[0].abs()), r.max(s[1].abs()))
-                });
-            self.peak = (self.peak * PEAK_DECAY).max(l);
-            self.peak_2 = (self.peak_2 * PEAK_DECAY).max(r);
-        } else {
-            self.peak = (self.peak * PEAK_DECAY).max(peak(&self.frame));
-        }
+        self.tick_us = tick_us;
+        let [first, second] = track_peaks(self.split, &self.frame);
+        self.peak = (self.peak * PEAK_DECAY).max(first);
+        self.peak_2 = (self.peak_2 * PEAK_DECAY).max(second);
     }
 
     /// Soundcheck: feeds this tick's frame to the loudness meters. The peaks are
@@ -463,6 +465,9 @@ impl ClientSession {
             muted_2: self.muted_2,
             pan_2: self.pan_2,
             level_dbfs_2: to_dbfs(self.peak_2),
+            clipping: self
+                .clipped_us
+                .map(|at| at.is_some_and(|at| self.tick_us.saturating_sub(at) < CLIP_HOLD_US)),
             input_gain_db: self.input_gain_db,
             soundcheck_change_db: self.soundcheck.map_or([None; 2], |s| {
                 s.change
@@ -489,6 +494,27 @@ impl ClientSession {
                 report,
                 age_s: at.elapsed().as_secs_f64(),
             }),
+        }
+    }
+}
+
+/// Peak of each track of an interleaved stereo frame; a single source is track 1.
+fn track_peaks(split: bool, frame: &[f32]) -> [f32; 2] {
+    if !split {
+        return [peak(frame), 0.0];
+    }
+    frame
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold([0.0; 2], |[l, r], s| [l.max(s[0].abs()), r.max(s[1].abs())])
+}
+
+/// Records in `clipped_us` the arrival of a frame, for each track that clips in it.
+fn note_clipping(clipped_us: &mut [Option<u64>; 2], split: bool, frame: &[f32], arrival_us: u64) {
+    for (at, peak) in clipped_us.iter_mut().zip(track_peaks(split, frame)) {
+        if peak >= loudness::CLIP_PEAK {
+            *at = Some(arrival_us);
         }
     }
 }
@@ -586,6 +612,31 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_frame_lights_the_console_for_a_while() {
+        let mut s = session();
+        assert_eq!(s.snapshot().clipping, [false; 2]);
+        // Frame 100 is the only one to clip; the level stays below, whatever the fader.
+        let amp = |seq| if seq == 100 { 1.0 } else { 0.5 };
+        let mut enc = LinkEncoder::new(FRAME_SIZE);
+        let mut lit = 0;
+        for seq in 0..(4 * FRAMES_PER_SECOND) {
+            let t = u64::from(seq) * FRAME_DURATION_US;
+            let mut payload = Vec::new();
+            let codec = enc.encode(&sine(amp(seq), seq), 1, LinkMode::Pcm, &mut payload);
+            s.on_audio(seq, codec as u8, &payload, t, 0, false).unwrap();
+            s.pull_frame(t);
+            let clipping = s.snapshot().clipping;
+            assert!(!clipping[1], "a mono source has no track 2");
+            assert!(seq >= 100 || !clipping[0]);
+            lit += u64::from(clipping[0]);
+        }
+        let lit_us = lit * FRAME_DURATION_US;
+        assert!(lit_us.abs_diff(CLIP_HOLD_US) < 10_000, "{lit_us}");
+        assert_eq!(track_peaks(true, &[0.1, -0.9, -0.2, 0.3]), [0.2, 0.9]);
+        assert_eq!(track_peaks(false, &[0.1, -0.9, -0.2, 0.3]), [0.9, 0.0]);
+    }
+
+    #[test]
     fn a_clipping_frame_rebuilt_from_a_copy_is_reported() {
         let mut s = session();
         s.start_soundcheck();
@@ -598,6 +649,7 @@ mod tests {
             1,
             "rebuilt in time to be played"
         );
+        assert!(s.clipped_us[0].is_some(), "the console's CLIP light");
         assert_eq!(s.finish_soundcheck().warnings[0] & WARN_CLIP, WARN_CLIP);
     }
 

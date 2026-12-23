@@ -142,6 +142,21 @@ pub struct MixerStrip {
     pub acoustic_reverb: ReverbSend,
 }
 
+/// Levels of a mixer strip: as it comes from the interface (it may clip there), then after
+/// its effects, before its fader.
+pub type StripPeak = [f32; 2];
+
+impl MixerStrip {
+    /// Gain from the effects to the mix: the fader, unless muted.
+    pub fn level(&self) -> f32 {
+        if self.mute {
+            0.0
+        } else {
+            self.gain
+        }
+    }
+}
+
 impl Default for MixerStrip {
     fn default() -> Self {
         Self {
@@ -336,9 +351,9 @@ pub struct AudioControls {
     /// own direct monitoring of the voice.
     monitor_reverb_only: AtomicBool,
     /// Coefficients of each input ([`mixer_coefficients`], [`reverb_coefficients`]), and
-    /// the input level of each strip of the mixer (before the fader).
+    /// the levels of each strip of the mixer ([`StripPeak`]).
     input_mix: [[AtomicU32; 4]; MIXER_STRIPS],
-    mixer_peak: [AtomicU32; MIXER_STRIPS],
+    mixer_peak: [[AtomicU32; 2]; MIXER_STRIPS],
     /// Effects of each input ([`InputEffects::to_params`]).
     input_effects: [[AtomicU32; InputEffects::PARAMS]; MIXER_STRIPS],
     /// Guitar cabinet response of each input.
@@ -374,7 +389,7 @@ impl AudioControls {
             output_peak: AtomicU32::new(0),
             monitor_reverb_only: AtomicBool::new(false),
             input_mix: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
-            mixer_peak: std::array::from_fn(|_| AtomicU32::new(0)),
+            mixer_peak: Default::default(),
             input_effects: std::array::from_fn(|_| {
                 let off = InputEffects::default().to_params();
                 off.map(|v| AtomicU32::new(v.to_bits()))
@@ -536,12 +551,13 @@ impl AudioControls {
         Some(self.input_rate.load(Ordering::Relaxed)).filter(|&r| r > 0)
     }
 
-    /// Input level of mixer strip `strip` (before its fader) since the previous call
-    /// (resets it).
-    pub fn take_mixer_peak(&self, strip: usize) -> f32 {
-        self.mixer_peak
-            .get(strip)
-            .map_or(0.0, |a| f32::from_bits(a.swap(0, Ordering::Relaxed)))
+    /// Levels of mixer strip `strip` since the previous call (resets them).
+    pub fn take_mixer_peak(&self, strip: usize) -> StripPeak {
+        self.mixer_peak.get(strip).map_or([0.0; 2], |peaks| {
+            peaks
+                .each_ref()
+                .map(|a| f32::from_bits(a.swap(0, Ordering::Relaxed)))
+        })
     }
 
     /// Opens the tuner on an input, or closes it (`None`); applied at the next callback.
@@ -1162,7 +1178,7 @@ where
             let channels = capture.channels;
             let frames = data.len() / channels;
             let mut peak = [0.0f32; 2];
-            let mut strip_peak = [0.0f32; MIXER_STRIPS];
+            let mut strip_peak = [StripPeak::default(); MIXER_STRIPS];
             let read = |frame: usize, ch: usize| {
                 let v = data.get(frame * channels + ch).filter(|_| ch < channels);
                 v.map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
@@ -1171,7 +1187,8 @@ where
             publish_peak(&capture.controls.input_peak, peak[0]);
             publish_peak(&capture.controls.input_peak_2, peak[1]);
             if let Router::Mixer { len, .. } = capture.router {
-                for (a, &p) in capture.controls.mixer_peak.iter().zip(&strip_peak[..len]) {
+                let strips = capture.controls.mixer_peak.iter().zip(&strip_peak[..len]);
+                for (a, &p) in strips.flat_map(|(a, p)| a.iter().zip(p)) {
                     publish_peak(a, p);
                 }
             }
@@ -1381,14 +1398,14 @@ impl Router {
 
     /// The [`Bus`] of one device frame; `sample(ch)` reads device channel `ch`,
     /// `effects` returns an input through its effects, and its echoes. Mixer: `peaks`
-    /// gets each strip's input level.
+    /// gets each strip's levels.
     #[inline]
     fn route(
         &self,
         sample: impl Fn(usize) -> f32,
         mix: &InputMix,
         mut effects: impl Effects,
-        peaks: &mut [f32; MIXER_STRIPS],
+        peaks: &mut [StripPeak; MIXER_STRIPS],
     ) -> Bus {
         match self {
             Self::Pair {
@@ -1411,8 +1428,9 @@ impl Router {
                 let strips = sources[..*len].iter().zip(mix).zip(peaks.iter_mut());
                 for (i, ((&ch, m), p)) in strips.enumerate() {
                     let x = sample(ch);
-                    *p = p.max(x.abs());
+                    p[0] = p[0].max(x.abs());
                     let (x, echo) = effects.one(i, x);
+                    p[1] = p[1].max((x + echo).abs());
                     out[0] += x * m[0];
                     out[1] += x * m[1];
                     out[2] += (x + echo) * m[2];
@@ -1522,7 +1540,7 @@ impl Capture {
         &mut self,
         frames: usize,
         sample: impl Fn(usize, usize) -> f32,
-        strip_peak: &mut [f32; MIXER_STRIPS],
+        strip_peak: &mut [StripPeak; MIXER_STRIPS],
         peak: &mut [f32; 2],
     ) {
         let block = self.begin_block();
@@ -1598,7 +1616,7 @@ impl Capture {
         at: usize,
         sample: impl Fn(usize) -> f32,
         block: &BlockSettings,
-        strip_peak: &mut [f32; MIXER_STRIPS],
+        strip_peak: &mut [StripPeak; MIXER_STRIPS],
         peak: &mut [f32; 2],
     ) {
         let effects = Chains {
@@ -2022,7 +2040,7 @@ mod tests {
     fn router_mixes_inputs_and_meters_each_strip() {
         let frame = [0.5f32, -0.25, 0.1, 0.8];
         let sample = |ch: usize| frame.get(ch).copied().unwrap_or(0.0);
-        let mut peaks = [0.0; MIXER_STRIPS];
+        let mut peaks = [[0.0; 2]; MIXER_STRIPS];
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
@@ -2032,7 +2050,7 @@ mod tests {
             pair.route(sample, &[[0.0; 4]; MIXER_STRIPS], dry, &mut peaks),
             [0.8, -0.25, 0.0, 0.0, 0.0, 0.0]
         );
-        assert_eq!(peaks, [0.0; MIXER_STRIPS]);
+        assert_eq!(peaks, [[0.0; 2]; MIXER_STRIPS]);
 
         let mut sources = [0; MIXER_STRIPS];
         sources[..3].copy_from_slice(&[1, 0, 3]);
@@ -2044,16 +2062,19 @@ mod tests {
         let out = mixer.route(sample, &mix, dry, &mut peaks);
         assert!((out[0] - 0.0).abs() < 1e-6 && (out[1] - 0.25).abs() < 1e-6);
         assert_eq!(out[2..], [0.25, 0.0, 0.0, 0.0]);
-        assert_eq!(&peaks[..4], &[0.25, 0.5, 0.8, 0.0]);
+        assert_eq!(&peaks[..4], &[[0.25; 2], [0.5; 2], [0.8; 2], [0.0; 2]]);
 
-        // Effects on the second strip only: after its meter, before its fader. Its echo
-        // goes where the strip goes, and to the reverb too.
+        // Effects on the second strip only: before its fader, and before its meter, which
+        // shows what is sent; the level it came in at is kept apart. Its echo goes
+        // where the strip goes, and to the reverb too.
+        let mut peaks = [[0.0; 2]; MIXER_STRIPS];
         let effects = |i, x: f32| if i == 1 { (2.0 * x, 0.1) } else { (x, 0.0) };
         let out = mixer.route(sample, &mix, effects, &mut peaks);
         for (got, want) in out.iter().zip([0.25, 0.5, 0.55, 0.0, 0.05, 0.05]) {
             assert!((got - want).abs() < 1e-6, "{out:?}");
         }
-        assert_eq!(peaks[1], 0.5);
+        assert_eq!(peaks[0], [0.25, 0.25]);
+        assert!(peaks[1][0] == 0.5 && (peaks[1][1] - 1.1).abs() < 1e-6);
     }
 
     impl<F: FnMut(usize, f32) -> (f32, f32)> Effects for F {
@@ -2099,7 +2120,7 @@ mod tests {
                     |ch| [0.8, 0.08][ch],
                     &mix,
                     effects,
-                    &mut [0.0; MIXER_STRIPS],
+                    &mut [[0.0; 2]; MIXER_STRIPS],
                 );
             }
             bus[1] / bus[0]
@@ -2145,7 +2166,7 @@ mod tests {
             };
             // The voice is silent, the keyboard of the second strip plays.
             let mut chains = input_chains(SAMPLE_RATE);
-            let mut peaks = [0.0; MIXER_STRIPS];
+            let mut peaks = [[0.0; 2]; MIXER_STRIPS];
             let effects = Chains {
                 chains: &mut chains,
                 amps: &[],
@@ -2210,7 +2231,7 @@ mod tests {
         };
         let route = |voice, mode| {
             let mix = reverb_coefficients(voice, mode);
-            let bus = pair.route(|ch| frame[ch], &mix, dry, &mut [0.0; MIXER_STRIPS]);
+            let bus = pair.route(|ch| frame[ch], &mix, dry, &mut [[0.0; 2]; MIXER_STRIPS]);
             assert_eq!(bus[4..], [0.0; 2], "no echo");
             [bus[0], bus[1], bus[2], bus[3]]
         };
@@ -2294,7 +2315,7 @@ mod tests {
         let (mut capture, stats, mut heard, _peer) = capture_for_tests(controls, rate, mode);
         let mut sent_after = Vec::new();
         for &x in input {
-            capture.process(1, |_, _| x, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+            capture.process(1, |_, _| x, &mut [[0.0; 2]; MIXER_STRIPS], &mut [0.0; 2]);
             sent_after.push(stats.tx_packets.load(Ordering::Relaxed));
         }
         let heard = std::iter::from_fn(|| heard.pop().ok()).step_by(2);
@@ -2374,7 +2395,12 @@ mod tests {
         let (mut capture, _, mut heard, _peer) = capture_for_tests(controls, SAMPLE_RATE, mode);
         for block in input.chunks(frames) {
             let read = |i: usize, ch: usize| block[i][ch];
-            capture.process(block.len(), read, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+            capture.process(
+                block.len(),
+                read,
+                &mut [[0.0; 2]; MIXER_STRIPS],
+                &mut [0.0; 2],
+            );
         }
         std::iter::from_fn(|| heard.pop().ok()).collect()
     }
@@ -2424,7 +2450,12 @@ mod tests {
         let mut at = 0;
         let mut kinds = Vec::new();
         // The sender made for tests allocates its buffers with the first packets.
-        capture.process(1280, |_, _| 0.0, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+        capture.process(
+            1280,
+            |_, _| 0.0,
+            &mut [[0.0; 2]; MIXER_STRIPS],
+            &mut [0.0; 2],
+        );
         while heard.pop().is_ok() {}
         for amp in [
             None,
@@ -2438,7 +2469,7 @@ mod tests {
             let work = captured_amp::tests::memory_work(|| {
                 for _ in 0..75 {
                     let read = |i: usize, _| 0.2 * ((at + i) as f32 * 0.02).sin();
-                    capture.process(128, read, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+                    capture.process(128, read, &mut [[0.0; 2]; MIXER_STRIPS], &mut [0.0; 2]);
                     at += 128;
                 }
             });
@@ -2683,9 +2714,10 @@ mod tests {
         let got = c.input_mix();
         assert_eq!(got[0], [0.5, 1.0, 0.25, 0.0]);
         assert_eq!(got[7], [0.0, MIXER_MAX_GAIN, 0.0, 0.0]);
-        publish_peak(&c.mixer_peak[2], 0.3);
-        assert_eq!(c.take_mixer_peak(2), 0.3);
-        assert_eq!(c.take_mixer_peak(2), 0.0);
-        assert_eq!(c.take_mixer_peak(99), 0.0);
+        publish_peak(&c.mixer_peak[2][0], 0.3);
+        publish_peak(&c.mixer_peak[2][1], 0.6);
+        assert_eq!(c.take_mixer_peak(2), [0.3, 0.6]);
+        assert_eq!(c.take_mixer_peak(2), [0.0; 2]);
+        assert_eq!(c.take_mixer_peak(99), [0.0; 2]);
     }
 }

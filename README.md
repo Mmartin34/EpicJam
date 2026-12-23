@@ -114,7 +114,8 @@ a server exposed to the internet and handling live audio needs.
 * Console-style mixer: one strip per musician (fader, peak meter, mute, pan, stereo,
   self-monitor, jitter buffer), sequence, click and master strips. Each meter holds its
 peak for a moment, then lets it fall; the held value is shown above the fader (orange
-above -12 dBFS, red near 0; click to reset).
+above -12 dBFS, red near 0; click to reset). Meters follow the fader and mute; a red
+**CLIP** says that a musician arrives too loud, whatever the fader.
 * Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
   link mode of each direction) and the musicians' latency diagnoses.
 * **Video wall and text chat**: small camera tiles (240x180, peer-to-peer between
@@ -509,7 +510,8 @@ has **4** or **5 strings**. The band does not hear that input until you close th
 your other inputs are still sent.
 
 **Mixer**: one strip per input — instrument picture, mute, tuner, **FX** (effects of a voice, a
-guitar or a bass), pan or track, fader, input meter — then the master gain (the input gain of *You
+guitar or a bass), pan or track, fader and meter (after the effects, fader and mute; **CLIP**
+lights up when the input is too loud for your interface, which no fader repairs) — then the master gain (the input gain of *You
 send*) and the level sent. A
 taller window gives longer faders. The mix goes on whatever the view shown.
 

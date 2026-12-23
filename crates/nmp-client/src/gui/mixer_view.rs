@@ -3,7 +3,7 @@
 
 use super::mixer_strip::{self, fader_scale, mixer_strip, StripAction, StripView};
 use super::widgets::{card, title, EDGE, ROW_H, TITLE_H};
-use super::{input_mode_label, ClientApp, GAP};
+use super::{input_mode_label, ClientApp, CLIP_HOLD, GAP};
 use crate::audio::{InputMode, MIXER_STRIPS};
 use eframe::egui::{self, vec2, Ui};
 
@@ -64,6 +64,9 @@ impl ClientApp {
         let connected = self.session().is_some();
         let tuned = self.tuner.as_ref().map(|t| t.input);
         let effects: Vec<_> = (0..count).map(|i| self.effects_on(i)).collect();
+        let clips = self
+            .mixer_clips
+            .map(|at| at.is_some_and(|at| at.elapsed() < CLIP_HOLD));
         let mut asked = None;
         let area = ui.available_rect_before_wrap();
         let strips_rect = area.with_min_x(area.left() + mixer_strip::SCALE_WIDTH);
@@ -86,6 +89,7 @@ impl ClientApp {
                         let view = StripView {
                             index,
                             level: (self.mixer_meters[index], self.mixer_holds[index].0),
+                            clip: clips[index],
                             mode,
                             size,
                             tuning: connected.then_some(tuned == Some(index)),

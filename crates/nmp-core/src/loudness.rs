@@ -22,6 +22,8 @@ pub const MAX_GAIN_DB: f32 = 24.0;
 const GATE_DB: f32 = -55.0;
 /// Peaks at or above this (dBFS) mean the signal clipped somewhere.
 const CLIP_DB: f32 = -0.5;
+/// [`CLIP_DB`] as an amplitude, for the CLIP lights of the consoles.
+pub const CLIP_PEAK: f32 = 0.944;
 /// A gain above this boosts the noise of the chain too: better raise the hardware gain.
 const LOW_GAIN_DB: f32 = 18.0;
 /// Less playing than this cannot be trusted.

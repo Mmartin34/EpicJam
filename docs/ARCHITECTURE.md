@@ -396,7 +396,8 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
 * **Two separate tracks** (`FLAG_SPLIT_TRACKS` in `Hello`/`Auth`, `--split-tracks`,
   "2 tracks" in the GUI): a musician singing and playing sends both inputs in the
   stereo uplink, left = track 1, right = track 2, and the server mixes each as its
-  own mono source (fader, pan, mute, meter). No new codec, packet or buffer: the
+  own mono source (fader, pan, mute, meter: the snapshot has the received level, to which
+  the console applies fader and mute, and `clipping`, held 2 s). No new codec, packet or buffer: the
   bandwidth and latency of a stereo uplink. Each source is mixed through a 2x2 gain
   matrix (`mixer::Gains`) instead of one gain per side, so a split source places its
   tracks anywhere (4 multiply-adds per sample instead of 2), and the N−1 subtraction
@@ -412,7 +413,8 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   (master) and a memoryless limiter (`dsp::soft_clip_from`, knee at -0.45 dBFS), as a
   sum of inputs can exceed full scale: below the knee the mix is sent bit-exact, as
   without the mixer, and the Sent meters read before the limiter so that a mix too hot
-  still shows above 0 dBFS. Sample by sample, no buffer: no added latency, and the
+  still shows above 0 dBFS. A strip's meter shows its level after the effects, with the
+  fader and mute applied by the UI; its CLIP light watches the raw input. Sample by sample, no buffer: no added latency, and the
   protocol, the upload and the server are unchanged. The band hears the musician's
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
   the console, `instrument_pictures.rs`) is a label for the musician: the server
