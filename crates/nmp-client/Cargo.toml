@@ -18,7 +18,6 @@ cpal = "0.18"
 rtrb = "0.4"
 ctrlc = "3"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "x11"] }
-getrandom = "0.4"
 # Captured amps (Neural Amp Modeler files): pure Rust, no allocation nor lock while playing.
 nam-rs = "0.5.1"
 # Their download, on a helper thread and only when the musician asks: HTTPS in pure Rust

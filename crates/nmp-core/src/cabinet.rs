@@ -181,6 +181,22 @@ mod tests {
     }
 
     #[test]
+    fn whole_numbers_keep_their_sign() {
+        for bits in [16u16, 24, 32] {
+            // The smallest step of the format, on 32 bits.
+            let step = 1i32 << (32 - bits);
+            let samples = [i32::MIN, -(1 << 30), -step, 0, step, 1 << 30];
+            let data: Vec<u8> = samples
+                .iter()
+                .flat_map(|v| v.to_le_bytes()[4 - usize::from(bits / 8)..].to_vec())
+                .collect();
+            let (read, _) = first_channel(&wav(1, bits, 1, 48_000, &data)).unwrap();
+            let expected = samples.map(|v| v as f32 / 2f32.powi(31));
+            assert_eq!(read, expected, "{bits} bits");
+        }
+    }
+
+    #[test]
     fn other_rates_are_converted_and_long_files_cut() {
         let floats: Vec<u8> = vec![0.5f32; 9000]
             .iter()

@@ -2401,7 +2401,6 @@ dependencies = [
  "eframe",
  "egui_extras",
  "epaint",
- "getrandom 0.4.3",
  "nam-rs",
  "nmp-core",
  "nmp-icon",
