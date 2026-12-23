@@ -186,7 +186,7 @@ enum State {
 /// The download, and its dialog.
 #[derive(Default)]
 pub(super) struct Download {
-    open: bool,
+    pub open: bool,
     state: State,
 }
 

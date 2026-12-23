@@ -545,6 +545,8 @@ fn the_longest_message_about_an_amp_fits() {
                 computer: click the picture of the amp to download it.";
     app.set_amp_notice(0, text.into());
     assert_fits(&mut app, WINDOW, "download message");
+    app.open_gallery(0);
+    assert_fits(&mut app, WINDOW, "download message in the gallery");
 }
 
 #[test]

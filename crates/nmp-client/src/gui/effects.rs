@@ -765,6 +765,14 @@ impl ClientApp {
         }
     }
 
+    /// Something is open over the page, and Escape is for it.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.download.open
+            || self.credits_open
+            || self.sound_dialog.is_some()
+            || self.tuner.is_some()
+    }
+
     /// What the musician hears of the effects: the usual reason for "it does nothing".
     fn effects_tip(&self) -> (&'static str, egui::Color32) {
         let source = self.source(self.effects_input);

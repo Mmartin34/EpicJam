@@ -128,7 +128,7 @@ enum Action {
 impl ClientApp {
     /// `rect`: as high as [`height`].
     pub(super) fn amp_block(&mut self, ui: &mut Ui, rect: Rect, input: usize) {
-        self.gallery.photos.follow_focus(ui.ctx());
+        self.gallery.photos.update(ui.ctx());
         let source = self.source(input);
         let captured = self.amp(input).to_owned();
         let effects = self.effects_mut(input).0;
@@ -251,7 +251,9 @@ impl ClientApp {
         {
             action = Some(Action::Gallery);
         }
-        self.amp_line(&mut ui, &amp, (drive.on, live && cabinet), &mut action);
+        // A bass is often played without an amp, through the cabinet: two ready-made sounds are.
+        let dull = live && cabinet && !drive.on && source == Source::Guitar;
+        self.amp_line(&mut ui, &amp, dull, &mut action);
         #[cfg(test)]
         super::fit_tests::note_overflow(texts, ui.min_rect());
 
@@ -287,21 +289,16 @@ impl ClientApp {
         }
     }
 
-    /// Under the name: what matters most about this amp.
-    fn amp_line(
-        &mut self,
-        ui: &mut Ui,
-        amp: &Amp,
-        (on, cabinet): (bool, bool),
-        action: &mut Option<Action>,
-    ) {
+    /// Under the name: what matters most about this amp. `dull`: it is off, and only the
+    /// cabinet is heard.
+    fn amp_line(&mut self, ui: &mut Ui, amp: &Amp, dull: bool, action: &mut Option<Action>) {
         // Unless a real amp plays already, or while they come.
         let offered = match amp {
             Amp::BuiltIn(_) => self.offers_download(),
             Amp::Captured(file) => self.downloading() || amps::missing(&self.amps.folder(), file),
         };
         let text = match amp {
-            _ if !on && cabinet => {
+            _ if dull => {
                 let text = RichText::new("Amp off, cabinet still on")
                     .size(11.5)
                     .color(WARN);
@@ -373,7 +370,7 @@ impl ClientApp {
 
     /// The amps to choose from, in pictures.
     pub(super) fn amp_gallery(&mut self, ui: &mut Ui, input: usize) {
-        self.gallery.photos.follow_focus(ui.ctx());
+        self.gallery.photos.update(ui.ctx());
         let source = self.source(input);
         let folder = self.amps.folder();
         let channel = self.effects_mut(input).0.drive.channel;
@@ -381,7 +378,9 @@ impl ClientApp {
         let all = choices(&folder, source, self.amp(input));
         let opening = std::mem::take(&mut self.gallery.opening);
         let area = ui.available_rect_before_wrap();
-        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // Escape closes what is over the gallery first.
+        let covered = self.dialog_open() || ui.ctx().any_popup_open();
+        let mut close = !covered && ui.input(|i| i.key_pressed(egui::Key::Escape));
 
         let head = area.with_max_y(area.top() + 28.0);
         let builder = egui::UiBuilder::new().max_rect(head);
@@ -416,9 +415,18 @@ impl ClientApp {
             ui.add(Label::new(text).truncate()).on_hover_text(about);
         });
 
+        // A file dropped here may be refused: said here, not only under the effects.
+        let mut bottom = foot.top() - GAP;
+        if let Some(problem) = self.sound_problem(input) {
+            let font = FontId::proportional(12.0);
+            let text = ui.painter().layout(problem, font, WARN, area.width());
+            bottom -= text.size().y;
+            ui.painter().galley(pos2(area.left(), bottom), text, WARN);
+            bottom -= GAP;
+        }
         let list = Rect::from_min_max(
             pos2(area.left(), head.bottom() + GAP),
-            pos2(area.right(), foot.top() - GAP),
+            pos2(area.right(), bottom),
         );
         let mut chosen = None;
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(list));
@@ -701,6 +709,93 @@ mod tests {
         // Egui's fonts do not have every sign.
         let font = FontId::proportional(17.0);
         assert!(ctx.fonts_mut(|f| "‹›".chars().all(|c| f.has_glyph(&font, c))));
+    }
+
+    /// Whether `text` is on the page.
+    fn says(app: &mut ClientApp, text: &str) -> bool {
+        let ctx = egui::Context::default();
+        super::super::apply_style(&ctx);
+        crate::instrument_pictures::install(&ctx);
+        let mut said = false;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, super::super::WINDOW)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.page(ui);
+            });
+            out.textures_delta.clear();
+            said = out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().contains(text),
+                _ => false,
+            });
+        }
+        said
+    }
+
+    #[test]
+    fn a_cabinet_alone_is_only_unusual_for_a_guitar() {
+        const HINT: &str = "Amp off, cabinet still on";
+        const OFFER: &str = "real amps";
+        for (instrument, sound, hint) in [
+            ("bass", nmp_core::effects::ReadyMade::BassSixties, false),
+            ("bass", nmp_core::effects::ReadyMade::BassFunk, false),
+            (
+                "electric-guitar",
+                nmp_core::effects::ReadyMade::Crunch,
+                true,
+            ),
+        ] {
+            let mut app = app(instrument);
+            *app.effects_mut(0).0 = sound.settings().0;
+            app.effects_mut(0).0.drive.on = false;
+            assert_eq!(says(&mut app, HINT), hint, "{sound:?}");
+            assert_eq!(says(&mut app, OFFER), !hint, "{sound:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_file_is_said_in_the_gallery_too() {
+        let mut app = app("electric-guitar");
+        app.open_gallery(0);
+        assert!(!says(&mut app, "Mine.nam"));
+        app.set_amp_notice(0, "Mine.nam: not a captured amp".into());
+        assert!(app.gallery_open(0) && says(&mut app, "Mine.nam"));
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_before_the_gallery() {
+        let ctx = egui::Context::default();
+        super::super::apply_style(&ctx);
+        crate::instrument_pictures::install(&ctx);
+        let mut app = app("electric-guitar");
+        app.open_gallery(0);
+        app.open_download();
+        let frame = |app: &mut ClientApp, escape: bool| {
+            let key = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, super::super::WINDOW)),
+                events: if escape { vec![key] } else { vec![] },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.page(ui);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut app, false);
+        frame(&mut app, true);
+        assert!(!app.dialog_open() && app.gallery_open(0));
+        frame(&mut app, false);
+        frame(&mut app, true);
+        assert!(!app.gallery_open(0));
     }
 
     #[test]

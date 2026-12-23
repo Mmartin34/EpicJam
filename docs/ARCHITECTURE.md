@@ -488,8 +488,9 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   above its other effects and lets one choose in a gallery. The pictures are drawings written in
   code as small SVG documents (`gui/amp_drawings.rs`: a table of colours and shapes, no logo, a
   neutral one for amps that EpicJam does not know). An image next to a `.nam` file under the
-  same name takes their place (`gui/amp_photos.rs`: size limits, reduced before it is kept, one
-  file read per frame at most). All of it runs on the UI thread and touches no sample.
+  same name takes their place (`gui/amp_photos.rs`: size limits, on the
+  file and on the decoded picture; read on a helper thread, one at a time, reduced, and read again
+  only if the file changes). None of it touches a sample.
 * **Input reverb (client only).** After the effects above. The
   input callback computes six signals instead of two (`audio::Bus`): the two sent
   channels, their echoes, and what feeds the reverb of each one (voice and echoes, after the strip's fader and mute, times

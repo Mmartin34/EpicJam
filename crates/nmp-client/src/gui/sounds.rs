@@ -404,19 +404,24 @@ impl ClientApp {
 
     /// Name of the sound of an input, if it is exactly a known one.
     fn sound_name(&mut self, input: usize) -> Option<String> {
+        let saved = self.saved_name(input);
+        saved.or_else(|| self.ready_made_of(input).map(|s| s.name().to_owned()))
+    }
+
+    /// The same, among the musician's own sounds only.
+    fn saved_name(&mut self, input: usize) -> Option<String> {
         let now = self.sound_of(input);
         let mut saved = (self.settings.saved_sounds.iter())
             .filter(|s| s.instrument == now.instrument && s.sounds_like(&now));
         // Two names for the same settings: the one that was chosen.
         let last = saved.clone().find(|s| s.name == self.last_sound);
-        if let Some(sound) = last.or_else(|| saved.next()) {
-            return Some(sound.name.clone());
-        }
-        self.ready_made_of(input).map(|s| s.name().to_owned())
+        last.or_else(|| saved.next()).map(|s| s.name.clone())
     }
 
     pub(super) fn sounds_menu(&mut self, ui: &mut Ui, input: usize) {
         let current = self.sound_name(input);
+        // A saved sound can have the name of a ready-made one that came later.
+        let saved = self.saved_name(input);
         let instrument = self.input_instrument(input).key();
         let text = RichText::new(current.as_deref().unwrap_or("Sounds")).size(12.5);
         let mut choice = None;
@@ -439,7 +444,7 @@ impl ClientApp {
                     if i == 0 {
                         ui.separator();
                     }
-                    let shown = current.as_deref() == Some(sound.name());
+                    let shown = saved.is_none() && current.as_deref() == Some(sound.name());
                     if ui.selectable_label(shown, sound.name()).clicked() {
                         choice = Some(Choice::ReadyMade(sound));
                     }
@@ -457,7 +462,7 @@ impl ClientApp {
                             choice = Some(Choice::Delete(sound.name.clone()));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let shown = current.as_deref() == Some(&sound.name);
+                            let shown = saved.as_deref() == Some(&sound.name);
                             let label = egui::Button::selectable(shown, &sound.name).truncate();
                             if ui.add(label).clicked() {
                                 choice = Some(Choice::Saved(Box::new(sound.clone())));
@@ -531,7 +536,8 @@ impl ClientApp {
         let name = clean_name(&sound.name);
         let saved = &self.settings.saved_sounds;
         let replaces = saved.iter().any(|s| s.is(&name, &sound.instrument));
-        let refused = if is_ready_made(&name, &sound.instrument) {
+        // One saved before EpicJam had a sound of that name can still be updated.
+        let refused = if !replaces && is_ready_made(&name, &sound.instrument) {
             Some("This is the name of a ready-made sound.")
         } else if !replaces && saved.len() >= MAX_SAVED {
             Some("Too many sounds: delete one first.")
@@ -852,6 +858,30 @@ pub(super) mod tests {
             std::fs::create_dir_all(&folder).unwrap();
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_sound_saved_before_a_ready_made_one_of_its_name_can_be_updated() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        super::super::apply_style(&ctx);
+        crate::instrument_pictures::install(&ctx);
+        app.effects_mut(0).0.drive.amount = 0.42;
+        let mut old = app.sound_of(0);
+        old.name = "Jazz".into();
+        app.settings.saved_sounds.push(old.clone());
+        app.last_sound = "Jazz".into();
+        assert_eq!(app.saved_name(0).as_deref(), Some("Jazz"));
+        app.effects_mut(0).0.drive.amount = 0.5;
+        draw(&mut app, &ctx, Some("Sounds"));
+        draw(&mut app, &ctx, Some("Save as…"));
+        draw(&mut app, &ctx, Some("Replace"));
+        assert_eq!(app.settings.saved_sounds.len(), 1);
+        assert_eq!(app.settings.saved_sounds[0].effects.drive.amount, 0.5);
+        // The ready-made one is still there, and is not taken for it.
+        app.load_ready_made(0, ReadyMade::Jazz);
+        assert_eq!(app.sound_name(0).as_deref(), Some("Jazz"));
+        assert_eq!(app.saved_name(0), None);
     }
 
     #[test]
