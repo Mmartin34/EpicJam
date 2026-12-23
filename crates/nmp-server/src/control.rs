@@ -195,6 +195,8 @@ pub struct ClientSnapshot {
     pub muted_2: bool,
     pub pan_2: f32,
     pub level_dbfs_2: f32,
+    /// Each track arrived too loud (clipped) in the last seconds.
+    pub clipping: [bool; 2],
     /// Plays the metronome locally, ahead of time (latency-compensated click).
     pub local_click: bool,
     /// Instrument of each track (`nmp_core::instrument::Instrument::key`, "" = not set).
@@ -222,7 +224,8 @@ pub struct ClientSnapshot {
     pub up_codec: &'static str,
     pub up_reason: &'static str,
     pub down_codec: &'static str,
-    /// Peak input level (dBFS) with decay, for meters.
+    /// Peak level (dBFS) with decay as received, before `gain` and `muted`: the console's
+    /// meters apply them.
     pub level_dbfs: f32,
     /// Last latency diagnosis run by this musician's client.
     pub diag: Option<DiagSnapshot>,

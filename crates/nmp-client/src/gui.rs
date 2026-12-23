@@ -31,6 +31,7 @@ use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::diag::{Analysis, LatencyReport, Path};
 use nmp_core::effects::{InputEffects, Source};
 use nmp_core::instrument::Instrument;
+use nmp_core::loudness::CLIP_PEAK;
 use nmp_core::protocol::{SoundcheckInfo, SOUNDCHECK_RUNNING};
 use nmp_core::protocol::{DEFAULT_AUDIO_PORT, FLAG_MONO_MIX, FLAG_SELF_MONITOR, FLAG_SPLIT_TRACKS};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ const LIVE_REFRESH: Duration = Duration::from_millis(50);
 const METER_DECAY: f32 = 0.85;
 /// Peak hold time of the strips' meters, as on the web console.
 const PEAK_HOLD: Duration = Duration::from_millis(1500);
+/// How long a strip's CLIP light stays on, as on the web console.
+const CLIP_HOLD: Duration = Duration::from_secs(2);
 /// No mix packet for this long means the link is down (server gone, kicked...).
 const LINK_LOST_AFTER: Duration = Duration::from_secs(1);
 const BUFFER_CHOICES: [u32; 6] = [0, 32, 64, 128, 256, 512];
@@ -340,9 +343,13 @@ pub struct ClientApp {
     input_meter: f32,
     input_meter_2: f32,
     output_meter: f32,
+    /// Of the mixer's strips: after the effects, before the fader (applied when drawn, so
+    /// that the meter follows it at once).
     mixer_meters: [f32; MIXER_STRIPS],
     /// Peak hold of each mixer strip's meter: level and when it was reached.
     mixer_holds: [(f32, Instant); MIXER_STRIPS],
+    /// When each strip's input last clipped.
+    mixer_clips: [Option<Instant>; MIXER_STRIPS],
     diagnosis: Option<Diagnosis>,
     /// The tuner window, while open (only while connected).
     tuner: Option<OpenTuner>,
@@ -498,6 +505,7 @@ impl ClientApp {
             output_meter: 0.0,
             mixer_meters: [0.0; MIXER_STRIPS],
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
+            mixer_clips: [None; MIXER_STRIPS],
             diagnosis: None,
             tuner: None,
             history: History::default(),
@@ -802,7 +810,10 @@ impl ClientApp {
             .zip(&mut self.mixer_holds)
             .enumerate()
         {
-            let peak = self.controls.take_mixer_peak(i);
+            let [input, peak] = self.controls.take_mixer_peak(i);
+            if input >= CLIP_PEAK {
+                self.mixer_clips[i] = Some(now);
+            }
             *m = (*m * METER_DECAY).max(peak);
             if peak >= hold.0 || now.duration_since(hold.1) > PEAK_HOLD {
                 *hold = (peak, now);

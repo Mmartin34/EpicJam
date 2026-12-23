@@ -123,8 +123,10 @@ fn at<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub(super) struct StripView {
     /// Input of the interface, from 0.
     pub index: usize,
-    /// Input level and its peak hold, before the fader.
+    /// Level and its peak hold, after the effects and before the fader.
     pub level: (f32, f32),
+    /// The input clipped lately: shown whatever the fader, which cannot repair it.
+    pub clip: bool,
     pub mode: InputMode,
     pub size: egui::Vec2,
     /// The tuner is open on this input; `None`: not connected.
@@ -263,8 +265,18 @@ pub(super) fn mixer_strip(
             height,
         )
         .on_hover_text("Level of this input in your mix (double-click: 0 dB)");
-        strip_meter(ui, view.level.0, view.level.1, height)
-            .on_hover_text("Input level, before the fader");
+        let (level, hold) = view.level;
+        let sent = sent_level(s, view.tuning);
+        let meter = strip_meter(ui, level * sent, hold * sent, height);
+        if view.clip {
+            clip_light(ui.painter(), meter.rect);
+        }
+        meter.on_hover_text(
+            "Level of this input in your mix, after its effects, fader and mute (nothing \
+             while you tune it).\n\
+             CLIP: it is too loud as it comes in. Lower the gain of your audio interface: \
+             the fader cannot repair it.",
+        );
     });
 
     let p = ui.painter();
@@ -311,6 +323,16 @@ pub(super) fn mixer_strip(
         i => format!("Input {}: {}", index + 1, i.label()),
     });
     (action, parts.fader.y_range())
+}
+
+/// Gain from the effects of an input to the mix: none while its tuner is open, which
+/// silences it for the band.
+fn sent_level(s: &MixerStrip, tuning: Option<bool>) -> f32 {
+    if tuning == Some(true) {
+        0.0
+    } else {
+        s.level()
+    }
 }
 
 /// Names of a strip, from the most to the least complete.
@@ -618,6 +640,19 @@ fn strip_meter(ui: &mut Ui, peak: f32, hold: f32, height: f32) -> egui::Response
     response
 }
 
+/// CLIP light at the top of a strip's meter.
+fn clip_light(p: &egui::Painter, meter: Rect) {
+    let light = Rect::from_center_size(pos2(meter.center().x, meter.top() + 6.0), vec2(25.0, 12.0));
+    p.rect_filled(light, CornerRadius::same(3), BAD);
+    p.text(
+        light.center(),
+        egui::Align2::CENTER_CENTER,
+        "CLIP",
+        egui::FontId::proportional(9.0),
+        BG,
+    );
+}
+
 /// Horizontal pan control: drag from where it is, double-click: centre.
 fn pan_control(ui: &mut Ui, id: egui::Id, pan: &mut f32, width: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), egui::Sense::hover());
@@ -726,6 +761,19 @@ mod tests {
         assert_eq!(pan_label(0.0), "C");
         assert_eq!(pan_label(-0.3), "L30");
         assert_eq!(pan_label(1.0), "R100");
+    }
+
+    #[test]
+    fn the_meter_follows_fader_mute_and_tuner() {
+        let mut s = MixerStrip {
+            gain: 0.5,
+            ..MixerStrip::default()
+        };
+        assert_eq!(sent_level(&s, None), 0.5);
+        assert_eq!(sent_level(&s, Some(false)), 0.5);
+        assert_eq!(sent_level(&s, Some(true)), 0.0);
+        s.mute = true;
+        assert_eq!(sent_level(&s, None), 0.0);
     }
 
     #[test]

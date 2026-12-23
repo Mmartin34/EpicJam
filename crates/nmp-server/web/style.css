@@ -199,6 +199,8 @@ body.is-admin .strip .trim .knob { cursor: ns-resize; }
 .strip .pk + .fz { margin-top: 0; }
 .strip .pk.hot { color: var(--warn); }
 .strip .pk.clip { color: var(--bad); font-weight: 700; }
+/* CLIP light: a musician arrives too loud, whatever the fader. */
+.strip .pk.over { align-self: center; padding: 0 7px; line-height: 14px; border-radius: 4px; background: var(--bad); color: #111; font-weight: 700; }
 .meter .hold { position: absolute; left: 0; right: 0; height: 2px; background: var(--fg); opacity: .8; bottom: 0; }
 .readout { text-align: center; font-size: 12px; background: #0c0e12; border: 1px solid var(--line); border-radius: 6px;
            padding: 2px 0; }
