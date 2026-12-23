@@ -33,6 +33,11 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `SilenceGate` turns quiet frames into silence frames at the same packet rate), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
   `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
+  `effects` (client's voice, guitar and bass inputs: gate, low cut, octaver, auto-wah,
+  compressor, gain, amp, cabinet, EQ, chorus, delay; the sound is never delayed;
+  `ReadyMade`: ready-made sounds),
+  `cabinet` (guitar and bass cabinet responses read from WAV files),
+  `reverb` (same inputs: returns the tail only),
   `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
   `instrument` (per-track instrument, wire value + key shown by the panel), `tuner` (YIN
   pitch detection, target notes of the client's tuner). Global
@@ -77,7 +82,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `DiagRequest` are padded for that).
 - `crates/nmp-client` — `net` (handshake, sender, receiver thread, pinger, `FrameSink`
   trait), `audio` (cpal streams, input mixer of up to 8 inputs mixed in the input
-  callback, `AudioControls` atomics shared with the UI), `session`
+  callback, `AudioControls` atomics shared with the UI), `captured_amp` (Neural Amp Modeler
+  `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
+  delivered, never waits for a block; built and freed on the UI thread only), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
@@ -86,9 +93,10 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (user arrangement of the window's cards), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,
   headstocks in `gui/tuner_head`), `main` (CLI).
-  The GUI has three views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
+  The GUI has four views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
   Mixer (`gui/mixer_view`, strips in `gui/mixer_strip`; only open while the input mixer is
-  chosen in Setup) and Diagnostics. Setup and Mixer must fit the default window without
+  chosen in Setup), Effects (`gui/effects`: effects of each input by instrument, never one that
+  delays the sound; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: only with a licence as free as MIT, and a line in `CREDITS.txt`, which `gui/credits` shows; GPL ones are never in the repository nor in the packages: `gui/online_amps` downloads them from their original site when the musician asks), both kept by `gui/files`; the amp has its own block with its picture, `gui/amp_block`: drawings in `gui/amp_drawings` (made for EpicJam, never a logo; one for each amp included or downloaded, tested), the musician's own pictures in `gui/amp_photos`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
   scrolling (`gui/fit_tests`).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card

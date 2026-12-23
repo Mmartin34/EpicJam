@@ -90,12 +90,22 @@ pub fn write_report(sections: &[(&str, String)], dir: Option<&Path>) -> Result<P
     Ok(path)
 }
 
+/// Explorer reads its command line in its own way: with spaces in the path, only the path
+/// can be quoted. Quoted as a whole, as `Command::arg` does, it opens the Documents folder.
+#[cfg(windows)]
+fn explorer_select(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 /// Shows `path` in the system's file manager (best effort).
 pub fn reveal(path: &Path) {
     #[cfg(windows)]
-    let result = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    let result = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .raw_arg(explorer_select(path))
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open")
         .arg("-R")
@@ -107,5 +117,17 @@ pub fn reveal(path: &Path) {
         .spawn();
     if let Err(e) = result {
         tracing::warn!("cannot open the file manager: {e}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_path_is_quoted_for_explorer() {
+        let path = Path::new(r"C:\My files\Put your cabinet files here.txt");
+        let expected = r#"/select,"C:\My files\Put your cabinet files here.txt""#;
+        assert_eq!(explorer_select(path), expected);
     }
 }

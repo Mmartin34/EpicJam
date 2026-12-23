@@ -19,6 +19,7 @@
 
 mod audio;
 mod build_info;
+mod captured_amp;
 mod console;
 mod diag;
 mod gui;

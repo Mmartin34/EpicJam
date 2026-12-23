@@ -4,8 +4,9 @@
 use super::layout::{Card, Zone};
 use super::widgets::EDGE;
 use super::{mixer_strip, ClientApp, Settings, State, View, MARGIN, MIN_WINDOW, WINDOW};
-use crate::audio::{DeviceInfo, InputMode};
+use crate::audio::{DeviceInfo, InputMode, ReverbSend};
 use eframe::egui::{self, vec2, Rect, Vec2};
+use nmp_core::effects::InputEffects;
 use std::cell::RefCell;
 
 thread_local! {
@@ -252,6 +253,405 @@ fn the_tuner_row_fits_with_the_mixer() {
                 overflows.is_empty(),
                 "{guitars} guitars, {width}: {overflows:#?}"
             );
+        }
+    }
+}
+
+#[test]
+fn the_reverb_follows_the_instrument() {
+    let sends = |app: &ClientApp| app.input_mix().map(|c| [c[2], c[3]]);
+    let mut app = app(View::Setup, 3, InputMode::Split, false);
+    app.settings.instruments = ["voice".into(), "bass".into()];
+    assert_eq!(sends(&app)[..2], [[0.0; 2]; 2], "off by default");
+    app.settings.track_reverbs = [ReverbSend {
+        on: true,
+        amount: 0.5,
+    }; 2];
+    assert_eq!(sends(&app)[..2], [[0.5, 0.0], [0.0; 2]]);
+    assert!(app.tails_in_use());
+    // No voice left: no reverb.
+    app.settings.instruments[0] = "piano".into();
+    assert_eq!(sends(&app)[..2], [[0.0; 2]; 2]);
+    assert!(!app.tails_in_use());
+    // A leftover second voice does not count in mono.
+    app.settings.instruments[1] = "voice".into();
+    assert!(app.tails_in_use());
+    app.settings.input_mode = InputMode::Mono;
+    assert!(!app.tails_in_use());
+    app.settings.input_mode = InputMode::Split;
+
+    // Each strip has its own switch; the one of a bass is ignored.
+    app.settings.mixer = true;
+    for (key, k) in (app.settings.strip_instruments.iter_mut()).zip(["voice", "bass", "voice"]) {
+        *key = k.to_owned();
+    }
+    assert_eq!(sends(&app)[..3], [[0.0; 2]; 3]);
+    app.settings.mixer_strips[1].voice_reverb.on = true;
+    assert!(!app.tails_in_use());
+    app.settings.mixer_strips[0].voice_reverb.on = true;
+    app.settings.mixer_strips[2].voice_reverb = ReverbSend {
+        on: true,
+        amount: 1.0,
+    };
+    assert_eq!(sends(&app)[..3], [[0.25, 0.0], [0.0; 2], [1.0, 0.0]]);
+    // Muting the voices does not bring the direct sound back into the monitor.
+    for strip in &mut app.settings.mixer_strips {
+        strip.mute = true;
+    }
+    assert!(app.tails_in_use());
+}
+
+#[test]
+fn the_effects_view_follows_the_inputs() {
+    // Inputs with and without effects.
+    for (inputs, mixer) in [(2, false), (18, true)] {
+        let mut app = app(View::Effects, inputs, InputMode::Split, mixer);
+        for input in 0..app.effect_inputs() {
+            app.effects_input = input;
+            assert_fits(&mut app, WINDOW, &format!("input {input}"));
+            // Low window: only the amp with its picture makes the view scroll.
+            let low = vec2(WINDOW.x, 520.0);
+            let excess = excess_height(&mut app, low);
+            assert!(excess <= 0.5 || app.has_cabinet(input), "input {input}");
+            let overflows = OVERFLOWS.take();
+            assert!(overflows.is_empty(), "input {input}: {overflows:#?}");
+        }
+    }
+    // The input shown goes away with the mixer.
+    let mut app = app(View::Effects, 8, InputMode::Mono, true);
+    app.open_effects(7);
+    excess_height(&mut app, WINDOW);
+    assert_eq!((app.view, app.effects_input), (View::Effects, 7));
+    app.settings.mixer = false;
+    excess_height(&mut app, WINDOW);
+    assert_eq!((app.view, app.effects_input), (View::Effects, 0));
+}
+
+#[test]
+fn only_some_instruments_have_an_effects_button() {
+    use nmp_core::instrument::Instrument;
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    for i in Instrument::ALL {
+        app.settings.instruments[0] = i.key().to_owned();
+        let reverbs = |app: &mut ClientApp, on| {
+            app.settings.track_reverbs[0].on = on;
+            app.settings.track_guitar_reverbs[0].on = on;
+            app.settings.track_bass_reverbs[0].on = on;
+            app.settings.track_acoustic_reverbs[0].on = on;
+        };
+        reverbs(&mut app, false);
+        let guitar = matches!(i, Instrument::ElectricGuitar | Instrument::AcousticGuitar);
+        let reverb = guitar || i == Instrument::Voice;
+        let some = reverb || i == Instrument::Bass;
+        assert_eq!(app.effects_on(0), some.then(String::new), "{i:?}");
+        reverbs(&mut app, true);
+        let on = if reverb { "Reverb" } else { "" };
+        assert_eq!(app.effects_on(0), some.then(|| on.to_owned()), "{i:?}");
+        assert_eq!(app.reverb_of(0).on, reverb, "a bass has none");
+    }
+}
+
+#[test]
+fn the_effects_of_each_voice_reach_the_audio() {
+    let mut app = app(View::Effects, 8, InputMode::Mono, false);
+    app.settings.instruments = ["voice".into(), "voice".into()];
+    let on = |app: &ClientApp| app.input_effects().map(|e| e.compressor.on);
+    app.settings.track_effects[0].compressor.on = true;
+    app.settings.track_effects[1].delay.on = true;
+    // One source on both channels, then one track each.
+    assert_eq!(on(&app)[..3], [true, true, false]);
+    assert!(!app.tails_in_use());
+    app.settings.input_mode = InputMode::Split;
+    assert_eq!(on(&app)[..3], [true, false, false]);
+    assert!(app.input_effects()[1].delay.on && app.tails_in_use());
+    // The master switch, and an instrument that has no effects.
+    app.settings.track_effects[1].bypass = true;
+    assert!(!app.input_effects()[1].delay.on && !app.tails_in_use());
+    assert_eq!(app.effects_on(1).as_deref(), Some(""));
+    app.settings.instruments[0] = "keyboard".into();
+    assert_eq!(on(&app), [false; 8]);
+
+    // Each strip of the mixer has its own.
+    app.settings.mixer = true;
+    app.settings.strip_instruments.fill("voice".into());
+    app.settings.mixer_strips[5].voice_effects.compressor.on = true;
+    let mut expected = [false; 8];
+    expected[5] = true;
+    assert_eq!(on(&app), expected);
+}
+
+#[test]
+fn each_instrument_keeps_its_own_effects() {
+    use nmp_core::effects::Source;
+    for mixer in [false, true] {
+        let mut app = app(View::Effects, 8, InputMode::Mono, mixer);
+        let instrument = |app: &mut ClientApp, key: &str| {
+            app.settings.instruments[0] = key.to_owned();
+            app.settings.strip_instruments[0] = key.to_owned();
+        };
+        for effects in [
+            &mut app.settings.track_guitar_effects[0],
+            &mut app.settings.mixer_strips[0].guitar_effects,
+        ] {
+            effects.drive.on = true;
+            effects.cabinet.on = true;
+        }
+        app.settings.track_acoustic_effects[0].chorus.on = true;
+        app.settings.mixer_strips[0].acoustic_effects.chorus.on = true;
+        app.settings.track_bass_effects[0].octave.on = true;
+        app.settings.mixer_strips[0].bass_effects.octave.on = true;
+        app.settings.track_effects[0].low_cut.on = true;
+        app.settings.mixer_strips[0].voice_effects.low_cut.on = true;
+
+        instrument(&mut app, "electric-guitar");
+        let guitar = app.input_effects()[0];
+        assert!(guitar.drive.on && guitar.cabinet.on && !guitar.low_cut.on);
+        assert_eq!(guitar.source, Source::Guitar);
+        assert_eq!(app.effects_on(0).as_deref(), Some("Amp, Cabinet"));
+        instrument(&mut app, "voice");
+        let voice = app.input_effects()[0];
+        assert!(voice.low_cut.on && !voice.drive.on);
+        assert_eq!(voice.source, Source::Voice);
+        instrument(&mut app, "bass");
+        let bass = app.input_effects()[0];
+        assert!(bass.octave.on && !bass.drive.on && !bass.low_cut.on);
+        assert_eq!(bass.source, Source::Bass);
+        assert_eq!(app.effects_on(0).as_deref(), Some("Octaver"));
+        instrument(&mut app, "acoustic-guitar");
+        let acoustic = app.input_effects()[0];
+        assert!(acoustic.chorus.on && !acoustic.octave.on && !acoustic.drive.on);
+        assert_eq!(acoustic.source, Source::Acoustic);
+        assert_eq!(app.effects_on(0).as_deref(), Some("Chorus"));
+        // Any other instrument: the plain sound.
+        for key in ["guitar-voice", "keyboard", "piano"] {
+            instrument(&mut app, key);
+            assert!(!app.input_effects()[0].drive.on, "{key}");
+            assert_eq!(app.effects_on(0), None, "{key}");
+        }
+    }
+}
+
+#[test]
+fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
+    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    app.settings.track_cabinets[0] = "no such file.wav".into();
+    app.settings.instruments[0] = "voice".into();
+    app.send_cabinets();
+    assert_eq!(app.sound_problem(0), None, "only for a guitar");
+    app.settings.instruments[0] = "electric-guitar".into();
+    app.send_cabinets();
+    assert!(app.sound_problem(0).unwrap().contains("no such file"));
+    // Both sides of the mono source; read once, not at every redraw.
+    assert_eq!(
+        app.cabinets_sent[..3],
+        ["no such file.wav", "no such file.wav", ""].map(|name| Some(name.to_owned()))
+    );
+    app.cabinet_errors[0] = None;
+    app.send_cabinets();
+    assert_eq!(app.sound_problem(0), None);
+    // Asked for again: it is read again, in case it is back.
+    app.reload_cabinet(0);
+    app.send_cabinets();
+    assert!(app.sound_problem(0).is_some());
+    // The message fits, and the choice is kept for when the file is back.
+    let long = "Built-in cabinet used instead. A long name.wav: ".repeat(3);
+    app.cabinet_errors[0] = Some((app.source(0), long));
+    assert_fits(&mut app, WINDOW, "error");
+    assert_eq!(app.settings.track_cabinets[0], "no such file.wav");
+}
+
+#[test]
+fn a_cabinet_error_is_only_shown_for_its_input() {
+    let mut app = app(View::Effects, 2, InputMode::Split, false);
+    app.settings.instruments = ["electric-guitar".into(), "bass".into()];
+    app.settings.track_cabinets[0] = "gone.wav".into();
+    app.choose_amp(1, "Gone.nam".into());
+    app.send_effects();
+    let problem = |app: &ClientApp, input| app.sound_problem(input).unwrap_or_default();
+    assert!(problem(&app, 0).contains("gone.wav"));
+    assert!(!problem(&app, 1).contains("gone.wav") && problem(&app, 1).contains("Gone.nam"));
+    // Both on the same input: one does not hide the other, and it fits.
+    app.choose_amp(0, "Gone too.nam".into());
+    app.send_effects();
+    let both = problem(&app, 0);
+    assert!(both.contains("gone.wav") && both.contains("Gone too.nam"));
+    app.effects_input = 0;
+    assert_fits(&mut app, WINDOW, "both");
+    // Another instrument has nothing to do with it.
+    app.settings.instruments[0] = "bass".into();
+    assert_eq!(app.sound_problem(0), None);
+}
+
+/// With direct monitoring on, the plain sound must not come back into the monitor when the
+/// effects are switched off to compare, nor when the last reverb is.
+#[test]
+fn the_monitor_keeps_playing_the_tails_alone() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.instruments[0] = "electric-guitar".into();
+    app.settings.track_guitar_reverbs[0].on = true;
+    app.settings.monitor_reverb_only = true;
+    app.settings.monitor_gain = 1.0;
+    for bypass in [false, true] {
+        app.settings.track_guitar_effects[0].bypass = bypass;
+        assert_eq!(app.tails_in_use(), !bypass);
+        assert_fits(&mut app, WINDOW, "monitor");
+        app.update_meters();
+        assert!(app.controls.monitor_reverb_only(), "{bypass}");
+    }
+}
+
+#[test]
+fn the_amps_fit_with_the_offer_of_real_ones() {
+    for (key, gallery) in [
+        ("electric-guitar", false),
+        ("electric-guitar", true),
+        ("bass", false),
+        ("bass", true),
+    ] {
+        for size in [WINDOW, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
+            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            app.settings.instruments[0] = key.into();
+            assert!(app.offers_download());
+            if gallery {
+                app.open_gallery(0);
+            }
+            assert_fits(&mut app, size, &format!("{key}, {gallery}, {size:?}"));
+            assert_eq!(app.gallery_open(0), gallery);
+        }
+        // Low or narrow: the view scrolls, but nothing is cut.
+        for size in [vec2(WINDOW.x, 520.0), MIN_WINDOW] {
+            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            app.settings.instruments[0] = key.into();
+            if gallery {
+                app.open_gallery(0);
+            }
+            excess_height(&mut app, size);
+            let overflows = OVERFLOWS.take();
+            assert!(overflows.is_empty(), "{key}, {gallery}: {overflows:#?}");
+        }
+    }
+}
+
+#[test]
+fn the_longest_message_about_an_amp_fits() {
+    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    app.settings.instruments[0] = "electric-guitar".into();
+    let text = "Built-in amp used instead: this one was captured at 48 kHz and your interface \
+                runs at 44.1 kHz. Change it in the interface's control panel. Then choose this \
+                sound again.";
+    app.set_amp_notice(0, text.into());
+    assert_fits(&mut app, WINDOW, "amp message");
+    let text = "Built-in amp used instead. 3 Crunch - Magnatone Super 59 pushed is not on this \
+                computer: click the picture of the amp to download it.";
+    app.set_amp_notice(0, text.into());
+    assert_fits(&mut app, WINDOW, "download message");
+    app.open_gallery(0);
+    assert_fits(&mut app, WINDOW, "download message in the gallery");
+}
+
+#[test]
+fn a_guitar_and_a_bass_have_their_own_cabinet_file() {
+    for mixer in [false, true] {
+        let mut app = app(View::Effects, 2, InputMode::Mono, mixer);
+        for (key, file) in [("electric-guitar", "guitar.wav"), ("bass", "bass.wav")] {
+            app.settings.instruments[0] = key.into();
+            app.settings.strip_instruments[0] = key.into();
+            *app.cabinet_mut(0) = file.into();
+            app.send_cabinets();
+            assert_eq!(app.cabinets_sent[0].as_deref(), Some(file));
+        }
+        app.settings.instruments[0] = "electric-guitar".into();
+        app.settings.strip_instruments[0] = "electric-guitar".into();
+        assert_eq!(app.cabinet_mut(0), "guitar.wav");
+    }
+}
+
+#[test]
+fn showing_the_effects_changes_none_of_them() {
+    let mut app = app(View::Effects, 1, InputMode::Mono, false);
+    app.settings.instruments[0] = "voice".into();
+    let before = app.settings.track_effects[0];
+    excess_height(&mut app, WINDOW);
+    assert_eq!(
+        app.settings.track_effects[0], before,
+        "drawing changes nothing"
+    );
+}
+
+#[test]
+fn the_effects_fit_in_every_view() {
+    let reverb = ReverbSend {
+        on: true,
+        amount: 1.0,
+    };
+    let mut effects = InputEffects::default();
+    for on in [
+        &mut effects.gate.on,
+        &mut effects.low_cut.on,
+        &mut effects.octave.on,
+        &mut effects.wah.on,
+        &mut effects.compressor.on,
+        &mut effects.boost.on,
+        &mut effects.drive.on,
+        &mut effects.cabinet.on,
+        &mut effects.eq.on,
+        &mut effects.chorus.on,
+        &mut effects.delay.on,
+    ] {
+        *on = true;
+    }
+    effects.delay.sync = nmp_core::effects::DelaySync::DottedEighth;
+    for (view, mixer) in [
+        (View::Setup, false),
+        (View::Setup, true),
+        (View::Mixer, true),
+        (View::Effects, false),
+        (View::Effects, true),
+    ] {
+        for (key, mode) in ["voice", "electric-guitar", "bass", "acoustic-guitar"]
+            .into_iter()
+            .flat_map(|key| MODES.map(|mode| (key, mode)))
+        {
+            for (width, tails) in [(WINDOW.x, false), (WINDOW.x, true), (MIN_WINDOW.x, true)] {
+                let mut app = app(view, 8, mode, mixer);
+                app.settings.monitor_gain = 1.0;
+                app.settings.monitor_reverb_only = tails;
+                app.settings.instruments = [key.into(), key.into()];
+                app.settings.strip_instruments.fill(key.into());
+                app.settings.track_reverbs = [reverb; 2];
+                app.settings.track_effects = [effects; 2];
+                app.settings.track_guitar_reverbs = [reverb; 2];
+                app.settings.track_guitar_effects = [effects; 2];
+                app.settings.track_bass_reverbs = [reverb; 2];
+                app.settings.track_bass_effects = [effects; 2];
+                app.settings.track_acoustic_reverbs = [reverb; 2];
+                app.settings.track_acoustic_effects = [effects; 2];
+                app.settings
+                    .track_bass_cabinets
+                    .fill("Ampeg 8x10 D112 and SM57 edge of the cone.wav".into());
+                let long = "British 4x12 V30 SM57 cap edge 2 inches.wav";
+                app.settings.track_cabinets.fill(long.into());
+                app.settings.strip_cabinets.fill(long.into());
+                let long = "Marshall Super Lead 1968 bright channel cranked.nam";
+                app.settings.track_amps.fill(long.into());
+                app.settings.strip_amps.fill(long.into());
+                app.settings.track_bass_amps.fill(long.into());
+                for s in &mut app.settings.mixer_strips {
+                    s.voice_reverb = reverb;
+                    s.voice_effects = effects;
+                    s.guitar_reverb = reverb;
+                    s.guitar_effects = effects;
+                    s.bass_reverb = reverb;
+                    s.bass_effects = effects;
+                    s.acoustic_reverb = reverb;
+                    s.acoustic_effects = effects;
+                }
+                let excess = excess_height(&mut app, vec2(width, WINDOW.y));
+                let case = format!("{view:?}, mixer {mixer}, {key}, {mode:?}, {width}");
+                assert!(width < WINDOW.x || excess <= 0.5, "{case}: {excess}");
+                let overflows = OVERFLOWS.take();
+                assert!(overflows.is_empty(), "{case}: {overflows:#?}");
+            }
         }
     }
 }

@@ -80,6 +80,12 @@ pub(super) fn row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     super::fit_tests::note_overflow(right, ui.min_rect());
 }
 
+/// Makes the next slider of a row end where the others do, after a switch.
+pub(super) fn fit_slider(ui: &mut Ui) {
+    let value = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
+    ui.spacing_mut().slider_width = (ui.available_width() - value).max(40.0);
+}
+
 /// Text at the end of a row, cut (full on hover) rather than past the card's edge.
 pub(super) fn row_text(ui: &mut Ui, text: impl Into<String>, color: Color32) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate())

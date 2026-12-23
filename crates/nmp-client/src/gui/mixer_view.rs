@@ -1,7 +1,7 @@
 //! The Mixer view: one strip per input of the interface, then what their mix sends to
 //! the band. It can only be opened while "Mixer" is chosen under Channels, in Setup.
 
-use super::mixer_strip::{self, fader_scale, mixer_strip, StripView};
+use super::mixer_strip::{self, fader_scale, mixer_strip, StripAction, StripView};
 use super::widgets::{card, title, EDGE, ROW_H, TITLE_H};
 use super::{input_mode_label, ClientApp, GAP};
 use crate::audio::{InputMode, MIXER_STRIPS};
@@ -63,7 +63,8 @@ impl ClientApp {
         );
         let connected = self.session().is_some();
         let tuned = self.tuner.as_ref().map(|t| t.input);
-        let mut tune = None;
+        let effects: Vec<_> = (0..count).map(|i| self.effects_on(i)).collect();
+        let mut asked = None;
         let area = ui.available_rect_before_wrap();
         let strips_rect = area.with_min_x(area.left() + mixer_strip::SCALE_WIDTH);
         let size = vec2(
@@ -81,17 +82,18 @@ impl ClientApp {
                     let strips = self.settings.mixer_strips[..count]
                         .iter_mut()
                         .zip(&mut self.settings.strip_instruments);
-                    for (index, (strip, instrument)) in strips.enumerate() {
+                    for (index, ((strip, instrument), effects)) in strips.zip(effects).enumerate() {
                         let view = StripView {
                             index,
                             level: (self.mixer_meters[index], self.mixer_holds[index].0),
                             mode,
                             size,
                             tuning: connected.then_some(tuned == Some(index)),
+                            effects,
                         };
-                        let (clicked, range) = mixer_strip(ui, &view, strip, instrument);
-                        if clicked {
-                            tune = Some(index);
+                        let (action, range) = mixer_strip(ui, &view, strip, instrument);
+                        if let Some(action) = action {
+                            asked = Some((action, index));
                         }
                         fader = range;
                     }
@@ -99,8 +101,10 @@ impl ClientApp {
             });
         fader_scale(ui.painter(), strips_rect.left() - 4.0, fader);
         debug_assert!(count <= MIXER_STRIPS);
-        if let Some(i) = tune {
-            self.toggle_tuner(i, format!("Input {}", i + 1));
+        match asked {
+            Some((StripAction::Tune, i)) => self.toggle_tuner(i, format!("Input {}", i + 1)),
+            Some((StripAction::Effects, i)) => self.open_effects(i),
+            None => {}
         }
     }
 }

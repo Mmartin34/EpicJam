@@ -334,6 +334,16 @@ impl Session {
         self.stats.click_offset_us.store(offset, Ordering::Relaxed);
     }
 
+    /// Beat of the band's tempo, in ms. Known once the server has told it, which it does
+    /// for the local click.
+    pub fn beat_ms(&self) -> Option<f32> {
+        if !self.stats.local_click.load(Ordering::Relaxed) {
+            return None;
+        }
+        let info = self.stats.click_info.lock().ok().and_then(|i| *i)?;
+        Some(info.period_ns as f32 / 1e6)
+    }
+
     fn local_click_state(&self) -> LocalClickState {
         if !self.stats.local_click.load(Ordering::Relaxed) {
             return LocalClickState::Off;
