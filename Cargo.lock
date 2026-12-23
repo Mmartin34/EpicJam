@@ -2270,6 +2270,7 @@ dependencies = [
  "egui_extras",
  "epaint",
  "getrandom 0.4.3",
+ "libc",
  "nmp-core",
  "nmp-icon",
  "nmp-netprobe",
@@ -2280,6 +2281,7 @@ dependencies = [
  "socket2",
  "thread-priority",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
