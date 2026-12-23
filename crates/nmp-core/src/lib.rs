@@ -14,11 +14,14 @@
 //! - [`metronome`]: sample-accurate click generator.
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
 //! - [`resample`]: low-latency sample-rate conversion (devices not running at 48 kHz).
+//! - [`reverb`]: reverb of the client's voice inputs (tail only: no delay on the voice).
 //! - [`stats`]: network quality estimators (RFC 3550 inter-arrival jitter).
 //! - [`loudness`]: K-weighted loudness of each track for the soundcheck.
 //! - [`tempo`]: tempo and beat detection of a sequence's click track.
 //! - [`instrument`]: instrument chosen per track, shown on the server console.
 //! - [`tuner`]: pitch detection and target notes of the client's instrument tuner.
+//! - [`cabinet`]: guitar cabinet responses (IR) read from WAV files.
+//! - [`effects`]: effects of the client's voice and electric guitar inputs.
 //!
 //! Everything here is deterministic and allocation-free on the hot path so it can be
 //! unit-tested in isolation and called from real-time audio callbacks.
@@ -32,9 +35,11 @@ pub const VERSION: &str = match option_env!("EPICJAM_VERSION") {
 
 pub mod archive;
 pub mod auth;
+pub mod cabinet;
 pub mod codec;
 pub mod diag;
 pub mod dsp;
+pub mod effects;
 pub mod fingerprint;
 pub mod instrument;
 pub mod jitter;
@@ -43,6 +48,7 @@ pub mod loudness;
 pub mod metronome;
 pub mod protocol;
 pub mod resample;
+pub mod reverb;
 pub mod stats;
 pub mod tempo;
 pub mod tuner;

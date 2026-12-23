@@ -29,3 +29,7 @@ codegen-units = 1
 # Unoptimised code is ~30x slower on the big loops (sequence decoding: minutes for
 # a song, audio engine late ticks); opt-level 1 keeps fast builds and debug info.
 opt-level = 1
+
+# Captured amps: far too slow for real time otherwise.
+[profile.dev.package.nam-rs]
+opt-level = 3

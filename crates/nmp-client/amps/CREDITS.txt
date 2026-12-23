@@ -1,0 +1,56 @@
+Captured amps of EpicJam
+========================
+
+These files are not part of EpicJam's own code and keep the licence of their authors. They
+are not modified, only renamed. The names of amps and brands say what was captured: none of
+their makers is involved in EpicJam.
+
+1. Included with the client: the bass rig of Matt Hartman, from
+   https://github.com/hartmamt/riffsmith
+   Licence: MIT (below).
+
+6 Bass - RiffSmith clean.nam
+    is "riffsmith-bass-clean.nam"
+6 Bass - RiffSmith driven.nam
+    is "riffsmith-bass-distorted.nam"
+
+2. Not included: the client downloads them only if you ask for it, straight from
+   https://github.com/pelennor2170/NAM_models
+   They were made by the Neural Amp Modeler community, and their original names start with
+   the author's.
+   Licence: GNU General Public License, version 3
+   https://www.gnu.org/licenses/gpl-3.0.html
+
+1 Clean - Fender Twin.nam
+    is "Tim R Fender TwinVerb Norm Bright.nam"
+1 Clean - Magnatone Super 59.nam
+    is "Tim R Magnatone Super 59 Mkii Ch1 Norm.nam"
+1 Clean - Marshall JCM2000.nam
+    is "Tim R JCM2000 Clean.nam"
+2 Edge - Marshall JCM900.nam
+    is "Tim R JCM90050WDualVerbChAG8.nam"
+2 Edge - Sovtek MIG50.nam
+    is "Mikhail K Sovtek MIG50.nam"
+2 Edge - Vox AC15 Top Boost.nam
+    is "Phillipe P VOXAC15-TopBoost.nam"
+3 Crunch - Friedman Dirty Shirley.nam
+    is "Sascha S DirtyShirleyMini_crunch_G6.nam"
+3 Crunch - Magnatone Super 59 pushed.nam
+    is "Tim R Magnatone Super 59 Mkii Pushed.nam"
+3 Crunch - Marshall JCM2000.nam
+    is "Tim R JCM2000 Crunch.nam"
+4 Rock - Jet City.nam
+    is "Tim R Jet City G5.nam"
+4 Rock - Marshall JCM2000 lead.nam
+    is "Tim R JCM2000 L2 G6.nam"
+4 Rock - Marshall JVM.nam
+    is "Phillipe P JVM-OD1-GR-NoDrive-ESR0,015.nam"
+4 Rock - Splawn Pro Mod.nam
+    is "Tim R Splawn Pro Mod G10 Gear 2.nam"
+5 Metal - Mesa Mark IV.nam
+    is "Roman A LT_MESA_MARKIV_1.nam"
+5 Metal - Peavey 5150.nam
+    is "Helga B 5150 BlockLetter - NoBoost.nam"
+6 Bass - Tech21 dUg DP3X.nam
+    is "Jason Z Tech21 dUg DP3X bass preamp pedal all dimed no shift.nam"
+

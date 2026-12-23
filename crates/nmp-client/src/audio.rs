@@ -25,7 +25,14 @@
 //! Tuner: while it is open, the input callback copies the tuned input into a lock-free
 //! ring read by the `tuner` thread, and silences that input in what is sent. The sent
 //! samples never go through the ring, so no added latency.
+//!
+//! Effects: each voice, guitar or bass goes through its own chain
+//! (`nmp_core::effects`) as soon as it is read, sample by sample, then feeds a reverb
+//! (`nmp_core::reverb`). The echoes and the reverb's tail are added to what is sent and to
+//! the local monitor. The sound itself is never delayed, so no added latency; with
+//! everything off nothing is computed and the inputs are sent bit-exact.
 
+use crate::captured_amp::{self, AmpFile, AmpPlayer, LoadedAmp};
 use crate::net::{now_us, AudioSender, NetStats};
 use crate::playback::JitterPlayer;
 use anyhow::{anyhow, bail, Context, Result};
@@ -36,10 +43,12 @@ use cpal::{
 };
 use nmp_core::audio::{FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::dsp::soft_clip_from;
+use nmp_core::effects::{InputChain, InputEffects};
 use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 use nmp_core::metronome::{ClickSchedule, LocalClick};
 use nmp_core::protocol::ClickInfo;
 use nmp_core::resample::{PullResampler, PushResampler};
+use nmp_core::reverb::Reverb;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +86,35 @@ pub const MIXER_STRIPS: usize = 8;
 /// Top of a mixer strip's fader (linear gain, +6 dB), like the server console's.
 pub const MIXER_MAX_GAIN: f32 = 2.0;
 
+/// Reverb of one input.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ReverbSend {
+    pub on: bool,
+    /// Loudness of the tail, 0..=1 (1: about as loud as the input).
+    pub amount: f32,
+}
+
+impl Default for ReverbSend {
+    fn default() -> Self {
+        Self {
+            on: false,
+            amount: 0.25,
+        }
+    }
+}
+
+impl ReverbSend {
+    /// Level of the input in its reverb; 0 when switched off.
+    fn level(self) -> f32 {
+        if self.on {
+            sanitize(self.amount, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// One strip of the input mixer: strip `i` is input `i` of the interface.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -88,6 +126,20 @@ pub struct MixerStrip {
     /// Track the strip goes to in "2 tracks" mode: 0 or 1.
     pub track: usize,
     pub mute: bool,
+    /// Effects of the input while it is a voice, before the fader, and its reverb, taken
+    /// after the fader and mute.
+    pub voice_effects: InputEffects,
+    pub voice_reverb: ReverbSend,
+    /// The same while it is an electric guitar: an input that changes instrument gets
+    /// back the settings it had with it.
+    pub guitar_effects: InputEffects,
+    pub guitar_reverb: ReverbSend,
+    /// And while it is a bass.
+    pub bass_effects: InputEffects,
+    pub bass_reverb: ReverbSend,
+    /// And while it is an acoustic guitar.
+    pub acoustic_effects: InputEffects,
+    pub acoustic_reverb: ReverbSend,
 }
 
 impl Default for MixerStrip {
@@ -97,18 +149,41 @@ impl Default for MixerStrip {
             pan: 0.0,
             track: 0,
             mute: false,
+            voice_effects: InputEffects::default(),
+            voice_reverb: ReverbSend::default(),
+            guitar_effects: InputEffects::default(),
+            guitar_reverb: ReverbSend::default(),
+            bass_effects: InputEffects::default(),
+            bass_reverb: ReverbSend::default(),
+            acoustic_effects: InputEffects::default(),
+            acoustic_reverb: ReverbSend::default(),
         }
     }
 }
 
+/// Six signals side by side: the two sent channels, what feeds the reverb of each one,
+/// and the echoes of the inputs in each one. Only "2 tracks" mode uses the second reverb:
+/// a track must not carry the tail of the other. In mono and stereo a single reverb
+/// serves both channels.
+type Bus = [f32; 6];
+
+/// Level of each input in the two sent channels and in their reverbs.
+pub type InputMix = [[f32; 4]; MIXER_STRIPS];
+
 /// Coefficients of each strip into the two sent channels: (left, right) in stereo,
 /// (track 1, track 2) in "2 tracks" mode. In mono only the first one is sent (both are
 /// equal, so the local monitor hears the mix centred). A muted strip is silent. Pan
-/// uses the server's balance law (centre = unity on both sides).
-pub fn mixer_coefficients(strips: &[MixerStrip], mode: InputMode) -> [[f32; 2]; MIXER_STRIPS] {
+/// uses the server's balance law (centre = unity on both sides). The reverb takes the
+/// strips that ask for it, each at its own level, after their fader and mute.
+/// `reverbs`: the one in use on each strip (none beyond the slice).
+pub fn mixer_coefficients(
+    strips: &[MixerStrip],
+    reverbs: &[ReverbSend],
+    mode: InputMode,
+) -> InputMix {
     let strips = &strips[..strips.len().min(MIXER_STRIPS)];
-    let mut out = [[0.0; 2]; MIXER_STRIPS];
-    for (c, s) in out.iter_mut().zip(strips) {
+    let mut out = [[0.0; 4]; MIXER_STRIPS];
+    for (i, (c, s)) in out.iter_mut().zip(strips).enumerate() {
         if s.mute {
             continue;
         }
@@ -117,7 +192,7 @@ pub fn mixer_coefficients(strips: &[MixerStrip], mode: InputMode) -> [[f32; 2]; 
         } else {
             1.0
         };
-        *c = match mode {
+        let [l, r] = match mode {
             InputMode::Mono => [g, g],
             InputMode::Stereo => {
                 let pan = if s.pan.is_finite() {
@@ -130,6 +205,31 @@ pub fn mixer_coefficients(strips: &[MixerStrip], mode: InputMode) -> [[f32; 2]; 
             InputMode::Split if s.track == 1 => [0.0, g],
             InputMode::Split => [g, 0.0],
         };
+        let send = g * reverbs.get(i).map_or(0.0, |r| r.level());
+        *c = match mode {
+            InputMode::Split if s.track == 1 => [l, r, 0.0, send],
+            _ => [l, r, send, 0.0],
+        };
+    }
+    out
+}
+
+/// Without the input mixer the inputs are sent as they are: this only says how much each
+/// one feeds the reverb. `sends`: tracks 1 and 2; mono and stereo are one source, the
+/// first.
+pub fn reverb_coefficients(sends: [ReverbSend; 2], mode: InputMode) -> InputMix {
+    let level = sends.map(ReverbSend::level);
+    let mut out = [[0.0; 4]; MIXER_STRIPS];
+    match mode {
+        InputMode::Mono => out[0][2] = level[0],
+        InputMode::Stereo => {
+            out[0][2] = 0.5 * level[0];
+            out[1][2] = 0.5 * level[0];
+        }
+        InputMode::Split => {
+            out[0][2] = level[0];
+            out[1][3] = level[1];
+        }
     }
     out
 }
@@ -150,7 +250,7 @@ pub struct AudioOptions {
     pub input_mode: InputMode,
     /// Input channels (0-based) of the input mixer's strips, at most [`MIXER_STRIPS`]
     /// (more are ignored). Empty: no mixer, `input_channel`(s) are sent as is. The
-    /// strips' levels are live settings ([`AudioControls::set_mixer`]).
+    /// strips' levels are live settings ([`AudioControls::set_input_mix`]).
     pub mixer: Vec<usize>,
     /// Requested device buffer in frames (`None` = driver default).
     pub buffer_frames: Option<u32>,
@@ -199,6 +299,25 @@ impl StreamInfo {
     }
 }
 
+/// A cabinet response on its way to the input callback, which copies it when `version`
+/// changes. It only ever tries the lock, and never frees anything.
+#[derive(Debug, Default)]
+struct CabinetSlot {
+    version: AtomicU32,
+    /// At 48 kHz; empty: the built-in speaker.
+    ir: Mutex<Vec<f32>>,
+}
+
+/// A captured amp on its way to the input callback, which takes `next` when `version`
+/// changes and leaves the one it played there: only the UI thread frees it.
+#[derive(Debug, Default)]
+struct AmpSlot {
+    version: AtomicU32,
+    next: Mutex<Option<Box<LoadedAmp>>>,
+    /// What `next` was built from, to build it again for another audio stream.
+    file: Mutex<Option<Arc<AmpFile>>>,
+}
+
 /// Lock-free settings and meters shared between the audio callbacks and the UI.
 #[derive(Debug)]
 pub struct AudioControls {
@@ -213,10 +332,21 @@ pub struct AudioControls {
     input_peak: AtomicU32,
     input_peak_2: AtomicU32,
     output_peak: AtomicU32,
-    /// Input mixer: coefficients of each strip ([`mixer_coefficients`]), and its input
-    /// level (before the fader).
-    mixer_mix: [[AtomicU32; 2]; MIXER_STRIPS],
+    /// The local monitor plays the reverb and the echoes alone, on top of the interface's
+    /// own direct monitoring of the voice.
+    monitor_reverb_only: AtomicBool,
+    /// Coefficients of each input ([`mixer_coefficients`], [`reverb_coefficients`]), and
+    /// the input level of each strip of the mixer (before the fader).
+    input_mix: [[AtomicU32; 4]; MIXER_STRIPS],
     mixer_peak: [AtomicU32; MIXER_STRIPS],
+    /// Effects of each input ([`InputEffects::to_params`]).
+    input_effects: [[AtomicU32; InputEffects::PARAMS]; MIXER_STRIPS],
+    /// Guitar cabinet response of each input.
+    cabinets: [CabinetSlot; MIXER_STRIPS],
+    /// Captured amp of each input.
+    amps: [AmpSlot; MIXER_STRIPS],
+    /// Rate of the input device; 0: not opened yet.
+    input_rate: AtomicU32,
     /// Input being tuned + 1; 0 = tuner closed.
     tuned_input: AtomicU32,
     /// Samples per callback actually delivered by the driver (may differ from the request).
@@ -242,8 +372,16 @@ impl AudioControls {
             input_peak: AtomicU32::new(0),
             input_peak_2: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
-            mixer_mix: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
+            monitor_reverb_only: AtomicBool::new(false),
+            input_mix: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             mixer_peak: std::array::from_fn(|_| AtomicU32::new(0)),
+            input_effects: std::array::from_fn(|_| {
+                let off = InputEffects::default().to_params();
+                off.map(|v| AtomicU32::new(v.to_bits()))
+            }),
+            cabinets: Default::default(),
+            amps: Default::default(),
+            input_rate: AtomicU32::new(0),
             tuned_input: AtomicU32::new(0),
             input_block: AtomicU32::new(0),
             output_block: AtomicU32::new(0),
@@ -282,6 +420,16 @@ impl AudioControls {
         store_f32(&self.monitor_gain, sanitize(g, 2.0));
     }
 
+    /// The local monitor plays the reverb and the echoes without the voice.
+    pub fn set_monitor_reverb_only(&self, on: bool) {
+        self.monitor_reverb_only.store(on, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn monitor_reverb_only(&self) -> bool {
+        self.monitor_reverb_only.load(Ordering::Relaxed)
+    }
+
     /// Linear headphones level, clamped to 0..=2.
     pub fn set_output_gain(&self, g: f32) {
         store_f32(&self.output_gain, sanitize(g, 2.0));
@@ -307,17 +455,85 @@ impl AudioControls {
         f32::from_bits(self.output_peak.swap(0, Ordering::Relaxed))
     }
 
-    /// Input mixer levels, from [`mixer_coefficients`]; applied at the next callback.
-    pub fn set_mixer(&self, mix: &[[f32; 2]; MIXER_STRIPS]) {
-        for (a, m) in self.mixer_mix.iter().zip(mix) {
+    /// Input levels, from [`mixer_coefficients`] with the input mixer, else from
+    /// [`reverb_coefficients`]; applied at the next callback.
+    pub fn set_input_mix(&self, mix: &InputMix) {
+        for (a, m) in self.input_mix.iter().zip(mix) {
             for (a, &v) in a.iter().zip(m) {
                 store_f32(a, sanitize(v, MIXER_MAX_GAIN));
             }
         }
     }
 
-    fn mixer_mix(&self) -> [[f32; 2]; MIXER_STRIPS] {
-        std::array::from_fn(|i| self.mixer_mix[i].each_ref().map(load_f32))
+    fn input_mix(&self) -> InputMix {
+        std::array::from_fn(|i| self.input_mix[i].each_ref().map(load_f32))
+    }
+
+    /// Effects of each input: strips of the mixer, else the two channels sent. Applied
+    /// at the next callback, which clamps them.
+    pub fn set_input_effects(&self, effects: &[InputEffects; MIXER_STRIPS]) {
+        for (a, e) in self.input_effects.iter().zip(effects) {
+            for (a, v) in a.iter().zip(e.to_params()) {
+                store_f32(a, v);
+            }
+        }
+    }
+
+    /// Cabinet response of an input (`nmp_core::cabinet`), empty: the built-in speaker.
+    /// Same inputs as [`Self::set_input_effects`].
+    pub fn set_cabinet(&self, input: usize, ir: &[f32]) {
+        let Some(slot) = self.cabinets.get(input) else {
+            return;
+        };
+        if let Ok(mut taps) = slot.ir.lock() {
+            taps.clear();
+            taps.extend_from_slice(ir);
+        }
+        slot.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Captured amps of some inputs; none: the built-in amp. Same inputs as
+    /// [`Self::set_input_effects`]. Builds them: never call this from an audio callback.
+    pub fn set_amps(&self, amps: Vec<(usize, Option<Arc<AmpFile>>)>) {
+        // All built first: they then change together, and with the effects set just after.
+        let build = |file: &Option<Arc<AmpFile>>| file.as_ref().and_then(|f| f.build());
+        let built: Vec<_> = amps.iter().map(|(_, file)| build(file)).collect();
+        for ((input, file), next) in amps.into_iter().zip(built) {
+            let Some(slot) = self.amps.get(input) else {
+                continue;
+            };
+            if let Ok(mut kept) = slot.file.lock() {
+                *kept = file;
+            }
+            let old = slot.next.lock().map(|mut waiting| {
+                // Under the lock: the callback never takes an amp for the version before.
+                slot.version.fetch_add(1, Ordering::Release);
+                std::mem::replace(&mut *waiting, next)
+            });
+            // Only now: the callback must not find the lock taken while memory is freed.
+            drop(old);
+        }
+    }
+
+    /// The captured amps for a new audio stream at `rate`.
+    fn amp_players(&self, rate: u32) -> Box<[AmpPlayer]> {
+        let player = |slot: &AmpSlot| {
+            // Read first: a capture chosen meanwhile has a newer one, and is taken later.
+            let version = slot.version.load(Ordering::Acquire);
+            let file = slot.file.lock().map_or(None, |f| f.clone());
+            AmpPlayer::new(rate, file.and_then(|f| f.build()), version)
+        };
+        self.set_input_rate(rate);
+        self.amps.iter().map(player).collect()
+    }
+
+    pub fn set_input_rate(&self, rate: u32) {
+        self.input_rate.store(rate, Ordering::Relaxed);
+    }
+
+    /// Rate of the input device, once it was opened: a capture only plays at its own.
+    pub fn input_rate(&self) -> Option<u32> {
+        Some(self.input_rate.load(Ordering::Relaxed)).filter(|&r| r > 0)
     }
 
     /// Input level of mixer strip `strip` (before its fader) since the previous call
@@ -436,6 +652,19 @@ fn limit_mix(x: [f32; 2], meter: Option<&mut [f32; 2]>) -> [f32; 2] {
         peak[1] = peak[1].max(x[1].abs());
     }
     x.map(|s| soft_clip_from(s, MIXER_LIMIT_KNEE))
+}
+
+/// What is sent: the inputs, and the tail (reverb, echoes) if there is one. The sum may
+/// exceed full scale: it is then limited like a mix of inputs. Without a tail the inputs
+/// are sent bit-exact.
+#[inline]
+fn add_tail(x: [f32; 2], tail: [f32; 2], peak: &mut [f32; 2]) -> [f32; 2] {
+    if tail == [0.0; 2] {
+        peak[0] = peak[0].max(x[0].abs());
+        peak[1] = peak[1].max(x[1].abs());
+        return x;
+    }
+    limit_mix([x[0] + tail[0], x[1] + tail[1]], Some(peak))
 }
 
 /// Keeps the streams alive; dropping it stops audio.
@@ -648,6 +877,7 @@ pub fn start(
         Router::Pair {
             channel: opts.input_channel,
             channel_2: second,
+            mode: opts.input_mode,
         }
     } else {
         let mut sources = [0; MIXER_STRIPS];
@@ -719,10 +949,14 @@ pub fn start(
             frame_len: FRAME_SIZE * (1 + usize::from(two)),
             frame: Vec::with_capacity(2 * FRAME_SIZE),
             tone: Tone::default(),
+            reverb: InputReverb::new(opts.input_mode),
             monitor: monitor_tx,
         },
-        limit: matches!(router, Router::Mixer { .. }),
+        mixer: matches!(router, Router::Mixer { .. }),
         router,
+        effects: input_chains(in_rate),
+        cabinet_versions: [0; MIXER_STRIPS],
+        amps: controls.amp_players(in_rate),
         tuner: tuner_tx,
         channels: in_open,
         controls: controls.clone(),
@@ -925,22 +1159,15 @@ where
                 ts.callback.checked_duration_since(ts.capture),
                 &capture.controls.input_latency_us,
             );
-            let block = capture.begin_block();
+            let channels = capture.channels;
+            let frames = data.len() / channels;
             let mut peak = [0.0f32; 2];
             let mut strip_peak = [0.0f32; MIXER_STRIPS];
-            for frame in data.chunks(capture.channels) {
-                let read = |ch: usize| {
-                    frame
-                        .get(ch)
-                        .map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
-                };
-                if let Some(ch) = block.tuned_channel {
-                    // Raw input, before any gain. Ring full -> drop: the tuner is late.
-                    let _ = capture.tuner.push(read(ch));
-                }
-                let x = capture.router.route(read, &block.mix, &mut strip_peak);
-                capture.process(x, &block, &mut peak);
-            }
+            let read = |frame: usize, ch: usize| {
+                let v = data.get(frame * channels + ch).filter(|_| ch < channels);
+                v.map_or(0.0, |&v| <f32 as FromSample<T>>::from_sample_(v))
+            };
+            capture.process(frames, read, &mut strip_peak, &mut peak);
             publish_peak(&capture.controls.input_peak, peak[0]);
             publish_peak(&capture.controls.input_peak_2, peak[1]);
             if let Router::Mixer { len, .. } = capture.router {
@@ -948,11 +1175,8 @@ where
                     publish_peak(a, p);
                 }
             }
-            let frames = (data.len() / capture.channels) as u32;
-            capture
-                .controls
-                .input_block
-                .store(frames, Ordering::Relaxed);
+            let block = &capture.controls.input_block;
+            block.store(frames as u32, Ordering::Relaxed);
         },
         move |e| errors.report_stream_error("input", &e),
         None,
@@ -1015,19 +1239,83 @@ where
 struct BlockSettings {
     /// Left / right input gains (track 1 on both sides unless "2 tracks").
     gain: [f32; 2],
-    /// Input mixer coefficients (unused without the mixer).
-    mix: [[f32; 2]; MIXER_STRIPS],
+    /// Level of each input (without the mixer, only its reverb part is used).
+    mix: InputMix,
+    /// GAIN that each input gets later on, for its compressor.
+    effect_gain: [f32; MIXER_STRIPS],
+    /// Limit the sent channels above [`MIXER_LIMIT_KNEE`] (`limit_mix`): the input mixer
+    /// and the effects can exceed full scale, a plain input cannot.
+    limit: bool,
     /// Device channel to copy to the tuner.
     tuned_channel: Option<usize>,
     tone: bool,
     monitor: bool,
+    monitor_reverb_only: bool,
+}
+
+/// Inputs through their effects: each one's sound, and its echoes apart.
+trait Effects {
+    fn one(&mut self, input: usize, x: f32) -> (f32, f32);
+    /// The two sides of a stereo source, inputs 0 and 1.
+    fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2];
+}
+
+struct Chains<'a> {
+    chains: &'a mut [InputChain],
+    /// Captured amps, and the sample of their current block that is asked for.
+    amps: &'a [AmpPlayer],
+    at: usize,
+    gain: &'a [f32; MIXER_STRIPS],
+}
+
+impl Chains<'_> {
+    /// This input already went through the first half of its effects, with its captured amp.
+    #[inline]
+    fn captured(&self, input: usize) -> Option<&AmpPlayer> {
+        self.amps.get(input).filter(|a| a.ready())
+    }
+}
+
+impl Effects for Chains<'_> {
+    #[inline]
+    fn one(&mut self, input: usize, x: f32) -> (f32, f32) {
+        let Some((x, sound)) = self
+            .captured(input)
+            .map(|a| (a.fed[self.at], a.sound(self.at)))
+        else {
+            return self.chains[input].process(x, self.gain[input]);
+        };
+        self.chains[input].after_amp(x, sound)
+    }
+
+    #[inline]
+    fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2] {
+        let captured = self.captured(0).or(self.captured(1)).is_some();
+        let [left, right, ..] = &mut *self.chains else {
+            return x.map(|x| (x, 0.0));
+        };
+        if captured {
+            let [a, b, ..] = self.amps else {
+                return x.map(|x| (x, 0.0));
+            };
+            let fed = [a, b].map(|amp| amp.fed[self.at]);
+            let sound = [a, b].map(|amp| amp.sound(self.at));
+            return InputChain::after_amp_pair(left, right, fed, sound);
+        }
+        InputChain::process_pair(left, right, x, self.gain[0])
+    }
 }
 
 /// Where the two sent channels (L/R, or tracks 1/2) come from.
 enum Router {
     /// Two device channels as they are (equal in mono mode: the source lands on both
     /// sides).
-    Pair { channel: usize, channel_2: usize },
+    Pair {
+        channel: usize,
+        channel_2: usize,
+        /// One source on both sides (mono), the two sides of one, or two sources.
+        mode: InputMode,
+    },
     /// The input mixer: strip `i` reads device channel `sources[i]`, `i < len`.
     Mixer {
         sources: [usize; MIXER_STRIPS],
@@ -1036,6 +1324,27 @@ enum Router {
 }
 
 impl Router {
+    /// Device channel of each input, when each has its own effects. `None`: the two sides
+    /// of a stereo source.
+    fn separate(&self) -> Option<([usize; MIXER_STRIPS], usize)> {
+        match *self {
+            Self::Pair {
+                mode: InputMode::Stereo,
+                ..
+            } => None,
+            Self::Pair {
+                channel,
+                channel_2,
+                mode,
+            } => {
+                let mut sources = [channel; MIXER_STRIPS];
+                sources[1] = channel_2;
+                Some((sources, 1 + usize::from(mode == InputMode::Split)))
+            }
+            Self::Mixer { sources, len } => Some((sources, len)),
+        }
+    }
+
     /// Tuner open on `input` (mixer strip, or track without the mixer): silences it in
     /// the levels of this block and returns the device channel to listen to. The other
     /// mixer strips, or the other track (`split`), are still sent. A stereo pair is one
@@ -1045,15 +1354,17 @@ impl Router {
         input: usize,
         split: bool,
         gain: &mut [f32; 2],
-        mix: &mut [[f32; 2]; MIXER_STRIPS],
+        mix: &mut InputMix,
     ) -> Option<usize> {
         match self {
             Self::Mixer { sources, len } => {
                 let channel = *sources[..*len].get(input)?;
-                mix[input] = [0.0; 2];
+                mix[input] = [0.0; 4];
                 Some(channel)
             }
-            Self::Pair { channel, channel_2 } if split => {
+            Self::Pair {
+                channel, channel_2, ..
+            } if split => {
                 let channel = *[channel, channel_2].get(input)?;
                 gain[input] = 0.0;
                 Some(*channel)
@@ -1068,24 +1379,46 @@ impl Router {
         }
     }
 
-    /// The two sent channels of one device frame; `sample(ch)` reads device channel
-    /// `ch`. Mixer: `peaks` gets each strip's input level.
+    /// The [`Bus`] of one device frame; `sample(ch)` reads device channel `ch`,
+    /// `effects` returns an input through its effects, and its echoes. Mixer: `peaks`
+    /// gets each strip's input level.
     #[inline]
     fn route(
         &self,
         sample: impl Fn(usize) -> f32,
-        mix: &[[f32; 2]; MIXER_STRIPS],
+        mix: &InputMix,
+        mut effects: impl Effects,
         peaks: &mut [f32; MIXER_STRIPS],
-    ) -> [f32; 2] {
+    ) -> Bus {
         match self {
-            Self::Pair { channel, channel_2 } => [sample(*channel), sample(*channel_2)],
+            Self::Pair {
+                channel,
+                channel_2,
+                mode,
+            } => {
+                let left = sample(*channel);
+                let [(a, echo_a), (b, echo_b)] = match mode {
+                    // The effects of a single source are computed once.
+                    InputMode::Mono => [effects.one(0, left); 2],
+                    InputMode::Stereo => effects.pair([left, sample(*channel_2)]),
+                    InputMode::Split => [effects.one(0, left), effects.one(1, sample(*channel_2))],
+                };
+                let send = |i: usize| (a + echo_a) * mix[0][i] + (b + echo_b) * mix[1][i];
+                [a, b, send(2), send(3), echo_a, echo_b]
+            }
             Self::Mixer { sources, len } => {
-                let mut out = [0.0f32; 2];
-                for ((&ch, m), p) in sources[..*len].iter().zip(mix).zip(peaks.iter_mut()) {
+                let mut out = [0.0f32; 6];
+                let strips = sources[..*len].iter().zip(mix).zip(peaks.iter_mut());
+                for (i, ((&ch, m), p)) in strips.enumerate() {
                     let x = sample(ch);
                     *p = p.max(x.abs());
+                    let (x, echo) = effects.one(i, x);
                     out[0] += x * m[0];
                     out[1] += x * m[1];
+                    out[2] += (x + echo) * m[2];
+                    out[3] += (x + echo) * m[3];
+                    out[4] += echo * m[0];
+                    out[5] += echo * m[1];
                 }
                 out
             }
@@ -1093,22 +1426,34 @@ impl Router {
     }
 }
 
+/// The effects of every input, at the device's rate: allocated once, whether they are used
+/// or not, since they can be switched on while playing.
+fn input_chains(rate: u32) -> Box<[InputChain]> {
+    vec![InputChain::new(rate); MIXER_STRIPS].into_boxed_slice()
+}
+
 /// Input side state, owned by the input callback.
 struct Capture {
     /// `None` when the device already runs at 48 kHz.
-    resampler: Option<PushResampler<2>>,
+    resampler: Option<PushResampler<6>>,
     sink: CaptureSink,
     router: Router,
+    /// One per input ([`MIXER_STRIPS`]); idle ones cost nothing.
+    effects: Box<[InputChain]>,
+    /// Version of each cabinet response in `effects`.
+    cabinet_versions: [u32; MIXER_STRIPS],
+    /// Captured amp of each input.
+    amps: Box<[AmpPlayer]>,
     /// Copy of the tuned input, for the tuner's thread.
     tuner: rtrb::Producer<f32>,
-    /// Input mixer: limit the sent channels above [`MIXER_LIMIT_KNEE`] (`limit_mix`).
-    limit: bool,
+    /// The input mixer is used.
+    mixer: bool,
     channels: usize,
     controls: Arc<AudioControls>,
 }
 
 impl Capture {
-    fn begin_block(&self) -> BlockSettings {
+    fn begin_block(&mut self) -> BlockSettings {
         let g1 = load_f32(&self.controls.input_gain[0]);
         let g2 = if self.sink.split {
             load_f32(&self.controls.input_gain[1])
@@ -1116,7 +1461,44 @@ impl Capture {
             g1
         };
         let mut gain = [g1, g2];
-        let mut mix = self.controls.mixer_mix();
+        let mut mix = self.controls.input_mix();
+        for (chain, params) in self.effects.iter_mut().zip(&self.controls.input_effects) {
+            chain.set(&params.each_ref().map(load_f32));
+        }
+        let cabinets = self
+            .controls
+            .cabinets
+            .iter()
+            .zip(&mut self.cabinet_versions);
+        for (chain, (slot, seen)) in self.effects.iter_mut().zip(cabinets) {
+            let version = slot.version.load(Ordering::Acquire);
+            // The one that is heard fades out first, over the next blocks.
+            if version != *seen && chain.leave_cabinet() {
+                // Being written: at the next block.
+                if let Ok(ir) = slot.ir.try_lock() {
+                    chain.set_cabinet(&ir);
+                    *seen = version;
+                }
+            }
+        }
+        for (amp, slot) in self.amps.iter_mut().zip(&self.controls.amps) {
+            // Another one was chosen: this one fades out first, over the next blocks.
+            if slot.version.load(Ordering::Acquire) != amp.version && amp.leave() {
+                // Being written: at the next block.
+                if let Ok(mut next) = slot.next.try_lock() {
+                    amp.swap(&mut next, slot.version.load(Ordering::Acquire));
+                }
+            }
+        }
+        // An input that is only on the right, or on track 2, gets the second gain.
+        let effect_gain = std::array::from_fn(|i| {
+            let second = if self.mixer {
+                mix[i][0] == 0.0 && mix[i][1] > 0.0
+            } else {
+                i == 1
+            };
+            gain[usize::from(second)]
+        });
         let tuned_channel = self
             .controls
             .tuned_input()
@@ -1124,19 +1506,115 @@ impl Capture {
         BlockSettings {
             gain,
             mix,
+            effect_gain,
+            limit: self.mixer || self.effects.iter().any(InputChain::active),
             tuned_channel,
             tone: self.controls.test_tone.load(Ordering::Relaxed),
             monitor: load_f32(&self.controls.monitor_gain) > 0.0,
+            monitor_reverb_only: self.controls.monitor_reverb_only.load(Ordering::Relaxed),
         }
     }
 
-    /// Processes one device-rate input frame (L, R; equal for a mono source).
+    /// Processes the `frames` the device has just delivered; `sample(i, ch)` reads device
+    /// channel `ch` of frame `i`.
     #[inline]
-    fn process(&mut self, input: [f32; 2], block: &BlockSettings, peak: &mut [f32; 2]) {
-        let mut x = [input[0] * block.gain[0], input[1] * block.gain[1]];
-        if self.limit {
+    fn process(
+        &mut self,
+        frames: usize,
+        sample: impl Fn(usize, usize) -> f32,
+        strip_peak: &mut [f32; MIXER_STRIPS],
+        peak: &mut [f32; 2],
+    ) {
+        let block = self.begin_block();
+        for start in (0..frames).step_by(captured_amp::BLOCK) {
+            let len = (frames - start).min(captured_amp::BLOCK);
+            self.play_amps(len, |i, ch| sample(start + i, ch), &block);
+            for i in 0..len {
+                let read = |ch: usize| sample(start + i, ch);
+                if let Some(ch) = block.tuned_channel {
+                    // Raw input, before any gain. Ring full -> drop: the tuner is late.
+                    let _ = self.tuner.push(read(ch));
+                }
+                self.process_frame(i, read, &block, strip_peak, peak);
+            }
+        }
+    }
+
+    /// Captured amps of the inputs that have one, for the next `len` frames, and the
+    /// effects before them. They are all there already: nothing waits.
+    fn play_amps(
+        &mut self,
+        len: usize,
+        sample: impl Fn(usize, usize) -> f32,
+        block: &BlockSettings,
+    ) {
+        let mut any = false;
+        for (amp, chain) in self.amps.iter_mut().zip(&self.effects) {
+            any |= amp.prepare(chain.amp_on());
+        }
+        if !any {
+            return;
+        }
+        if let Some((sources, count)) = self.router.separate() {
+            let inputs = self.amps.iter_mut().zip(&mut self.effects);
+            for (input, (amp, chain)) in inputs.enumerate().take(count) {
+                if !amp.ready() {
+                    continue;
+                }
+                for (i, fed) in amp.fed[..len].iter_mut().enumerate() {
+                    *fed = chain.before_amp(sample(i, sources[input]), block.effect_gain[input]);
+                }
+                amp.play(len, chain.drive_amount());
+            }
+        } else if let (
+            Router::Pair {
+                channel, channel_2, ..
+            },
+            [left, right, ..],
+            [a, b, ..],
+        ) = (&self.router, &mut *self.effects, &mut *self.amps)
+        {
+            if !a.ready() && !b.ready() {
+                return;
+            }
+            for i in 0..len {
+                let x = [sample(i, *channel), sample(i, *channel_2)];
+                let gain = block.effect_gain[0];
+                [a.fed[i], b.fed[i]] = InputChain::before_amp_pair(left, right, x, gain);
+            }
+            for (amp, chain) in [(a, left), (b, right)] {
+                if amp.ready() {
+                    amp.play(len, chain.drive_amount());
+                }
+            }
+        }
+    }
+
+    /// Processes one device-rate input frame (L and R are equal for a mono source);
+    /// `sample(ch)` reads device channel `ch`. `at`: its place in the captured amps' block.
+    #[inline]
+    fn process_frame(
+        &mut self,
+        at: usize,
+        sample: impl Fn(usize) -> f32,
+        block: &BlockSettings,
+        strip_peak: &mut [f32; MIXER_STRIPS],
+        peak: &mut [f32; 2],
+    ) {
+        let effects = Chains {
+            chains: &mut self.effects,
+            amps: &self.amps,
+            at,
+            gain: &block.effect_gain,
+        };
+        let mut x = self.router.route(sample, &block.mix, effects, strip_peak);
+        for (i, x) in x.iter_mut().enumerate() {
+            *x *= block.gain[i % 2];
+        }
+        if block.limit {
             // The test tone replaces the input later on: only meter the real input.
-            x = limit_mix(x, (!block.tone).then_some(&mut *peak));
+            let sent = limit_mix([x[0], x[1]], (!block.tone).then_some(&mut *peak));
+            [x[0], x[1]] = sent;
         }
         match &mut self.resampler {
             None => self.sink.emit(x, block, peak),
@@ -1148,7 +1626,36 @@ impl Capture {
     }
 }
 
-/// 48 kHz side of the capture path: test tone, local monitor, framing, sending.
+/// Reverb of the inputs that ask for it, in the 48 kHz domain.
+struct InputReverb {
+    /// Of both sent channels, or of each track.
+    tracks: [Reverb; 2],
+    mode: InputMode,
+}
+
+impl InputReverb {
+    fn new(mode: InputMode) -> Self {
+        Self {
+            tracks: [Reverb::new(), Reverb::new()],
+            mode,
+        }
+    }
+
+    /// The tail to add to each sent channel; exactly 0 when no voice was heard lately.
+    /// `send` already has the level of each reverb: turning it down lets the tail of
+    /// what was sung before die away.
+    #[inline]
+    fn next(&mut self, send: [f32; 2]) -> [f32; 2] {
+        let [l, r] = self.tracks[0].process(send[0]);
+        match self.mode {
+            InputMode::Mono => [l; 2],
+            InputMode::Stereo => [l, r],
+            InputMode::Split => [l, self.tracks[1].process(send[1])[0]],
+        }
+    }
+}
+
+/// 48 kHz side of the capture path: test tone, tails, local monitor, framing, sending.
 struct CaptureSink {
     sender: AudioSender,
     /// Frames are interleaved L/R when true, mono (left) otherwise.
@@ -1159,28 +1666,37 @@ struct CaptureSink {
     frame_len: usize,
     frame: Vec<f32>,
     tone: Tone,
+    reverb: InputReverb,
     /// Interleaved L/R pairs.
     monitor: rtrb::Producer<f32>,
 }
 
 impl CaptureSink {
     #[inline]
-    fn emit(&mut self, s: [f32; 2], block: &BlockSettings, peak: &mut [f32; 2]) {
-        let [l, r] = if block.tone {
+    fn emit(&mut self, s: Bus, block: &BlockSettings, peak: &mut [f32; 2]) {
+        let (voice, send, echo) = if block.tone {
             // Scaled like the input it replaces, so GAIN and the soundcheck act on it.
             let t = self.tone.next();
-            [t * block.gain[0], t * block.gain[1]]
+            let tone = [t * block.gain[0], t * block.gain[1]];
+            (tone, [0.0; 2], [0.0; 2])
         } else {
-            s
+            ([s[0], s[1]], [s[2], s[3]], [s[4], s[5]])
         };
+        let reverb = self.reverb.next(send);
+        let tail = [reverb[0] + echo[0], reverb[1] + echo[1]];
+        let [l, r] = add_tail(voice, tail, peak);
         // Whole pairs only, so L/R never swap; ring full -> drop (output not consuming).
         if block.monitor && self.monitor.slots() >= 2 {
-            let [ml, mr] = if self.split { [l + r; 2] } else { [l, r] };
+            // The test tone has no tail: it would not be heard.
+            let [ml, mr] = if block.monitor_reverb_only && !block.tone {
+                tail
+            } else {
+                [l, r]
+            };
+            let [ml, mr] = if self.split { [ml + mr; 2] } else { [ml, mr] };
             let _ = self.monitor.push(ml);
             let _ = self.monitor.push(mr);
         }
-        peak[0] = peak[0].max(l.abs());
-        peak[1] = peak[1].max(r.abs());
         self.frame.push(l);
         if self.stereo {
             self.frame.push(r);
@@ -1383,6 +1899,7 @@ impl Tone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nmp_core::effects::{Delay, Eq, Source};
 
     #[test]
     fn buffer_follows_what_the_driver_accepts_now() {
@@ -1441,27 +1958,30 @@ mod tests {
     #[test]
     fn mixer_coefficients_follow_the_mode() {
         let strips = [strip(1.0, -1.0, 1), strip(0.5, 0.5, 0)];
-        let mono = mixer_coefficients(&strips, InputMode::Mono);
-        assert_eq!(mono[0], [1.0, 1.0]);
-        assert_eq!(mono[1], [0.5, 0.5]);
+        let reverbs = [];
+        let mono = mixer_coefficients(&strips, &reverbs, InputMode::Mono);
+        assert_eq!(mono[0], [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(mono[1], [0.5, 0.5, 0.0, 0.0]);
         // Balance law, like the server: centre = unity, hard left = left only.
-        let stereo = mixer_coefficients(&strips, InputMode::Stereo);
-        assert_eq!(stereo[0], [1.0, 0.0]);
-        assert_eq!(stereo[1], [0.25, 0.5]);
-        let split = mixer_coefficients(&strips, InputMode::Split);
-        assert_eq!(split[0], [0.0, 1.0]);
-        assert_eq!(split[1], [0.5, 0.0]);
+        let stereo = mixer_coefficients(&strips, &reverbs, InputMode::Stereo);
+        assert_eq!(stereo[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(stereo[1], [0.25, 0.5, 0.0, 0.0]);
+        let split = mixer_coefficients(&strips, &reverbs, InputMode::Split);
+        assert_eq!(split[0], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(split[1], [0.5, 0.0, 0.0, 0.0]);
         // Strips that do not exist stay silent.
-        assert!(mono[2..].iter().all(|c| *c == [0.0, 0.0]));
+        assert!(mono[2..].iter().all(|c| *c == [0.0; 4]));
     }
 
     #[test]
     fn mixer_mute_and_bad_values() {
         let mut strips = [strip(1.0, 0.0, 0); 3];
         strips[1].mute = true;
+        let mut reverbs = [ReverbSend::default(); 3];
+        reverbs[1].on = true;
         for mode in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
-            let c = mixer_coefficients(&strips, mode);
-            assert_eq!(c[1], [0.0, 0.0], "{mode:?}");
+            let c = mixer_coefficients(&strips, &reverbs, mode);
+            assert_eq!(c[1], [0.0; 4], "{mode:?}");
             assert!(c[0][0] > 0.0 && c[2][0] > 0.0, "{mode:?}");
         }
         let c = mixer_coefficients(
@@ -1470,14 +1990,15 @@ mod tests {
                 strip(99.0, 0.0, 0),
                 strip(-1.0, 0.0, 0),
             ],
+            &[],
             InputMode::Stereo,
         );
-        assert_eq!(c[0], [1.0, 1.0]);
-        assert_eq!(c[1], [MIXER_MAX_GAIN; 2]);
-        assert_eq!(c[2], [0.0; 2]);
+        assert_eq!(c[0], [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(c[1], [MIXER_MAX_GAIN, MIXER_MAX_GAIN, 0.0, 0.0]);
+        assert_eq!(c[2], [0.0; 4]);
         // More strips than the mixer has: the extra ones are ignored.
         assert_eq!(
-            mixer_coefficients(&[strip(1.0, 0.0, 0); 12], InputMode::Mono).len(),
+            mixer_coefficients(&[strip(1.0, 0.0, 0); 12], &[], InputMode::Mono).len(),
             MIXER_STRIPS
         );
     }
@@ -1505,23 +2026,136 @@ mod tests {
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
+            mode: InputMode::Split,
         };
         assert_eq!(
-            pair.route(sample, &[[0.0; 2]; MIXER_STRIPS], &mut peaks),
-            [0.8, -0.25]
+            pair.route(sample, &[[0.0; 4]; MIXER_STRIPS], dry, &mut peaks),
+            [0.8, -0.25, 0.0, 0.0, 0.0, 0.0]
         );
         assert_eq!(peaks, [0.0; MIXER_STRIPS]);
 
         let mut sources = [0; MIXER_STRIPS];
         sources[..3].copy_from_slice(&[1, 0, 3]);
         let mixer = Router::Mixer { sources, len: 3 };
-        let mut mix = [[0.0; 2]; MIXER_STRIPS];
-        mix[0] = [1.0, 0.0];
-        mix[1] = [0.5, 0.5];
-        mix[2] = [0.0, 0.0]; // muted: still metered
-        let out = mixer.route(sample, &mix, &mut peaks);
+        let mut mix = [[0.0; 4]; MIXER_STRIPS];
+        mix[0] = [1.0, 0.0, 0.0, 0.0];
+        mix[1] = [0.5, 0.5, 0.5, 0.0]; // the only one with reverb
+        mix[2] = [0.0; 4]; // muted: still metered
+        let out = mixer.route(sample, &mix, dry, &mut peaks);
         assert!((out[0] - 0.0).abs() < 1e-6 && (out[1] - 0.25).abs() < 1e-6);
+        assert_eq!(out[2..], [0.25, 0.0, 0.0, 0.0]);
         assert_eq!(&peaks[..4], &[0.25, 0.5, 0.8, 0.0]);
+
+        // Effects on the second strip only: after its meter, before its fader. Its echo
+        // goes where the strip goes, and to the reverb too.
+        let effects = |i, x: f32| if i == 1 { (2.0 * x, 0.1) } else { (x, 0.0) };
+        let out = mixer.route(sample, &mix, effects, &mut peaks);
+        for (got, want) in out.iter().zip([0.25, 0.5, 0.55, 0.0, 0.05, 0.05]) {
+            assert!((got - want).abs() < 1e-6, "{out:?}");
+        }
+        assert_eq!(peaks[1], 0.5);
+    }
+
+    impl<F: FnMut(usize, f32) -> (f32, f32)> Effects for F {
+        fn one(&mut self, input: usize, x: f32) -> (f32, f32) {
+            self(input, x)
+        }
+
+        fn pair(&mut self, x: [f32; 2]) -> [(f32, f32); 2] {
+            [self(0, x[0]), self(1, x[1])]
+        }
+    }
+
+    /// No effects.
+    fn dry(_: usize, x: f32) -> (f32, f32) {
+        (x, 0.0)
+    }
+
+    /// A stereo source goes through linked effects, two tracks each through their own.
+    #[test]
+    fn only_a_stereo_source_has_linked_effects() {
+        let balance = |mode| {
+            let mut settings = InputEffects::default();
+            settings.compressor.on = true;
+            let mut chains = input_chains(SAMPLE_RATE);
+            for chain in &mut chains {
+                chain.set(&settings.to_params());
+            }
+            let router = Router::Pair {
+                channel: 0,
+                channel_2: 1,
+                mode,
+            };
+            let mut bus = [0.0; 6];
+            for _ in 0..SAMPLE_RATE / 2 {
+                let effects = Chains {
+                    chains: &mut chains,
+                    amps: &[],
+                    at: 0,
+                    gain: &[1.0; MIXER_STRIPS],
+                };
+                let mix = [[0.0; 4]; MIXER_STRIPS];
+                bus = router.route(
+                    |ch| [0.8, 0.08][ch],
+                    &mix,
+                    effects,
+                    &mut [0.0; MIXER_STRIPS],
+                );
+            }
+            bus[1] / bus[0]
+        };
+        assert!((balance(InputMode::Stereo) - 0.1).abs() < 1e-5);
+        assert!(balance(InputMode::Split) > 0.15);
+    }
+
+    #[test]
+    fn the_test_tone_is_heard_in_the_local_monitor() {
+        for reverb_only in [false, true] {
+            let setup = |c: &AudioControls| {
+                c.set_test_tone(true);
+                c.set_monitor_reverb_only(reverb_only);
+            };
+            let (off, none) = (ReverbSend::default(), InputEffects::default());
+            let (_, heard) =
+                capture_run_with(setup, SAMPLE_RATE, false, off, none, &[], &[0.0; 2000]);
+            let peak = heard.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.05, "reverb only {reverb_only}: {peak}");
+        }
+    }
+
+    /// With direct monitoring on, the interface already plays the inputs: only what is
+    /// added to them is heard, whether another strip is muted or not.
+    #[test]
+    fn the_tails_alone_never_play_an_input_without_effects() {
+        for voice_muted in [false, true] {
+            let voice = MixerStrip {
+                mute: voice_muted,
+                ..MixerStrip::default()
+            };
+            let reverb = ReverbSend {
+                on: true,
+                amount: 1.0,
+            };
+            let strips = [voice, MixerStrip::default()];
+            let sends = [reverb, ReverbSend::default()];
+            let mix = mixer_coefficients(&strips, &sends, InputMode::Mono);
+            let router = Router::Mixer {
+                sources: [0, 1, 0, 0, 0, 0, 0, 0],
+                len: 2,
+            };
+            // The voice is silent, the keyboard of the second strip plays.
+            let mut chains = input_chains(SAMPLE_RATE);
+            let mut peaks = [0.0; MIXER_STRIPS];
+            let effects = Chains {
+                chains: &mut chains,
+                amps: &[],
+                at: 0,
+                gain: &[1.0; MIXER_STRIPS],
+            };
+            let bus = router.route(|ch| ch as f32 * 0.5, &mix, effects, &mut peaks);
+            assert_eq!(bus[0], 0.5, "sent to the band, muted: {voice_muted}");
+            assert_eq!(bus[2..], [0.0; 4], "tails, muted: {voice_muted}");
+        }
     }
 
     #[test]
@@ -1529,13 +2163,14 @@ mod tests {
         let pair = Router::Pair {
             channel: 3,
             channel_2: 1,
+            mode: InputMode::Split,
         };
         let run = |router: &Router, input, split| {
-            let (mut gain, mut mix) = ([0.5; 2], [[1.0; 2]; MIXER_STRIPS]);
+            let (mut gain, mut mix) = ([0.5; 2], [[1.0; 4]; MIXER_STRIPS]);
             let channel = router.tune(input, split, &mut gain, &mut mix);
             (channel, gain, mix)
         };
-        let full = [[1.0; 2]; MIXER_STRIPS];
+        let full = [[1.0; 4]; MIXER_STRIPS];
         // Mono or stereo: one source.
         assert_eq!(run(&pair, 0, false), (Some(3), [0.0; 2], full));
         assert_eq!(run(&pair, 1, false), (None, [0.5; 2], full));
@@ -1548,9 +2183,484 @@ mod tests {
         sources[..3].copy_from_slice(&[4, 5, 6]);
         let mixer = Router::Mixer { sources, len: 3 };
         let mut muted = full;
-        muted[1] = [0.0; 2];
+        muted[1] = [0.0; 4];
         assert_eq!(run(&mixer, 1, false), (Some(5), [0.5; 2], muted));
         assert_eq!(run(&mixer, 3, false), (None, [0.5; 2], full));
+    }
+
+    #[test]
+    fn only_the_voice_feeds_the_reverb() {
+        let send = |amount| ReverbSend { on: true, amount };
+        let off = ReverbSend::default();
+        let strips = [strip(0.5, -1.0, 1), strip(1.0, 0.0, 0)];
+        let reverbs = [send(0.5), off];
+        let sends = |mode| mixer_coefficients(&strips, &reverbs, mode).map(|c| [c[2], c[3]]);
+        for mode in [InputMode::Mono, InputMode::Stereo] {
+            // After the fader, whatever the pan.
+            assert_eq!(sends(mode)[..2], [[0.25, 0.0], [0.0; 2]], "{mode:?}");
+        }
+        assert_eq!(sends(InputMode::Split)[..2], [[0.0, 0.25], [0.0; 2]]);
+
+        // Without the mixer: voice on input 4, guitar on input 2.
+        let frame = [0.0f32, -0.25, 0.0, 0.8];
+        let pair = Router::Pair {
+            channel: 3,
+            channel_2: 1,
+            mode: InputMode::Split,
+        };
+        let route = |voice, mode| {
+            let mix = reverb_coefficients(voice, mode);
+            let bus = pair.route(|ch| frame[ch], &mix, dry, &mut [0.0; MIXER_STRIPS]);
+            assert_eq!(bus[4..], [0.0; 2], "no echo");
+            [bus[0], bus[1], bus[2], bus[3]]
+        };
+        let guitar_only = route([off, off], InputMode::Split);
+        assert_eq!(guitar_only, [0.8, -0.25, 0.0, 0.0]);
+        let voice = route([send(1.0), off], InputMode::Split);
+        assert_eq!(voice, [0.8, -0.25, 0.8, 0.0]);
+        let second = route([off, send(1.0)], InputMode::Split);
+        assert_eq!(second, [0.8, -0.25, 0.0, -0.25]);
+        // Each voice at its own level; bad values are clamped.
+        let both = route([send(0.5), send(9.0)], InputMode::Split);
+        assert_eq!(both, [0.8, -0.25, 0.4, -0.25]);
+        assert_eq!(send(f32::NAN).level(), 0.0);
+        // Mono and stereo: one source, whatever a leftover second instrument says.
+        assert_eq!(route([off, send(1.0)], InputMode::Mono)[2..], [0.0; 2]);
+        assert_eq!(route([send(1.0); 2], InputMode::Mono)[2..], [0.8, 0.0]);
+        let stereo = route([send(1.0), off], InputMode::Stereo);
+        assert!((stereo[2] - 0.275).abs() < 1e-6 && stereo[3] == 0.0);
+    }
+
+    #[test]
+    fn the_reverb_never_delays_nor_changes_the_voice() {
+        // No voice input, or the reverb turned down: sent bit-exact, even at full scale.
+        let mut peak = [0.0; 2];
+        assert_eq!(add_tail([1.0, -0.99], [0.0; 2], &mut peak), [1.0, -0.99]);
+        assert_eq!(peak, [1.0, 0.99]);
+        // Too hot with its tail: bent, and the meters show it.
+        let mut peak = [0.0; 2];
+        let y = add_tail([0.9, 0.1], [0.3, 0.1], &mut peak);
+        assert!(y[0] > MIXER_LIMIT_KNEE && y[0] <= 1.0, "{y:?}");
+        assert!((y[1] - 0.2).abs() < 1e-6 && peak[0] > 1.1);
+
+        // The voice comes out at the very sample it comes in; its tail follows.
+        let mut reverb = InputReverb::new(InputMode::Mono);
+        let sent: Vec<f32> = (0..SAMPLE_RATE / 2)
+            .map(|i| {
+                let x = if i == 1000 { 0.5 } else { 0.0 };
+                let tail = reverb.next([x, 0.0]);
+                add_tail([x; 2], tail, &mut [0.0; 2])[0]
+            })
+            .collect();
+        assert!(sent[..1000].iter().all(|&x| x == 0.0));
+        assert_eq!(sent[1000], 0.5);
+        assert!(sent[1001..].iter().any(|&x| x != 0.0));
+    }
+
+    /// Runs `input` (device samples) through the whole capture path in mono: packets sent
+    /// so far after each input sample, and what the local monitor gets.
+    fn capture_run(
+        rate: u32,
+        mixer: bool,
+        reverb: ReverbSend,
+        effects: InputEffects,
+        ir: &[f32],
+        input: &[f32],
+    ) -> (Vec<u64>, Vec<f32>) {
+        capture_run_with(|_| {}, rate, mixer, reverb, effects, ir, input)
+    }
+
+    fn capture_run_with(
+        setup: impl Fn(&AudioControls),
+        rate: u32,
+        mixer: bool,
+        reverb: ReverbSend,
+        effects: InputEffects,
+        ir: &[f32],
+        input: &[f32],
+    ) -> (Vec<u64>, Vec<f32>) {
+        let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
+        controls.set_input_mix(&if mixer {
+            mixer_coefficients(&[MixerStrip::default()], &[reverb], InputMode::Mono)
+        } else {
+            reverb_coefficients([reverb; 2], InputMode::Mono)
+        });
+        controls.set_input_effects(&[effects; MIXER_STRIPS]);
+        for input in 0..MIXER_STRIPS {
+            controls.set_cabinet(input, ir);
+        }
+        setup(&controls);
+        let mode = if mixer { None } else { Some(InputMode::Mono) };
+        let (mut capture, stats, mut heard, _peer) = capture_for_tests(controls, rate, mode);
+        let mut sent_after = Vec::new();
+        for &x in input {
+            capture.process(1, |_, _| x, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+            sent_after.push(stats.tx_packets.load(Ordering::Relaxed));
+        }
+        let heard = std::iter::from_fn(|| heard.pop().ok()).step_by(2);
+        (sent_after, heard.collect())
+    }
+
+    /// The capture path of a device that delivers channels 0 and 1, what it sent, and what
+    /// the local monitor gets. `mode`: `None` for the mixer, with one strip. The last one is
+    /// where the packets go: keep it until the end, or Linux and macOS refuse some of them.
+    fn capture_for_tests(
+        controls: Arc<AudioControls>,
+        rate: u32,
+        mode: Option<InputMode>,
+    ) -> (
+        Capture,
+        Arc<NetStats>,
+        rtrb::Consumer<f32>,
+        std::net::UdpSocket,
+    ) {
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        let stats = Arc::new(NetStats::default());
+        let (monitor, heard) = rtrb::RingBuffer::new(1 << 17);
+        let router = match mode {
+            None => Router::Mixer {
+                sources: [0; MIXER_STRIPS],
+                len: 1,
+            },
+            Some(mode) => Router::Pair {
+                channel: 0,
+                channel_2: usize::from(mode != InputMode::Mono),
+                mode,
+            },
+        };
+        let capture = Capture {
+            resampler: (rate != SAMPLE_RATE).then(|| PushResampler::new(rate, SAMPLE_RATE)),
+            sink: CaptureSink {
+                sender: AudioSender::for_tests(socket, stats.clone(), false),
+                stereo: false,
+                split: false,
+                frame_len: FRAME_SIZE,
+                frame: Vec::with_capacity(FRAME_SIZE),
+                tone: Tone::default(),
+                reverb: InputReverb::new(InputMode::Mono),
+                monitor,
+            },
+            router,
+            effects: input_chains(rate),
+            cabinet_versions: [0; MIXER_STRIPS],
+            amps: controls.amp_players(rate),
+            tuner: rtrb::RingBuffer::new(1).0,
+            mixer: mode.is_none(),
+            channels: 1,
+            controls,
+        };
+        (capture, stats, heard, peer)
+    }
+
+    fn with_amp() -> InputEffects {
+        let mut effects = InputEffects::default();
+        effects.drive.on = true;
+        effects
+    }
+
+    /// What the local monitor gets of `input` (left, right), delivered `frames` at a time.
+    fn heard_with_amp(mode: Option<InputMode>, input: &[[f32; 2]], frames: usize) -> Vec<f32> {
+        let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
+        if mode.is_none() {
+            let strips = [MixerStrip::default()];
+            let mix = mixer_coefficients(&strips, &[ReverbSend::default()], InputMode::Mono);
+            controls.set_input_mix(&mix);
+        }
+        controls.set_input_effects(&[with_amp(); MIXER_STRIPS]);
+        let amp = Arc::new(captured_amp::tests::standard());
+        controls.set_amps((0..2).map(|i| (i, Some(amp.clone()))).collect());
+        let (mut capture, _, mut heard, _peer) = capture_for_tests(controls, SAMPLE_RATE, mode);
+        for block in input.chunks(frames) {
+            let read = |i: usize, ch: usize| block[i][ch];
+            capture.process(block.len(), read, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+        }
+        std::iter::from_fn(|| heard.pop().ok()).collect()
+    }
+
+    /// The device's buffer size changes nothing, and nothing is heard late: a change of the
+    /// input cannot be heard before it, but is at that very sample.
+    #[test]
+    fn a_captured_amp_is_the_same_with_any_buffer_and_is_not_late() {
+        const CHANGE: usize = 1700;
+        let input: Vec<[f32; 2]> = (0..4000)
+            .map(|i| [0.3 * (i as f32 * 0.05).sin(), 0.2 * (i as f32 * 0.03).sin()])
+            .collect();
+        let mut other = input.clone();
+        other[CHANGE] = [0.9; 2];
+        for mode in [
+            None,
+            Some(InputMode::Mono),
+            Some(InputMode::Split),
+            Some(InputMode::Stereo),
+        ] {
+            let whole = heard_with_amp(mode, &input, 512);
+            assert_eq!(whole.len(), 2 * input.len());
+            assert!(whole.iter().any(|x| x.abs() > 0.01), "{mode:?}");
+            for frames in [1, 48, 100] {
+                let y = heard_with_amp(mode, &input, frames);
+                let off = (whole.iter().zip(&y)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(off < 1e-4, "{mode:?}, {frames} frames: {off}");
+            }
+            let changed = heard_with_amp(mode, &other, 512);
+            let first = (0..whole.len()).find(|&i| whole[i] != changed[i]);
+            assert_eq!(first.map(|i| i / 2), Some(CHANGE), "{mode:?}");
+        }
+    }
+
+    /// The callback neither allocates nor frees when amps come, change and go, whatever is
+    /// played meanwhile; and no click is heard.
+    #[test]
+    fn captured_amps_are_changed_without_memory_work_nor_clicks() {
+        let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
+        controls.set_input_effects(&[with_amp(); MIXER_STRIPS]);
+        let mode = Some(InputMode::Mono);
+        let (mut capture, _, mut heard, _peer) =
+            capture_for_tests(controls.clone(), SAMPLE_RATE, mode);
+        let standard = Arc::new(captured_amp::tests::standard());
+        let plain = Arc::new(captured_amp::tests::plain(SAMPLE_RATE));
+        let other_rate = Arc::new(captured_amp::tests::plain(44_100));
+        let mut at = 0;
+        let mut kinds = Vec::new();
+        // The sender made for tests allocates its buffers with the first packets.
+        capture.process(1280, |_, _| 0.0, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+        while heard.pop().is_ok() {}
+        for amp in [
+            None,
+            Some(&standard),
+            Some(&plain),
+            Some(&other_rate),
+            Some(&standard),
+            None,
+        ] {
+            controls.set_amps(vec![(0, amp.cloned())]);
+            let work = captured_amp::tests::memory_work(|| {
+                for _ in 0..75 {
+                    let read = |i: usize, _| 0.2 * ((at + i) as f32 * 0.02).sin();
+                    capture.process(128, read, &mut [0.0; MIXER_STRIPS], &mut [0.0; 2]);
+                    at += 128;
+                }
+            });
+            assert_eq!(work, 0, "allocations and frees");
+            kinds.push(capture.amps[0].ready());
+        }
+        // Not at its rate: the built-in amp, rather than a wrong sound.
+        assert_eq!(kinds, [false, true, true, false, true, false]);
+        let heard: Vec<f32> = std::iter::from_fn(|| heard.pop().ok()).step_by(2).collect();
+        let steps = |y: &[f32]| (y.windows(2)).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        let part = 75 * 128;
+        let usual = (0..6).map(|k| steps(&heard[k * part + part / 2..(k + 1) * part]));
+        let usual = usual.fold(0.0, f32::max);
+        for k in 1..6 {
+            let step = steps(&heard[k * part - 10..k * part + part / 2]);
+            assert!(step < 1.3 * usual, "change {k}: {step}, usually {usual}");
+        }
+    }
+
+    /// Every packet leaves after the same input sample with and without effects, and the
+    /// voice is at the same place in what is sent.
+    #[test]
+    fn no_effect_adds_latency_to_the_capture_path() {
+        const VOICE_AT: [usize; 3] = [0, 777, 5000];
+        let input: Vec<f32> = (0..10_000)
+            .map(|i| if VOICE_AT.contains(&i) { 0.5 } else { 0.0 })
+            .collect();
+        let peak = |v: &[f32]| {
+            let after = &v[4000..];
+            (0..after.len()).max_by(|&a, &b| after[a].abs().total_cmp(&after[b].abs()))
+        };
+        let (off, none) = (ReverbSend::default(), InputEffects::default());
+        let reverb = ReverbSend {
+            on: true,
+            amount: 1.0,
+        };
+        let mut all = none;
+        all.low_cut.on = true;
+        all.compressor.on = true;
+        all.eq = Eq {
+            on: true,
+            low_db: 6.0,
+            mid_db: -3.0,
+            high_db: 6.0,
+        };
+        let mut cases = [
+            (reverb, none),
+            (off, none),
+            (off, none),
+            (off, none),
+            (off, none),
+        ];
+        cases[1].1.low_cut.on = true;
+        cases[2].1.compressor.on = true;
+        cases[3].1.eq = all.eq;
+        cases[4].1.delay.on = true;
+        all.delay.on = true;
+        for (rate, mixer) in [(SAMPLE_RATE, false), (SAMPLE_RATE, true), (44_100, false)] {
+            let (packets, dry) = capture_run(rate, mixer, off, none, &[], &input);
+            assert!(packets.last() > Some(&100), "{rate} Hz: nothing sent");
+            for (i, &(reverb, effects)) in cases.iter().chain([&(reverb, all)]).enumerate() {
+                let case = format!("{rate} Hz, mixer {mixer}, case {i}");
+                let (packets_wet, wet) = capture_run(rate, mixer, reverb, effects, &[], &input);
+                assert_eq!(packets, packets_wet, "{case}: packets sent later");
+                assert_eq!(dry.len(), wet.len(), "{case}");
+                assert_eq!(peak(&dry), peak(&wet), "{case}: voice moved");
+                assert!(dry != wet || effects.delay.on, "{case}: nothing heard");
+                if i == 0 {
+                    // The reverb only adds: bit-exact until the first tail.
+                    assert_eq!(dry[..1000], wet[..1000], "{case}");
+                }
+            }
+        }
+    }
+
+    /// The drive and the cabinet change the shape of a sound, so its loudest sample tells
+    /// nothing: what must not move is the first sample sent that a pick has any effect on.
+    #[test]
+    fn no_guitar_effect_adds_latency_to_the_capture_path() {
+        // Silence around the pick: over another sound, the very start of its attack can be
+        // too small for the precision of the numbers it is added to.
+        let quiet = vec![0.0f32; 8_000];
+        let mut picked = quiet.clone();
+        picked[5000] += 0.5;
+        let ir: Vec<f32> = (0..1024)
+            .map(|i| (-(i as f32) / 40.0).exp() / 20.0)
+            .collect();
+        let off = ReverbSend::default();
+        let reverb = ReverbSend {
+            on: true,
+            amount: 0.5,
+        };
+        type Edit = fn(&mut InputEffects);
+        let effects: [(&str, Edit); 13] = [
+            ("gate", |e| e.gate.on = true),
+            ("gain", |e| e.boost.on = true),
+            ("drive", |e| e.drive.on = true),
+            ("cabinet", |e| e.cabinet.on = true),
+            ("eq", |e| {
+                e.eq.on = true;
+                e.eq.high_db = 6.0;
+            }),
+            ("chorus", |e| e.chorus.on = true),
+            ("delay", |e| e.delay.on = true),
+            ("octaver", |e| e.octave.on = true),
+            ("auto-wah", |e| e.wah.on = true),
+            ("bass drive", |e| {
+                e.source = Source::Bass;
+                e.drive.on = true;
+            }),
+            ("bass cabinet", |e| {
+                e.source = Source::Bass;
+                e.cabinet.on = true;
+            }),
+            ("bass", |e| {
+                e.source = Source::Bass;
+                e.gate.on = true;
+                e.octave.on = true;
+                e.wah.on = true;
+                e.compressor.on = true;
+                e.drive.on = true;
+                e.cabinet.on = true;
+                e.eq.on = true;
+            }),
+            ("all", |e| {
+                e.gate.on = true;
+                e.boost.on = true;
+                e.drive.on = true;
+                e.cabinet.on = true;
+                e.eq.on = true;
+                e.chorus.on = true;
+                e.delay.on = true;
+            }),
+        ];
+        for (rate, mixer) in [(SAMPLE_RATE, false), (SAMPLE_RATE, true), (44_100, false)] {
+            let run = |reverb, effects, ir: &[f32]| {
+                let (packets, without) = capture_run(rate, mixer, reverb, effects, ir, &quiet);
+                let (_, with) = capture_run(rate, mixer, reverb, effects, ir, &picked);
+                let first = without.iter().zip(&with).position(|(a, b)| a != b);
+                (packets, first)
+            };
+            let dry = run(off, InputEffects::default(), &[]);
+            assert!(dry.0.last() > Some(&100) && dry.1.is_some());
+            for (name, edit) in effects {
+                let mut effects = InputEffects::default();
+                edit(&mut effects);
+                let reverb = if name == "all" { reverb } else { off };
+                assert!(
+                    run(reverb, effects, &[]) == dry,
+                    "{rate} Hz, mixer {mixer}: {name}"
+                );
+                if effects.cabinet.on {
+                    let own = run(reverb, effects, &ir);
+                    assert!(own == dry, "{rate} Hz, mixer {mixer}: {name}, own cabinet");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn echoes_come_back_on_time_and_nothing_exceeds_full_scale() {
+        let mut effects = InputEffects::default();
+        effects.delay = Delay {
+            on: true,
+            time_ms: 50.0,
+            mix: 0.5,
+            ..effects.delay
+        };
+        let mut input = vec![0.0; 6000];
+        input[1000] = 0.5;
+        for mixer in [false, true] {
+            let (_, heard) = capture_run(
+                SAMPLE_RATE,
+                mixer,
+                ReverbSend::default(),
+                effects,
+                &[],
+                &input,
+            );
+            assert_eq!(heard[1000], 0.5, "the voice itself is untouched");
+            assert!((heard[1000 + 2400] - 0.25).abs() < 1e-3);
+        }
+        // Much too loud: bent below full scale, never cut hard.
+        effects.eq = Eq {
+            on: true,
+            low_db: 12.0,
+            ..Eq::default()
+        };
+        let loud: Vec<f32> = (0..9000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let (_, heard) = capture_run(
+            SAMPLE_RATE,
+            false,
+            ReverbSend::default(),
+            effects,
+            &[],
+            &loud,
+        );
+        assert!(heard.iter().all(|x| x.abs() <= 1.0));
+    }
+
+    #[test]
+    fn each_track_has_its_own_reverb() {
+        let run = |mode, send: [f32; 2]| {
+            let mut reverb = InputReverb::new(mode);
+            let mut energy = [0.0f32; 2];
+            for i in 0..SAMPLE_RATE / 2 {
+                let x = if i < 2000 { send } else { [0.0; 2] };
+                let tail = reverb.next(x);
+                energy[0] += tail[0] * tail[0];
+                energy[1] += tail[1] * tail[1];
+            }
+            energy
+        };
+        let first = run(InputMode::Split, [0.5, 0.0]);
+        assert!(first[0] > 0.0 && first[1] == 0.0, "{first:?}");
+        let second = run(InputMode::Split, [0.0, 0.5]);
+        assert!(second[0] == 0.0 && second[1] > 0.0, "{second:?}");
+        // Mono: both sides equal, only the left one is sent. Stereo: a wide tail.
+        let mono = run(InputMode::Mono, [0.5, 0.0]);
+        assert_eq!(mono[0], mono[1]);
+        let stereo = run(InputMode::Stereo, [0.5, 0.0]);
+        assert!(stereo[0] > 0.0 && stereo[1] > 0.0 && stereo[0] != stereo[1]);
     }
 
     #[test]
@@ -1566,13 +2676,13 @@ mod tests {
     #[test]
     fn mixer_levels_round_trip_through_the_controls() {
         let c = AudioControls::new([0.0; 2], 0.0, false);
-        let mut mix = [[0.0; 2]; MIXER_STRIPS];
-        mix[0] = [0.5, 1.0];
-        mix[7] = [f32::NAN, 9.0];
-        c.set_mixer(&mix);
-        let got = c.mixer_mix();
-        assert_eq!(got[0], [0.5, 1.0]);
-        assert_eq!(got[7], [0.0, MIXER_MAX_GAIN]);
+        let mut mix = [[0.0; 4]; MIXER_STRIPS];
+        mix[0] = [0.5, 1.0, 0.25, 0.0];
+        mix[7] = [f32::NAN, 9.0, 0.0, -1.0];
+        c.set_input_mix(&mix);
+        let got = c.input_mix();
+        assert_eq!(got[0], [0.5, 1.0, 0.25, 0.0]);
+        assert_eq!(got[7], [0.0, MIXER_MAX_GAIN, 0.0, 0.0]);
         publish_peak(&c.mixer_peak[2], 0.3);
         assert_eq!(c.take_mixer_peak(2), 0.3);
         assert_eq!(c.take_mixer_peak(2), 0.0);

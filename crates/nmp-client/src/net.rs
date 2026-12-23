@@ -369,6 +369,23 @@ impl AudioSender {
         })
     }
 
+    /// Sender without a session, to test what produces the frames.
+    #[cfg(test)]
+    pub fn for_tests(socket: UdpSocket, stats: Arc<NetStats>, stereo: bool) -> Self {
+        Self {
+            socket,
+            token: 0,
+            session_key: Default::default(),
+            seq: 0,
+            stereo,
+            encoder: LinkEncoder::new(FRAME_SIZE),
+            payload: Vec::new(),
+            packet: Vec::new(),
+            stats,
+            send_us: 0.0,
+        }
+    }
+
     /// Sends one frame (`FRAME_SIZE` samples, or `2 * FRAME_SIZE` interleaved in
     /// stereo) in the uplink mode requested by the server. Allocation-free.
     pub fn send_frame(&mut self, frame: &[f32]) {
