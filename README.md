@@ -623,7 +623,8 @@ Without a port, the server's default audio port 7400 is used.
 * **Windows: use ASIO.** WASAPI shared mode delivers audio in 10 ms blocks; with ASIO
   the requested buffer is honoured (measured on a Valeton GP-200: 0.55 ms jitter, no
   underruns, versus 3.8 ms and ~26 underruns/s with WASAPI). Some old ASIO drivers
-  are unstable (seen: Line 6 POD X3): use WASAPI with those.
+  are unstable (seen: Line 6 POD X3): use WASAPI with those. One that crashes while the
+  client looks for devices is left out, and the window still opens.
 * **Linux: PipeWire** is used automatically; for the lowest latency set a small
   quantum, e.g. `pw-metadata -n settings 0 clock.force-quantum 128`.
 * Run your interface at **48 kHz** if it can (otherwise the client converts, ~0.5 ms).
@@ -635,6 +636,9 @@ Without a port, the server's default audio port 7400 is used.
   list marks the others "not accepted now", and the Audio interface card says which
   size is used); to get yours back, set it in the driver's control panel or close the
   other application.
+* **Audio interface "was not found"**: switch it on and click **Connect** again. Your
+  choice and its channels are kept. To play without it, choose the **WASAPI** driver
+  (more latency).
 
 **Troubleshooting**: the client writes log files (with the driver opening steps) to
 `%LOCALAPPDATA%\EpicJam\logs` (Windows), `~/.local/state/epicjam/logs` (Linux) or

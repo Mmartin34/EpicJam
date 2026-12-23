@@ -49,6 +49,7 @@ use nmp_core::metronome::{ClickSchedule, LocalClick};
 use nmp_core::protocol::ClickInfo;
 use nmp_core::resample::{PullResampler, PushResampler};
 use nmp_core::reverb::Reverb;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -677,7 +678,7 @@ pub struct AudioStreams {
 }
 
 /// A device as shown to the user.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub name: String,
     /// Channel count of the device's default configuration.
@@ -712,6 +713,8 @@ impl DeviceInfo {
 pub struct DeviceList {
     pub inputs: Vec<DeviceInfo>,
     pub outputs: Vec<DeviceInfo>,
+    /// Why some devices may be missing: a driver that crashed or did not answer.
+    pub problem: Option<String>,
 }
 
 impl DeviceList {
@@ -724,6 +727,9 @@ impl DeviceList {
         s += "  Output devices:\n";
         for d in &self.outputs {
             s += &format!("    - {}  [{}]\n", d.name, d.config);
+        }
+        if let Some(problem) = &self.problem {
+            s += &format!("  {problem}\n");
         }
         s
     }
@@ -750,6 +756,20 @@ pub fn is_low_latency_host(host: &str) -> bool {
 /// The first low-latency host that is running and has devices, otherwise the platform
 /// default (WASAPI, ALSA, CoreAudio).
 pub fn preferred_host() -> String {
+    preferred_host_with(None)
+}
+
+/// [`preferred_host`], with the ASIO devices if they were just listed: loading every
+/// driver takes time.
+fn preferred_host_with(asio: Option<&DeviceList>) -> String {
+    let has_devices = |id: cpal::HostId| {
+        if is_single_driver_host(id.name()) {
+            let listed = asio.cloned().or_else(|| enumerate_devices(Some(ASIO)).ok());
+            return listed.is_some_and(|l| !l.inputs.is_empty() || !l.outputs.is_empty());
+        }
+        let devices = cpal::host_from_id(id).ok().and_then(|h| h.devices().ok());
+        devices.is_some_and(|mut d| d.next().is_some())
+    };
     let available = cpal::available_hosts();
     LOW_LATENCY_HOSTS
         .iter()
@@ -757,12 +777,7 @@ pub fn preferred_host() -> String {
             let id = available
                 .iter()
                 .find(|id| id.name().eq_ignore_ascii_case(want))?;
-            let host = cpal::host_from_id(*id).ok()?;
-            host.devices()
-                .ok()?
-                .next()
-                .is_some()
-                .then(|| id.name().to_owned())
+            has_devices(*id).then(|| id.name().to_owned())
         })
         .unwrap_or_else(|| cpal::default_host().id().name().to_owned())
 }
@@ -786,9 +801,118 @@ fn open_host(name: Option<&str>) -> Result<cpal::Host> {
     Ok(cpal::host_from_id(id)?)
 }
 
-/// Enumerates devices of a host (`None` = [`preferred_host`]); used by the GUI.
+/// Devices for the window, and the host "Auto" stands for.
+pub struct Listing {
+    pub preferred: String,
+    pub devices: DeviceList,
+}
+
+/// Lists the devices of `host` (`None` = the preferred one).
+pub fn list_for_window(host: Option<&str>) -> Result<Listing> {
+    let has_asio = host_names().iter().any(|h| is_single_driver_host(h));
+    let asio = has_asio.then(|| {
+        enumerate_devices(Some(ASIO)).unwrap_or_else(|e| DeviceList {
+            problem: Some(format!("No ASIO driver could be listed: {e:#}")),
+            ..DeviceList::default()
+        })
+    });
+    let preferred = preferred_host_with(asio.as_ref().or(Some(&DeviceList::default())));
+    let host = host.unwrap_or(&preferred);
+    let devices = match asio {
+        Some(list) if is_single_driver_host(host) => list,
+        // The driver left out is why another host is used.
+        Some(list) => DeviceList {
+            problem: list.problem,
+            ..enumerate_devices(Some(host))?
+        },
+        None => enumerate_devices(Some(host))?,
+    };
+    Ok(Listing { preferred, devices })
+}
+
+/// Loads each ASIO driver in turn, up to the one named `until`, and reports its input
+/// and output. A driver may crash: only for the process made for it (`asio_drivers`).
+#[cfg(windows)]
+pub fn walk_asio(
+    until: Option<&str>,
+    mut found: impl FnMut(Option<DeviceInfo>, Option<DeviceInfo>) -> Result<()>,
+) -> Result<()> {
+    for d in open_host(Some(ASIO))?.devices()? {
+        let name = d.to_string();
+        let input = d
+            .supports_input()
+            .then(|| DeviceInfo::of(name.clone(), d.default_input_config(), 1));
+        let output = d
+            .supports_output()
+            .then(|| DeviceInfo::of(name.clone(), d.default_output_config(), 2));
+        found(input, output)?;
+        if until == Some(name.as_str()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Before connecting with ASIO: tries the chosen driver in another process, and puts its
+/// full name in `opts`. An error says why it cannot be used. Nothing to do elsewhere.
+pub fn check_driver(opts: &mut AudioOptions) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let host = opts.host.get_or_insert_with(preferred_host);
+        if is_single_driver_host(host) {
+            let list = crate::asio_drivers::list(opts.input_device.as_deref())?;
+            opts.input_device = Some(pick_asio(&list, opts.input_device.as_deref())?);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = opts;
+    Ok(())
+}
+
+/// Input to open among the drivers that answered.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pick_asio(list: &DeviceList, wanted: Option<&str>) -> Result<String> {
+    let names = || list.inputs.iter().map(|d| &d.name);
+    let problem = list
+        .problem
+        .as_ref()
+        .map_or(String::new(), |p| format!(" {p}"));
+    let Some(wanted) = wanted else {
+        return names()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("no ASIO device was found.{problem}"));
+    };
+    if names().any(|n| n == wanted) {
+        // The walk stops at this driver: what failed is itself, when it was closed.
+        if !problem.is_empty() {
+            bail!("{wanted} cannot be used.{problem}");
+        }
+        return Ok(wanted.to_owned());
+    }
+    names()
+        .find(|n| n.contains(wanted))
+        .cloned()
+        .ok_or_else(|| anyhow!("{}{problem}", not_found(wanted)))
+}
+
+/// What to do when the chosen device is not there.
+pub fn not_found(device: &str) -> String {
+    format!(
+        "{device} was not found: switch it on (or plug it in) and try again, or choose \
+         another device."
+    )
+}
+
+/// Enumerates devices of a host (`None` = [`preferred_host`]). Those of ASIO in another
+/// process: see `asio_drivers`.
 pub fn enumerate_devices(host: Option<&str>) -> Result<DeviceList> {
-    let host = open_host(host)?;
+    let host = host.map_or_else(preferred_host, str::to_owned);
+    #[cfg(windows)]
+    if is_single_driver_host(&host) {
+        return crate::asio_drivers::list(None);
+    }
+    let host = open_host(Some(&host))?;
     let inputs = host
         .input_devices()?
         .map(|d| DeviceInfo::of(d.to_string(), d.default_input_config(), 1))
@@ -797,7 +921,11 @@ pub fn enumerate_devices(host: Option<&str>) -> Result<DeviceList> {
         .output_devices()?
         .map(|d| DeviceInfo::of(d.to_string(), d.default_output_config(), 2))
         .collect();
-    Ok(DeviceList { inputs, outputs })
+    Ok(DeviceList {
+        inputs,
+        outputs,
+        problem: None,
+    })
 }
 
 /// Every available host with its devices and default configuration. Opens each
@@ -997,6 +1125,14 @@ pub fn start(
 
 fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpal::Device> {
     let kind = if input { "input" } else { "output" };
+    if let (Some(name), true) = (name, is_single_driver_host(host.id().name())) {
+        // No further than the wanted driver: each one on the way is loaded, and the next
+        // ones may crash (`check_driver` tried this very walk).
+        return host
+            .devices()?
+            .find(|d| d.to_string() == name)
+            .ok_or_else(|| anyhow!(not_found(name)));
+    }
     let Some(name) = name else {
         return if input {
             host.default_input_device()

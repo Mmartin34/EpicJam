@@ -88,7 +88,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
-  (on-demand latency diagnosis on a helper thread), `launcher` (`epicjam://` links from the
+  (on-demand latency diagnosis on a helper thread), `asio_drivers` (Windows: lists the ASIO
+  drivers in a second copy of the executable, so that one that crashes does not take the
+  client down; never walk ASIO devices in the client itself), `launcher` (`epicjam://` links from the
   control room: handler registration, prefill server/user, never a password), `gui/layout`
   (user arrangement of the window's cards), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,

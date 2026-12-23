@@ -675,3 +675,74 @@ fn the_band_sees_the_instruments_chosen_on_the_strips() {
     let chosen = [Instrument::AcousticGuitar, Instrument::ElectricGuitar];
     assert_eq!(app.sent_instruments(), chosen);
 }
+
+fn listing(names: &[&str], problem: Option<&str>) -> crate::audio::Listing {
+    let device = |name: &&str| DeviceInfo {
+        name: (*name).into(),
+        channels: 2,
+        buffer_range: None,
+        config: String::new(),
+    };
+    crate::audio::Listing {
+        preferred: "ASIO".into(),
+        devices: crate::audio::DeviceList {
+            inputs: names.iter().map(device).collect(),
+            outputs: Vec::new(),
+            problem: problem.map(str::to_owned),
+        },
+    }
+}
+
+#[test]
+fn a_refresh_does_not_undo_a_change_of_host() {
+    // The second search succeeds, then fails.
+    for fails in [false, true] {
+        let mut app = app(View::Setup, 2, InputMode::Mono, false);
+        app.settings.input_device = Some("Interface".into());
+        let (_first, rx) = std::sync::mpsc::channel();
+        app.await_listing(rx, true);
+        let (second, rx) = std::sync::mpsc::channel();
+        app.await_listing(rx, false);
+        let result = if fails {
+            Err(anyhow::anyhow!("no such host"))
+        } else {
+            Ok(listing(&["Other"], None))
+        };
+        second.send(result).unwrap();
+        assert!(!app.poll_listing(), "nobody clicked on Connect");
+        assert_eq!(app.settings.input_device, None);
+
+        // Later searches keep the choice again.
+        let (_third, rx) = std::sync::mpsc::channel();
+        app.await_listing(rx, false);
+        assert!(!app.listing.as_ref().unwrap().host_changed);
+    }
+}
+
+#[test]
+fn a_switched_off_interface_keeps_its_settings() {
+    let mut app = app(View::Setup, 20, InputMode::Split, false);
+    app.settings.input_device = Some("Interface".into());
+    app.settings.input_channel = 6;
+    app.settings.input_channel_2 = 7;
+    app.set_devices(listing(&["Other"], Some("X crashed.")), false, |_| true);
+    // Drawn as it is: the channel fields bring their values into the device's range.
+    excess_height(&mut app, WINDOW);
+    assert_eq!(app.settings.input_device.as_deref(), Some("Interface"));
+    let s = &app.settings;
+    assert_eq!((s.input_channel, s.input_channel_2), (6, 7));
+    assert_eq!(s.input_mode, InputMode::Split);
+    let notice = app.device_notice().expect("the musician is told");
+    assert!(notice.contains("Interface was not found") && notice.contains("X crashed."));
+
+    // Back on: nothing to say anymore, even with a bad driver besides.
+    app.set_devices(listing(&["Interface"], Some("X crashed.")), false, |_| true);
+    assert_eq!(app.device_notice(), None);
+
+    // Another host, or a device that is no ASIO driver: forgotten, as before.
+    for (host_changed, asio) in [(true, true), (false, false)] {
+        app.settings.input_device = Some("Interface".into());
+        app.set_devices(listing(&["Other"], None), host_changed, |_| asio);
+        assert_eq!(app.settings.input_device, None);
+    }
+}
