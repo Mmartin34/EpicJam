@@ -17,6 +17,8 @@
 // client is double-clicked. CLI subcommands re-attach to the terminal (see `console`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod asio_drivers;
 mod audio;
 mod build_info;
 mod captured_amp;
@@ -198,6 +200,14 @@ struct ProbeArgs {
 }
 
 fn main() -> Result<()> {
+    // The copy that looks for the ASIO drivers: before the log file, which is the client's.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(asio_drivers::CHILD_ARG) {
+            return asio_drivers::child(args.next().as_deref());
+        }
+    }
     // A link opened from the browser comes alone: the window, without a console.
     let link = std::env::args()
         .nth(1)
@@ -314,14 +324,7 @@ fn start_session(args: RunArgs) -> Result<Session> {
     if args.mono_mix {
         flags |= FLAG_MONO_MIX;
     }
-    let conn = Connection::connect(
-        &args.server,
-        &args.credentials.user,
-        &args.credentials.password,
-        flags,
-        CONNECT_TIMEOUT,
-    )?;
-    let opts = audio::AudioOptions {
+    let mut opts = audio::AudioOptions {
         host: args.host,
         input_device: args.input_device,
         output_device: args.output_device,
@@ -331,6 +334,14 @@ fn start_session(args: RunArgs) -> Result<Session> {
         mixer: Vec::new(),
         buffer_frames: (args.buffer > 0).then_some(args.buffer),
     };
+    audio::check_driver(&mut opts)?;
+    let conn = Connection::connect(
+        &args.server,
+        &args.credentials.user,
+        &args.credentials.password,
+        flags,
+        CONNECT_TIMEOUT,
+    )?;
     let controls = Arc::new(audio::AudioControls::new(
         [args.input_gain_db, args.input_gain_db_2],
         args.local_monitor,

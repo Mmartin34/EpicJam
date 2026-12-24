@@ -323,6 +323,18 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   the last log line locates a crash inside a driver (a native exception is noted
   there too). Some old drivers (seen: Line 6 POD X3) crash in `ASIOCreateBuffers`:
   use WASAPI with those.
+* **Looking for the ASIO drivers** (`asio_drivers`): cpal finds them by loading each
+  installed one in turn, inside the process. A driver that crashed there (seen: Realtek
+  ASIO, an integer division by zero while the audio interface was switched off) took the
+  client down at each start. A second copy of the executable therefore makes that walk
+  and prints what it finds; a driver that crashes or stays silent for 10 s ends only the
+  copy, and is named from the library in its crash note. Before each connection the
+  copy tries the walk up to the chosen driver, then the client repeats exactly that one
+  and no more. Limits: cpal cannot skip a driver, so those after a crashing one (registry
+  order) are not reachable, and a driver that crashes while playing still ends the
+  client (audio through another process would add latency). Nothing of this runs while
+  playing. The window opens at once and gets the list from a helper thread; a chosen
+  ASIO interface that is switched off stays chosen, with its channels.
 * **ASIO buffer size**: many drivers report min == max == the size of their control
   panel, and cpal refuses any other size (`UnsupportedConfig`) before opening the
   streams. That setting can change under us (the panel, or another application using

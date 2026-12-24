@@ -14,8 +14,8 @@
 //! handshake runs on a helper thread so the window stays responsive.
 
 use crate::audio::{
-    self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMix, InputMode, MixerStrip,
-    ReverbSend, MIXER_STRIPS,
+    self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMix, InputMode, Listing,
+    MixerStrip, ReverbSend, MIXER_STRIPS,
 };
 use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::instrument_pictures as pictures;
@@ -304,6 +304,13 @@ enum Diagnosis {
     Failed(String),
 }
 
+/// Devices being listed on a helper thread: a driver may take seconds, or hang.
+struct PendingListing {
+    rx: Receiver<Result<Listing>>,
+    /// The musician chose another host: its devices have other names.
+    host_changed: bool,
+}
+
 /// Troubleshooting archive being written on a helper thread, or its outcome.
 enum ReportState {
     Writing(Receiver<Result<PathBuf>>),
@@ -320,6 +327,10 @@ pub struct ClientApp {
     hosts: Vec<String>,
     preferred_host: String,
     devices: DeviceList,
+    /// The devices are being looked for.
+    listing: Option<PendingListing>,
+    /// Connect was clicked before the chosen device was known to be there.
+    connect_when_listed: bool,
     controls: Arc<AudioControls>,
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
@@ -466,8 +477,7 @@ impl ClientApp {
         let mut app = Self::with_settings(settings, previous_crashed);
         app.invited = invited;
         app.hosts = audio::host_names();
-        app.preferred_host = audio::preferred_host();
-        app.refresh_devices();
+        app.refresh_devices(&cc.egui_ctx, false);
         app
     }
 
@@ -486,6 +496,8 @@ impl ClientApp {
             hosts: Vec::new(),
             preferred_host: String::new(),
             devices: DeviceList::default(),
+            listing: None,
+            connect_when_listed: false,
             controls,
             test_tone: false,
             view: View::Setup,
@@ -632,23 +644,128 @@ impl ClientApp {
             .unwrap_or_else(|| self.preferred_host.clone())
     }
 
-    fn refresh_devices(&mut self) {
-        match audio::enumerate_devices(Some(&self.effective_host())) {
-            Ok(list) => {
-                // Forget selections that do not exist on this host anymore.
-                let keep = |sel: &mut Option<String>, list: &[DeviceInfo]| {
-                    if sel
-                        .as_ref()
-                        .is_some_and(|n| !list.iter().any(|d| &d.name == n))
-                    {
-                        *sel = None;
-                    }
-                };
-                keep(&mut self.settings.input_device, &list.inputs);
-                keep(&mut self.settings.output_device, &list.outputs);
-                self.devices = list;
+    /// Looks for the audio devices; `poll_listing` gets them.
+    fn refresh_devices(&mut self, ctx: &egui::Context, host_changed: bool) {
+        let (tx, rx) = mpsc::channel();
+        let host = self.settings.host.clone();
+        let ctx = ctx.clone();
+        let list = move || {
+            let _ = tx.send(audio::list_for_window(host.as_deref()));
+            ctx.request_repaint();
+        };
+        self.await_listing(rx, host_changed);
+        // Only the ASIO drivers of Windows can take long, or hang.
+        if cfg!(windows) {
+            std::thread::spawn(list);
+        } else {
+            list();
+            self.poll_listing();
+        }
+    }
+
+    /// Waits for this list instead of the one that may be under way, whose change of host
+    /// still counts: the selections are those of the host before it.
+    fn await_listing(&mut self, rx: Receiver<Result<Listing>>, host_changed: bool) {
+        let pending = self.listing.as_ref().is_some_and(|l| l.host_changed);
+        self.listing = Some(PendingListing {
+            rx,
+            host_changed: host_changed || pending,
+        });
+    }
+
+    /// Takes the listed devices. Returns true if a click on Connect waited for them.
+    fn poll_listing(&mut self) -> bool {
+        let Some(pending) = &self.listing else {
+            return false;
+        };
+        let result = match pending.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(anyhow!("search aborted")),
+        };
+        let host_changed = pending.host_changed;
+        self.listing = None;
+        let connect = std::mem::take(&mut self.connect_when_listed);
+        match result {
+            Ok(listing) => self.set_devices(listing, host_changed, is_asio_driver),
+            Err(e) => {
+                if host_changed {
+                    // Names of the host before: they mean nothing on this one.
+                    self.settings.input_device = None;
+                    self.settings.output_device = None;
+                    self.devices = DeviceList::default();
+                }
+                self.error = Some(format!("Cannot list audio devices: {e:#}"));
+                return false;
             }
-            Err(e) => self.error = Some(format!("Cannot list audio devices: {e}")),
+        }
+        connect
+    }
+
+    fn set_devices(
+        &mut self,
+        listing: Listing,
+        host_changed: bool,
+        is_asio_driver: impl Fn(&str) -> bool,
+    ) {
+        self.preferred_host = listing.preferred;
+        // Forget selections that do not exist on this host anymore, except an audio
+        // interface that is only switched off: it is still the musician's choice.
+        let keep = |sel: &mut Option<String>, list: &[DeviceInfo]| {
+            let gone = sel.as_ref().is_some_and(|n| {
+                !list.iter().any(|d| &d.name == n) && (host_changed || !is_asio_driver(n))
+            });
+            if gone {
+                *sel = None;
+            }
+        };
+        keep(&mut self.settings.input_device, &listing.devices.inputs);
+        keep(&mut self.settings.output_device, &listing.devices.outputs);
+        self.devices = listing.devices;
+    }
+
+    /// The chosen input, when it is not among the devices found.
+    fn missing_input(&self) -> Option<&str> {
+        let name = self.settings.input_device.as_deref()?;
+        let found = self.devices.inputs.iter().any(|d| d.name == name);
+        (!found && self.listing.is_none()).then_some(name)
+    }
+
+    /// Why the audio interface is not there, and what to do.
+    fn device_notice(&self) -> Option<String> {
+        if !matches!(self.state, State::Idle) || self.listing.is_some() {
+            return None;
+        }
+        let asio = audio::is_single_driver_host(&self.effective_host());
+        let problem = self.devices.problem.as_deref();
+        let mut text = match self.missing_input() {
+            Some(name) => audio::not_found(name),
+            // A driver left out matters only if nothing better is used.
+            None if !asio && self.settings.host.is_none() => String::new(),
+            None => return None,
+        };
+        if let Some(problem) = problem {
+            text = format!("{text} {problem}").trim().to_owned();
+        }
+        if text.is_empty() {
+            return None;
+        }
+        if !asio && cfg!(windows) {
+            text += " This computer's own sound works too (WASAPI), with more latency.";
+        }
+        Some(text)
+    }
+
+    /// Connect was clicked: at once, or after another look if the chosen device was not
+    /// there (it may have been switched on since).
+    fn connect_clicked(&mut self, ctx: &egui::Context) {
+        if self.listing.is_none() && self.missing_input().is_none() {
+            return self.connect(ctx);
+        }
+        self.error = None;
+        self.connect_when_listed = true;
+        if self.listing.is_none() {
+            self.refresh_devices(ctx, false);
         }
     }
 
@@ -670,14 +787,13 @@ impl ClientApp {
             flags |= FLAG_MONO_MIX;
         }
         let ctx = ctx.clone();
+        let mut audio = self.audio_options();
         std::thread::spawn(move || {
-            let _ = tx.send(Connection::connect(
-                &server,
-                &name,
-                &password,
-                flags,
-                CONNECT_TIMEOUT,
-            ));
+            // The driver first: nobody joins the band with an audio interface that is off.
+            let result = audio::check_driver(&mut audio).and_then(|()| {
+                Connection::connect(&server, &name, &password, flags, CONNECT_TIMEOUT)
+            });
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
         self.state = State::Connecting(rx);
@@ -752,9 +868,17 @@ impl ClientApp {
         }
     }
 
-    /// Input channels of the selected device (2 when unknown).
+    /// Input channels of the selected device. Unknown while it is looked for or switched
+    /// off: enough for the saved channels, which must still be there when it is back.
     fn input_channels(&self) -> usize {
-        self.selected_input().map_or(2, |d| d.channels.max(1)) as usize
+        if let Some(device) = self.selected_input() {
+            return device.channels.max(1) as usize;
+        }
+        let s = &self.settings;
+        let strips = if s.mixer { MIXER_STRIPS } else { 0 };
+        (s.input_channel.max(s.input_channel_2) + 1)
+            .max(strips)
+            .max(2)
     }
 
     /// Strips of the input mixer: one per input, at most [`MIXER_STRIPS`]; 0 when the
@@ -917,9 +1041,14 @@ impl ClientApp {
                     .corner_radius(CornerRadius::same(10))
                     .min_size(size);
                 if ui.add(connect).clicked() && armed {
-                    self.connect(&ctx);
+                    self.connect_clicked(&ctx);
                 }
-                ("offline".to_owned(), DIM)
+                if self.listing.is_some() {
+                    ui.spinner();
+                    ("looking for audio devices...".to_owned(), WARN)
+                } else {
+                    ("offline".to_owned(), DIM)
+                }
             }
             State::Connecting(_) => {
                 if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() && armed {
@@ -959,6 +1088,8 @@ impl ClientApp {
     fn notices(&self, ui: &mut Ui) {
         if let Some(err) = &self.error {
             ui.label(RichText::new(err).color(BAD));
+        } else if let Some(notice) = self.device_notice() {
+            ui.label(RichText::new(notice).color(WARN));
         }
         if let Some(news) = self.soundcheck().filter(|n| !n.in_header) {
             for line in news.lines {
@@ -1295,7 +1426,8 @@ impl ClientApp {
                 });
         });
         if host_changed || refresh {
-            self.refresh_devices();
+            self.error = None;
+            self.refresh_devices(ui.ctx(), host_changed);
         }
         if let Some(info) = self.session().and_then(Session::stream_info) {
             ui.add_space(4.0);
@@ -2063,6 +2195,17 @@ impl SoundcheckNews {
     }
 }
 
+/// True for an installed ASIO driver, whether its device is there or not.
+fn is_asio_driver(name: &str) -> bool {
+    #[cfg(windows)]
+    return crate::asio_drivers::is_installed(name);
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// No mix packet for a while: server gone, kicked, network down.
 fn link_lost(s: &SessionStatus) -> bool {
     s.since_last_rx.is_none_or(|d| d > LINK_LOST_AFTER)
@@ -2070,6 +2213,12 @@ fn link_lost(s: &SessionStatus) -> bool {
 
 impl eframe::App for ClientApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.poll_listing() {
+            match self.missing_input().map(audio::not_found) {
+                Some(why) => self.error = Some(why),
+                None => self.connect(ui.ctx()),
+            }
+        }
         self.poll_connection();
         self.poll_diagnosis();
         self.poll_report();

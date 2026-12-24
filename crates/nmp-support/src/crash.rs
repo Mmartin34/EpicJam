@@ -26,6 +26,18 @@ pub fn install() {
     platform::install();
 }
 
+/// Starts the line naming the library that crashed (Windows), after the crash note.
+pub const MODULE_NOTE: &str = "*** in ";
+
+/// Same as [`install`], for a helper process: its crash note goes to `output` (a pipe to
+/// the process that started it) instead of the log file.
+pub fn install_with_output(output: File) {
+    install();
+    set_log_file(&output);
+    // The handlers keep its raw handle for the life of the process.
+    std::mem::forget(output);
+}
+
 /// How many times a real-time thread exceeded its CPU budget (Linux SIGXCPU).
 pub fn rt_overruns() -> u64 {
     RT_OVERRUNS.load(Ordering::Relaxed)
@@ -169,7 +181,12 @@ mod platform {
             written: *mut u32,
             overlapped: *mut c_void,
         ) -> i32;
+        fn GetModuleHandleExA(flags: u32, address: *const c_void, module: *mut isize) -> i32;
+        fn GetModuleFileNameA(module: isize, name: *mut u8, size: u32) -> u32;
     }
+
+    /// The address is in the module looked for, whose reference count stays as it is.
+    const FROM_ADDRESS_UNCHANGED: u32 = 0x4 | 0x2;
 
     /// Let Windows Error Reporting handle the crash as usual.
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -190,15 +207,7 @@ mod platform {
         }
     }
 
-    /// No allocation: the heap may be what is broken.
-    unsafe extern "system" fn on_exception(info: *const ExceptionPointers) -> i32 {
-        let mut msg = *b"\n*** fatal native exception 0x00000000 at 0x0000000000000000 (audio driver or system library): process terminated\n";
-        // SAFETY: Windows passes valid exception pointers to the filter.
-        let record = unsafe { info.as_ref().and_then(|p| p.record.as_ref()) };
-        if let Some(r) = record {
-            hex(&mut msg[30..38], u64::from(r.code));
-            hex(&mut msg[44..60], r.address as u64);
-        }
+    fn write(msg: &[u8]) {
         let handle = LOG_HANDLE.load(Ordering::Relaxed);
         if handle != 0 {
             let mut written = 0u32;
@@ -212,6 +221,37 @@ mod platform {
                     std::ptr::null_mut(),
                 );
             }
+        }
+    }
+
+    /// Names the library at `address`: which audio driver crashed.
+    fn write_module(address: *const c_void) {
+        let mut module = 0isize;
+        let mut name = [0u8; 512];
+        // SAFETY: valid places for the results; an unknown address only fails.
+        let len = unsafe {
+            if GetModuleHandleExA(FROM_ADDRESS_UNCHANGED, address, &mut module) == 0 {
+                return;
+            }
+            GetModuleFileNameA(module, name.as_mut_ptr(), name.len() as u32)
+        };
+        write(super::MODULE_NOTE.as_bytes());
+        write(&name[..(len as usize).min(name.len())]);
+        write(b"\n");
+    }
+
+    /// No allocation: the heap may be what is broken.
+    unsafe extern "system" fn on_exception(info: *const ExceptionPointers) -> i32 {
+        let mut msg = *b"\n*** fatal native exception 0x00000000 at 0x0000000000000000 (audio driver or system library): process terminated\n";
+        // SAFETY: Windows passes valid exception pointers to the filter.
+        let record = unsafe { info.as_ref().and_then(|p| p.record.as_ref()) };
+        if let Some(r) = record {
+            hex(&mut msg[30..38], u64::from(r.code));
+            hex(&mut msg[44..60], r.address as u64);
+        }
+        write(&msg);
+        if let Some(r) = record {
+            write_module(r.address);
         }
         EXCEPTION_CONTINUE_SEARCH
     }
