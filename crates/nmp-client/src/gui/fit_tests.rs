@@ -3,8 +3,9 @@
 
 use super::layout::{Card, Zone};
 use super::widgets::EDGE;
-use super::{mixer_strip, ClientApp, Settings, State, View, MARGIN, MIN_WINDOW, WINDOW};
+use super::{mixer_strip, ClientApp, Settings, Start, State, View, MARGIN, MIN_WINDOW, WINDOW};
 use crate::audio::{DeviceInfo, InputMode, ReverbSend};
+use crate::practice::Practice;
 use eframe::egui::{self, vec2, Rect, Vec2};
 use nmp_core::effects::InputEffects;
 use std::cell::RefCell;
@@ -196,17 +197,26 @@ fn cards_side_by_side_line_up_in_every_mode() {
     }
 }
 
-#[test]
-fn a_double_click_on_connect_does_not_cancel_the_connection() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
-    let ctx = egui::Context::default();
-    super::apply_style(&ctx);
-    crate::instrument_pictures::install(&ctx);
-    let pos = egui::pos2(WINDOW.x - 60.0, 26.0);
-    let frame = |app: &mut ClientApp, time: f64, pressed: Option<bool>| {
-        let mut events = vec![egui::Event::PointerMoved(pos)];
+/// The window with a mouse, at given times.
+struct Mouse {
+    ctx: egui::Context,
+    pos: egui::Pos2,
+}
+
+impl Mouse {
+    /// `pos` counts from the top right corner.
+    fn new(from_right: f32) -> Self {
+        let ctx = egui::Context::default();
+        super::apply_style(&ctx);
+        crate::instrument_pictures::install(&ctx);
+        let pos = egui::pos2(WINDOW.x - from_right, 26.0);
+        Self { ctx, pos }
+    }
+
+    fn frame(&self, app: &mut ClientApp, time: f64, pressed: Option<bool>) {
+        let mut events = vec![egui::Event::PointerMoved(self.pos)];
         events.extend(pressed.map(|pressed| egui::Event::PointerButton {
-            pos,
+            pos: self.pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
@@ -217,24 +227,134 @@ fn a_double_click_on_connect_does_not_cancel_the_connection() {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let mut output = self.ctx.run_ui(input, |ui| {
             app.page(ui);
         });
         output.textures_delta.clear();
-    };
-    let click = |app: &mut ClientApp, time: f64| {
-        frame(app, time, Some(true));
-        frame(app, time + 0.05, Some(false));
-    };
-    frame(&mut app, 1.0, None);
+    }
+
+    fn click(&self, app: &mut ClientApp, time: f64) {
+        self.frame(app, time, Some(true));
+        self.frame(app, time + 0.05, Some(false));
+    }
+}
+
+/// Where the header's buttons are, from the right of the window.
+const CONNECT: f32 = 60.0;
+const PRACTICE: f32 = 172.0;
+
+#[test]
+fn a_double_click_on_connect_does_not_cancel_the_connection() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mouse = Mouse::new(CONNECT);
+    mouse.frame(&mut app, 1.0, None);
     // As the first click on Connect leaves it (no network in this test).
     let (_server, answer) = std::sync::mpsc::channel();
     app.state = State::Connecting(answer);
-    frame(&mut app, 1.1, None);
-    click(&mut app, 1.2);
+    mouse.frame(&mut app, 1.1, None);
+    mouse.click(&mut app, 1.2);
     assert!(matches!(app.state, State::Connecting(_)), "second click");
-    click(&mut app, 2.0);
+    mouse.click(&mut app, 2.0);
     assert!(matches!(app.state, State::Idle), "Cancel still works");
+}
+
+fn practicing(app: &ClientApp) -> State {
+    State::Practicing(Box::new(Practice::for_tests(app.controls.clone())))
+}
+
+/// A session and practice cannot share the sound card.
+#[test]
+fn connect_waits_for_the_end_of_practice() {
+    let (connect, practice) = (Mouse::new(CONNECT), Mouse::new(PRACTICE));
+    // The driver is looked for: a click is only noted, no sound card is opened here.
+    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    let (_devices, rx) = std::sync::mpsc::channel();
+    app.await_listing(rx, false);
+    for (mouse, asked) in [(&connect, Start::Session), (&practice, Start::Practice)] {
+        mouse.frame(&mut app, 1.0, None);
+        mouse.click(&mut app, 2.0);
+        assert_eq!(app.start_when_listed.take(), Some(asked));
+    }
+
+    app.state = practicing(&app);
+    connect.frame(&mut app, 3.0, None);
+    connect.click(&mut app, 4.0);
+    assert!(matches!(app.state, State::Practicing(_)));
+    assert_eq!(app.start_when_listed, None, "Connect does nothing");
+    practice.click(&mut app, 5.0);
+    assert!(matches!(app.state, State::Idle), "Stop practice");
+
+    // While connecting, the button of practice does nothing either.
+    let (_server, answer) = std::sync::mpsc::channel();
+    app.state = State::Connecting(answer);
+    practice.frame(&mut app, 6.0, None);
+    practice.click(&mut app, 7.0);
+    assert!(matches!(app.state, State::Connecting(_)));
+    assert_eq!(app.start_when_listed, None);
+}
+
+/// Practice is heard whatever the local monitor, whose settings come back after it.
+#[test]
+fn practice_has_its_own_volume() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.monitor_gain = 0.0;
+    app.settings.monitor_reverb_only = true;
+    let heard = |app: &mut ClientApp| {
+        app.update_meters();
+        (
+            app.controls.monitor_gain(),
+            app.controls.monitor_reverb_only(),
+        )
+    };
+    assert_eq!(heard(&mut app), (0.0, true));
+    app.state = practicing(&app);
+    assert_eq!(heard(&mut app), (0.5, false));
+    app.settings.practice_volume = 0.8;
+    assert_eq!(heard(&mut app), (0.8, false));
+    app.state = State::Idle;
+    assert_eq!(heard(&mut app), (0.0, true));
+}
+
+#[test]
+fn a_driver_error_ends_practice() {
+    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    app.state = practicing(&app);
+    app.poll_practice();
+    assert!(app.playing() && app.error.is_none());
+    app.controls.fail_for_tests("unplugged");
+    app.poll_practice();
+    assert!(matches!(app.state, State::Idle));
+    assert!(app.error.as_ref().is_some_and(|e| e.contains("unplugged")));
+
+    // The driver does not answer.
+    let (driver, rx) = std::sync::mpsc::channel();
+    app.state = State::StartingPractice(rx);
+    app.poll_practice();
+    assert!(app.practicing() && !app.playing());
+    driver.send(Err(anyhow::anyhow!("no driver"))).unwrap();
+    app.poll_practice();
+    assert!(matches!(app.state, State::Idle));
+    assert_eq!(app.error.as_deref(), Some("no driver"));
+}
+
+#[test]
+fn the_views_fit_in_practice() {
+    for view in [View::Setup, View::Mixer, View::Effects, View::Diagnostics] {
+        for key in ["voice", "electric-guitar", "bass"] {
+            let mut app = app(view, 8, InputMode::Split, true);
+            app.settings.strip_instruments.fill(key.into());
+            app.state = practicing(&app);
+            let case = format!("{view:?}, {key}");
+            if view == View::Diagnostics {
+                excess_height(&mut app, WINDOW);
+            } else {
+                assert_fits(&mut app, WINDOW, &case);
+            }
+            excess_height(&mut app, MIN_WINDOW);
+            let overflows = OVERFLOWS.take();
+            assert!(overflows.is_empty(), "{case}: {overflows:#?}");
+        }
+    }
 }
 
 #[test]
@@ -614,6 +734,8 @@ fn the_effects_fit_in_every_view() {
         {
             for (width, tails) in [(WINDOW.x, false), (WINDOW.x, true), (MIN_WINDOW.x, true)] {
                 let mut app = app(view, 8, mode, mixer);
+                // The texts shown with a band.
+                app.state = State::Connecting(std::sync::mpsc::channel().1);
                 app.settings.monitor_gain = 1.0;
                 app.settings.monitor_reverb_only = tails;
                 app.settings.instruments = [key.into(), key.into()];
@@ -709,7 +831,7 @@ fn a_refresh_does_not_undo_a_change_of_host() {
             Ok(listing(&["Other"], None))
         };
         second.send(result).unwrap();
-        assert!(!app.poll_listing(), "nobody clicked on Connect");
+        assert_eq!(app.poll_listing(), None, "nobody clicked on Connect");
         assert_eq!(app.settings.input_device, None);
 
         // Later searches keep the choice again.

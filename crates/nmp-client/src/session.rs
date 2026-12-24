@@ -182,7 +182,7 @@ impl Session {
         let mut streams = audio::start(
             audio_opts,
             controls.clone(),
-            sender,
+            Some(sender),
             player,
             session.stats.clone(),
         )?;

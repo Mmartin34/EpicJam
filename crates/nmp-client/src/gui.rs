@@ -5,7 +5,8 @@
 //! Four views, so that nothing needs scrolling: **Setup** (session, audio interface,
 //! and what one sends and hears, see `levels`), **Mixer** (`mixer_view`: only while the
 //! input mixer is chosen in Setup), **Effects** (`effects`) and **Diagnostics**. The connection stays in the
-//! header and the link's health in the status bar, in every view. The cards of Setup and
+//! header and the link's health in the status bar, in every view; so does practice, without
+//! a server (`practice_view`). The cards of Setup and
 //! Diagnostics fold and move as the user likes (`layout`).
 //!
 //! The UI thread never touches audio samples: it writes live settings into
@@ -15,12 +16,13 @@
 
 use crate::audio::{
     self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMix, InputMode, Listing,
-    MixerStrip, ReverbSend, MIXER_STRIPS,
+    MixerStrip, ReverbSend, StreamInfo, MIXER_STRIPS,
 };
 use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::instrument_pictures as pictures;
 use crate::launcher::Invite;
 use crate::net::Connection;
+use crate::practice::Practice;
 use crate::session::{Session, SessionStatus};
 use anyhow::{anyhow, Result};
 use eframe::egui::{
@@ -59,6 +61,7 @@ mod levels;
 mod mixer_strip;
 mod mixer_view;
 mod online_amps;
+mod practice_view;
 mod sounds;
 mod tuner_head;
 mod tuner_panel;
@@ -109,11 +112,14 @@ const PAD: i8 = 12;
 const HEADER_H: f32 = 32.0;
 const STATUS_H: f32 = 28.0;
 /// Below these widths the tabs go under the logo, and the status bar is abridged.
-const MIN_HEADER_WIDTH: f32 = 690.0;
+const MIN_HEADER_WIDTH: f32 = 760.0;
 const MIN_STATUS_WIDTH: f32 = 640.0;
+/// The state of the connection is shown from this width, cut if it is longer.
+const MIN_PILL_WIDTH: f32 = 110.0;
 /// How long the results of a soundcheck stay in the header.
 const SOUNDCHECK_SHOWN: Duration = Duration::from_secs(60);
-/// Connect, Cancel and Disconnect share one place in the header: clicks are ignored this
+/// Connect, Cancel and Disconnect share one place in the header, Practice, Cancel and Stop
+/// practice the one next to it: clicks are ignored this
 /// long (seconds) after one replaced another, or the second click of a double-click
 /// would undo the first.
 const CONNECTION_BUTTON_GUARD: f64 = 0.5;
@@ -189,6 +195,8 @@ struct Settings {
     track_acoustic_effects: [InputEffects; 2],
     /// The local monitor plays the reverb and the echoes alone, while there are some.
     monitor_reverb_only: bool,
+    /// Level of what one hears of oneself in practice.
+    practice_volume: f32,
     /// Headphones level (linear).
     output_gain: f32,
     self_monitor: bool,
@@ -266,6 +274,8 @@ impl Default for Settings {
             track_acoustic_reverbs: Default::default(),
             track_acoustic_effects: Default::default(),
             monitor_reverb_only: false,
+            // Not full: the first click may be with speakers on.
+            practice_volume: 0.5,
             output_gain: 1.0,
             self_monitor: false,
             local_click: true,
@@ -292,6 +302,16 @@ enum State {
     Idle,
     Connecting(Receiver<Result<Connection>>),
     Connected(Box<Session>),
+    /// The sound card's driver is being tried.
+    StartingPractice(Receiver<Result<AudioOptions>>),
+    Practicing(Box<Practice>),
+}
+
+/// What a click asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Session,
+    Practice,
 }
 
 /// Latency diagnosis running on a helper thread, or its outcome.
@@ -329,8 +349,8 @@ pub struct ClientApp {
     devices: DeviceList,
     /// The devices are being looked for.
     listing: Option<PendingListing>,
-    /// Connect was clicked before the chosen device was known to be there.
-    connect_when_listed: bool,
+    /// Clicked before the chosen device was known to be there.
+    start_when_listed: Option<Start>,
     controls: Arc<AudioControls>,
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
@@ -362,7 +382,7 @@ pub struct ClientApp {
     /// When each strip's input last clipped.
     mixer_clips: [Option<Instant>; MIXER_STRIPS],
     diagnosis: Option<Diagnosis>,
-    /// The tuner window, while open (only while connected).
+    /// The tuner window, while open (only while connected or in practice).
     tuner: Option<OpenTuner>,
     /// Per-second dropouts and traffic of the current session.
     history: History,
@@ -497,7 +517,7 @@ impl ClientApp {
             preferred_host: String::new(),
             devices: DeviceList::default(),
             listing: None,
-            connect_when_listed: false,
+            start_when_listed: None,
             controls,
             test_tone: false,
             view: View::Setup,
@@ -603,11 +623,11 @@ impl ClientApp {
             ("settings.txt", format!("{:#?}\n", self.settings)),
             ("audio.txt", audio),
         ];
+        if let Some(info) = self.stream_info() {
+            sections.push(("streams.txt", format!("{info:#?}\n")));
+        }
         if let Some(session) = self.session() {
             let mut text = format!("{:#?}\n", session.status());
-            if let Some(info) = session.stream_info() {
-                text += &format!("\n{info:#?}\n");
-            }
             text += &format!(
                 "\ndropouts per second (last {} s, oldest first):\n{:?}\n",
                 SPAN_S,
@@ -673,19 +693,17 @@ impl ClientApp {
         });
     }
 
-    /// Takes the listed devices. Returns true if a click on Connect waited for them.
-    fn poll_listing(&mut self) -> bool {
-        let Some(pending) = &self.listing else {
-            return false;
-        };
+    /// Takes the listed devices. Returns what waited for them.
+    fn poll_listing(&mut self) -> Option<Start> {
+        let pending = self.listing.as_ref()?;
         let result = match pending.rx.try_recv() {
             Ok(r) => r,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(anyhow!("search aborted")),
         };
         let host_changed = pending.host_changed;
         self.listing = None;
-        let connect = std::mem::take(&mut self.connect_when_listed);
+        let start = self.start_when_listed.take();
         match result {
             Ok(listing) => self.set_devices(listing, host_changed, is_asio_driver),
             Err(e) => {
@@ -696,10 +714,10 @@ impl ClientApp {
                     self.devices = DeviceList::default();
                 }
                 self.error = Some(format!("Cannot list audio devices: {e:#}"));
-                return false;
+                return None;
             }
         }
-        connect
+        start
     }
 
     fn set_devices(
@@ -756,16 +774,23 @@ impl ClientApp {
         Some(text)
     }
 
-    /// Connect was clicked: at once, or after another look if the chosen device was not
-    /// there (it may have been switched on since).
-    fn connect_clicked(&mut self, ctx: &egui::Context) {
+    /// Connect or Practice was clicked: at once, or after another look if the chosen device
+    /// was not there (it may have been switched on since).
+    fn start_clicked(&mut self, ctx: &egui::Context, start: Start) {
         if self.listing.is_none() && self.missing_input().is_none() {
-            return self.connect(ctx);
+            return self.start(ctx, start);
         }
         self.error = None;
-        self.connect_when_listed = true;
+        self.start_when_listed = Some(start);
         if self.listing.is_none() {
             self.refresh_devices(ctx, false);
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, start: Start) {
+        match start {
+            Start::Session => self.connect(ctx),
+            Start::Practice => self.start_practice(ctx),
         }
     }
 
@@ -945,10 +970,7 @@ impl ClientApp {
         }
         // Mixer levels and effects are applied live: a few atomic stores per redraw.
         self.send_effects();
-        // Even without a reverb or echoes left to play: who chose that has direct monitoring
-        // on, and would hear their inputs twice.
-        self.controls
-            .set_monitor_reverb_only(self.settings.monitor_reverb_only);
+        self.apply_monitor();
         // What the band sees follows the strips and their tracks.
         if let Some(session) = self.session() {
             session.set_instruments(self.sent_instruments());
@@ -965,6 +987,25 @@ impl ClientApp {
             State::Connected(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// The sound card is open: with the band, or in practice.
+    fn playing(&self) -> bool {
+        matches!(self.state, State::Connected(_) | State::Practicing(_))
+    }
+
+    fn stream_info(&self) -> Option<&StreamInfo> {
+        match &self.state {
+            State::Connected(s) => s.stream_info(),
+            State::Practicing(p) => p.stream_info(),
+            _ => None,
+        }
+    }
+
+    /// Sample rates of the input and the output.
+    fn device_rates(&self) -> [u32; 2] {
+        self.stream_info()
+            .map_or([SAMPLE_RATE; 2], |i| [i.input_rate, i.output_rate])
     }
 
     // ---------- Header and status bar ----------
@@ -1022,7 +1063,8 @@ impl ClientApp {
             });
     }
 
-    /// Connect / Disconnect and who is connected where, from the right. A soundcheck
+    /// Connect / Disconnect, Practice, and who is connected where, from the right. Practice
+    /// and a session share the sound card: one waits for the end of the other. A soundcheck
     /// takes the place of the names: it must be seen while playing, and it moves
     /// nothing under the musician's mouse.
     fn connection(&mut self, ui: &mut Ui) {
@@ -1041,7 +1083,19 @@ impl ClientApp {
                     .corner_radius(CornerRadius::same(10))
                     .min_size(size);
                 if ui.add(connect).clicked() && armed {
-                    self.connect_clicked(&ctx);
+                    self.start_clicked(&ctx, Start::Session);
+                }
+                if ui
+                    .add(egui::Button::new("Practice").min_size(size))
+                    .on_hover_text(
+                        "Hear your inputs with their effects, without a server: only you \
+                         hear them. Put your headphones on first: a microphone near \
+                         speakers howls.",
+                    )
+                    .clicked()
+                    && armed
+                {
+                    self.start_clicked(&ctx, Start::Practice);
                 }
                 if self.listing.is_some() {
                     ui.spinner();
@@ -1066,13 +1120,45 @@ impl ClientApp {
                     self.state = State::Idle;
                 }
                 let s = &self.settings;
-                (format!("{} on {}", s.name.trim(), s.server.trim()), OK)
+                let text = format!("{} on {}", s.name.trim(), s.server.trim());
+                // Names and soundcheck news matter more than a button that waits.
+                let news = self.soundcheck().filter(|n| n.in_header);
+                let room = pill_width(ui, news.as_ref().map_or(&text, |n| &n.text));
+                if ui.available_width() >= size.x + room + 2.0 * ui.spacing().item_spacing.x {
+                    ui.add_enabled(false, egui::Button::new("Practice").min_size(size))
+                        .on_disabled_hover_text(practice_view::DISCONNECT_FIRST);
+                }
+                (text, OK)
+            }
+            State::StartingPractice(_) | State::Practicing(_) => {
+                ui.add_enabled(false, egui::Button::new("Connect").min_size(size))
+                    .on_disabled_hover_text(practice_view::STOP_PRACTICE_FIRST);
+                let starting = matches!(self.state, State::StartingPractice(_));
+                let stop = if starting {
+                    egui::Button::new("Cancel")
+                } else {
+                    egui::Button::new(RichText::new("Stop practice").strong().color(BG))
+                        .fill(WARN)
+                        .corner_radius(CornerRadius::same(10))
+                };
+                if ui.add(stop.min_size(size)).clicked() && armed {
+                    self.state = State::Idle;
+                }
+                if starting {
+                    ui.spinner();
+                    ("opening the sound card...".to_owned(), WARN)
+                } else {
+                    ("practice: only you".to_owned(), WARN)
+                }
             }
         };
         match self.soundcheck() {
             Some(news) if news.in_header => {
                 pill(ui, &news.text, news.color, news.color).on_hover_text(news.lines.join("\n"))
             }
+            // Two buttons leave no room for it next to the logo of a narrow window; they say
+            // enough.
+            _ if ui.available_width() < pill_width(ui, &text).min(MIN_PILL_WIDTH) => return,
             _ => pill(ui, &text, color, MUTED),
         };
     }
@@ -1100,14 +1186,24 @@ impl ClientApp {
 
     /// Health of the link in one line; a click opens the details.
     fn status_bar(&mut self, ui: &mut Ui) {
+        let practice = matches!(self.state, State::Practicing(_));
+        let fill = if practice {
+            STATUS_BAR.lerp_to_gamma(WARN, 0.12)
+        } else {
+            STATUS_BAR
+        };
         let frame = egui::Frame::new()
-            .fill(STATUS_BAR)
+            .fill(fill)
             .inner_margin(Margin::symmetric(14, 0));
         let bar = egui::Panel::bottom("status")
             .exact_size(STATUS_H)
             .resizable(false)
             .frame(frame)
             .show(ui, |ui| {
+                if practice {
+                    ui.horizontal_centered(|ui| self.practice_items(ui));
+                    return;
+                }
                 // The whole bar is one button.
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.horizontal_centered(|ui| match self.session().map(Session::status) {
@@ -1118,6 +1214,10 @@ impl ClientApp {
                     }
                 });
             });
+        if practice {
+            // It holds a slider.
+            return;
+        }
         if ui
             .interact(
                 bar.response.rect,
@@ -1190,6 +1290,8 @@ impl ClientApp {
             ui,
             if matches!(self.state, State::Idle) {
                 "Tips: wired Ethernet · headphones · ASIO driver · close other uploads"
+            } else if self.practicing() {
+                "Stop practice to connect or to change the audio interface."
             } else {
                 "Disconnect to change the session or the audio interface."
             },
@@ -1429,7 +1531,7 @@ impl ClientApp {
             self.error = None;
             self.refresh_devices(ui.ctx(), host_changed);
         }
-        if let Some(info) = self.session().and_then(Session::stream_info) {
+        if let Some(info) = self.stream_info() {
             ui.add_space(4.0);
             let rates = if info.input_rate == info.output_rate {
                 format!("{:.1} kHz", info.input_rate as f64 / 1000.0)
@@ -1548,10 +1650,7 @@ impl ClientApp {
 
     /// Rate, size (frames) and duration (ms) of the blocks the input driver delivers.
     fn device_block(&self) -> (u32, u32, f64) {
-        let rate = self
-            .session()
-            .and_then(Session::stream_info)
-            .map_or(SAMPLE_RATE, |i| i.input_rate);
+        let [rate, _] = self.device_rates();
         let (block, _) = self.controls.device_blocks();
         (rate, block, block as f64 * 1000.0 / rate as f64)
     }
@@ -2213,13 +2312,14 @@ fn link_lost(s: &SessionStatus) -> bool {
 
 impl eframe::App for ClientApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if self.poll_listing() {
+        if let Some(start) = self.poll_listing() {
             match self.missing_input().map(audio::not_found) {
                 Some(why) => self.error = Some(why),
-                None => self.connect(ui.ctx()),
+                None => self.start(ui.ctx(), start),
             }
         }
         self.poll_connection();
+        self.poll_practice();
         self.poll_diagnosis();
         self.poll_report();
         self.update_meters();
@@ -2374,6 +2474,14 @@ fn pill(ui: &mut Ui, text: &str, dot: Color32, color: Color32) -> egui::Response
             ui.painter().circle_filled(rect.center(), 4.0, dot);
         })
         .response
+}
+
+/// Width of a [`pill`] that shows `text` in full.
+fn pill_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, MUTED);
+    // Margins, border, dot and the space before it.
+    galley.size().x + 2.0 * 11.0 + 8.0 + 6.0
 }
 
 /// Pill-shaped on/off switch.
