@@ -1,0 +1,55 @@
+name: ARM64 server
+
+# Builds the native Linux server package for ARM64 (Raspberry Pi 4/5 and other aarch64
+# hosts). The releases ship x86_64 only, and a Pi only runs the server: run this
+# workflow manually (Actions > ARM64 server > Run workflow) on the tag to release, or
+# on a branch. The tarball is uploaded as an artifact and, on a tag whose release
+# exists, attached to it. Install it like the x86_64 package:
+#   tar xzf epicjam-server-*-linux-aarch64.tar.gz && sudo ./epicjam/install.sh
+# The build runs natively on an ARM runner (no emulation): the same Dockerfile stages
+# as the x86_64 package (static musl server + minimal static ffmpeg).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  arm64-server:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Version
+        id: v
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#v}"
+          elif [ -n "$(git describe --tags --abbrev=0 2>/dev/null)" ]; then
+            v="$(git describe --tags --abbrev=0 | sed 's/^v//')"
+          else
+            v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dev"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build and package
+        env:
+          ARCH: aarch64
+          EPICJAM_VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          # package-server.sh copies the clients of dist/clients into the package;
+          # there are none here (the panel works without them, and the x86_64 release
+          # carries the ones musicians download).
+          mkdir -p dist/clients
+          bash scripts/package-server.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-aarch64
+          path: dist/epicjam-server-*-linux-aarch64.tar.gz
+      - name: Attach to the release of the tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" dist/epicjam-server-*-linux-aarch64.tar.gz \
+            || echo "::warning::no release for ${GITHUB_REF_NAME} (yet?): the tarball is in the artifacts"

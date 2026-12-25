@@ -208,6 +208,7 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 | **Docker Compose** | `docker compose up -d --build` | Recommended. Hardened: non-root, read-only, no capabilities, `rtprio` limit for the audio thread. Data in the `epicjam-data` volume. |
 | **Docker + HTTPS proxy** | `EPICJAM_DOMAIN=jam.example.com docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d` | Adds Caddy with an automatic Let's Encrypt certificate. Best for internet exposure. |
 | **Native (systemd)** | release `.tar.gz` (or `./epicjam.sh package`), then `sudo ./epicjam/install.sh` on the server | Static binaries in `/opt/epicjam`, settings in `/etc/epicjam/epicjam.env`, data in `/var/lib/epicjam`, sandboxed unit with `LimitRTPRIO`. Any x86_64 distribution. |
+| **ARM64 (Raspberry Pi 4/5)** | run the *ARM64 server* workflow on the tag (Actions), then `sudo ./epicjam/install.sh` | The releases ship x86_64 only; the workflow builds the same package for aarch64 on an ARM runner and attaches it to the release. |
 | **From source** | `cargo run --release -p nmp-server -- --help` | Needs ffmpeg on the `PATH` for sequences and recording. |
 
 The Docker image is a multi-stage build: a static musl server, a **minimal static
