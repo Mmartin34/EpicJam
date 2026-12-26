@@ -51,7 +51,7 @@ use nmp_core::resample::{PullResampler, PushResampler};
 use nmp_core::reverb::Reverb;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Capacity of the software local-monitor ring (input -> output), in samples
 /// (interleaved L/R pairs).
@@ -762,6 +762,37 @@ pub fn host_names() -> Vec<String> {
 /// a per-stream quantum and real-time scheduling), JACK.
 const LOW_LATENCY_HOSTS: [&str; 3] = [ASIO, "PipeWire", "JACK"];
 
+/// Frames asked for by `PIPEWIRE_QUANTUM` at launch: see [`take_pipewire_quantum`].
+static SESSION_QUANTUM: OnceLock<u32> = OnceLock::new();
+
+/// Makes PipeWire follow the buffer chosen by the musician. `PIPEWIRE_QUANTUM`, which
+/// Ubuntu Studio sets for the whole session (1024 frames, 21 ms), takes precedence over
+/// the size a stream asks for: far too late to play together, and constant dropouts.
+/// Its size is kept for "Driver default", where the computer's setting is what is wanted.
+/// Returns the value found, to be logged.
+#[cfg(target_os = "linux")]
+pub fn take_pipewire_quantum() -> Option<std::ffi::OsString> {
+    let value = std::env::var_os("PIPEWIRE_QUANTUM")?;
+    std::env::remove_var("PIPEWIRE_QUANTUM");
+    if let Some(frames) = value.to_str().and_then(quantum_frames) {
+        let _ = SESSION_QUANTUM.set(frames);
+    }
+    Some(value)
+}
+
+/// Frames of a PipeWire quantum, written `frames/rate`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn quantum_frames(value: &str) -> Option<u32> {
+    let frames = value.split('/').next()?.trim().parse().ok()?;
+    (frames > 0).then_some(frames)
+}
+
+/// Buffer to ask for: the one chosen in the client, else (driver default) the size set
+/// for the PipeWire session.
+fn wanted_buffer(chosen: Option<u32>, host: &str, session: Option<u32>) -> Option<u32> {
+    chosen.or_else(|| session.filter(|_| host.eq_ignore_ascii_case("PipeWire")))
+}
+
 /// True for the hosts of [`LOW_LATENCY_HOSTS`] (latency diagnosis).
 pub fn is_low_latency_host(host: &str) -> bool {
     LOW_LATENCY_HOSTS
@@ -929,8 +960,7 @@ pub fn enumerate_devices(host: Option<&str>) -> Result<DeviceList> {
         return crate::asio_drivers::list(None);
     }
     let host = open_host(Some(&host))?;
-    let inputs = host
-        .input_devices()?
+    let inputs = capture_devices(&host)?
         .map(|d| DeviceInfo::of(d.to_string(), d.default_input_config(), 1))
         .collect();
     let outputs = host
@@ -1000,10 +1030,15 @@ pub fn start(
     let in_supported = input.default_input_config()?;
     let out_supported = output.default_output_config()?;
     let buffer_range = accepted_buffers(&[in_supported.buffer_size(), out_supported.buffer_size()]);
-    let buffer = fit_buffer(opts.buffer_frames, buffer_range);
-    if buffer != opts.buffer_frames {
+    let wanted = wanted_buffer(
+        opts.buffer_frames,
+        host_name,
+        SESSION_QUANTUM.get().copied(),
+    );
+    let buffer = fit_buffer(wanted, buffer_range);
+    if buffer != wanted {
         tracing::warn!(
-            wanted = ?opts.buffer_frames,
+            ?wanted,
             used = ?buffer,
             range = ?buffer_range,
             "buffer size not accepted by the driver right now"
@@ -1071,7 +1106,7 @@ pub fn start(
         output: output.to_string(),
         input_rate: in_rate,
         output_rate: out_rate,
-        buffer_wanted: opts.buffer_frames,
+        buffer_wanted: wanted,
         buffer_requested: buffer,
         buffer_range,
     };
@@ -1139,6 +1174,24 @@ pub fn start(
     })
 }
 
+/// Input devices of `host`, without the PipeWire outputs that cpal also offers as inputs.
+fn capture_devices(host: &cpal::Host) -> Result<impl Iterator<Item = cpal::Device>> {
+    let pipewire = host.id().name().eq_ignore_ascii_case("PipeWire");
+    Ok(host.input_devices()?.filter(move |d| {
+        d.description()
+            .map_or(true, |d| is_capture_device(pipewire, d.direction()))
+    }))
+}
+
+/// cpal reports each PipeWire output as duplex: opened as an input, it records what the
+/// output plays. A sound card often gives its input and its output the same name, so the
+/// output would be opened in place of the input. Elsewhere, duplex is a real input.
+/// The rare PipeWire nodes that really are duplex (`Audio/Duplex`, some virtual cables)
+/// are left out too: cpal gives nothing to tell them from an output.
+fn is_capture_device(pipewire: bool, direction: cpal::DeviceDirection) -> bool {
+    !(pipewire && direction == cpal::DeviceDirection::Duplex)
+}
+
 fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpal::Device> {
     let kind = if input { "input" } else { "output" };
     if let (Some(name), true) = (name, is_single_driver_host(host.id().name())) {
@@ -1158,7 +1211,7 @@ fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpa
         .ok_or_else(|| anyhow!("no default {kind} device"));
     };
     let devices: Vec<cpal::Device> = if input {
-        host.input_devices()?.collect()
+        capture_devices(host)?.collect()
     } else {
         host.output_devices()?.collect()
     };
@@ -2054,6 +2107,25 @@ impl Tone {
 mod tests {
     use super::*;
     use nmp_core::effects::{Delay, Eq, Source};
+
+    #[test]
+    fn pipewire_outputs_are_not_offered_as_inputs() {
+        use cpal::DeviceDirection::{Duplex, Input};
+        assert!(is_capture_device(true, Input));
+        assert!(!is_capture_device(true, Duplex));
+        assert!(is_capture_device(false, Duplex));
+    }
+
+    #[test]
+    fn session_quantum_is_only_the_driver_default() {
+        assert_eq!(quantum_frames("64/48000"), Some(64));
+        assert_eq!(quantum_frames("0/48000"), None);
+        assert_eq!(quantum_frames("fast"), None);
+        assert_eq!(wanted_buffer(Some(128), "PipeWire", Some(1024)), Some(128));
+        assert_eq!(wanted_buffer(None, "PipeWire", Some(64)), Some(64));
+        assert_eq!(wanted_buffer(None, "ALSA", Some(64)), None);
+        assert_eq!(wanted_buffer(None, "PipeWire", None), None);
+    }
 
     #[test]
     fn buffer_follows_what_the_driver_accepts_now() {

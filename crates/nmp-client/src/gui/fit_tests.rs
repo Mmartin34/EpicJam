@@ -746,3 +746,21 @@ fn a_switched_off_interface_keeps_its_settings() {
         assert_eq!(app.settings.input_device, None);
     }
 }
+
+#[test]
+fn a_forgotten_input_is_told() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.input_device = Some("Monitor".into());
+    // Looking again changes nothing: the default input is still not the one chosen.
+    for _ in 0..2 {
+        app.set_devices(listing(&["Other"], None), false, |_| false);
+        assert_eq!(app.settings.input_device, None);
+        let notice = app.device_notice().expect("the musician is told");
+        assert!(notice.contains("Monitor is not offered"));
+    }
+    assert!(excess_height(&mut app, WINDOW) <= 0.0);
+
+    // The names of another host mean nothing on the new one.
+    app.set_devices(listing(&["Other"], None), true, |_| false);
+    assert_eq!(app.forgotten_input, None);
+}

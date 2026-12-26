@@ -331,6 +331,9 @@ pub struct ClientApp {
     listing: Option<PendingListing>,
     /// Connect was clicked before the chosen device was known to be there.
     connect_when_listed: bool,
+    /// The chosen input that is not offered anymore, until the musician chooses again:
+    /// without a word, the band would hear the default microphone.
+    forgotten_input: Option<String>,
     controls: Arc<AudioControls>,
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
@@ -498,6 +501,7 @@ impl ClientApp {
             devices: DeviceList::default(),
             listing: None,
             connect_when_listed: false,
+            forgotten_input: None,
             controls,
             test_tone: false,
             view: View::Setup,
@@ -693,6 +697,7 @@ impl ClientApp {
                     // Names of the host before: they mean nothing on this one.
                     self.settings.input_device = None;
                     self.settings.output_device = None;
+                    self.forgotten_input = None;
                     self.devices = DeviceList::default();
                 }
                 self.error = Some(format!("Cannot list audio devices: {e:#}"));
@@ -719,7 +724,14 @@ impl ClientApp {
                 *sel = None;
             }
         };
+        let input = self.settings.input_device.clone();
         keep(&mut self.settings.input_device, &listing.devices.inputs);
+        if host_changed {
+            // The names of another host mean nothing here: nothing to tell.
+            self.forgotten_input = None;
+        } else if self.settings.input_device.is_none() && input.is_some() {
+            self.forgotten_input = input;
+        }
         keep(&mut self.settings.output_device, &listing.devices.outputs);
         self.devices = listing.devices;
     }
@@ -735,6 +747,12 @@ impl ClientApp {
     fn device_notice(&self) -> Option<String> {
         if !matches!(self.state, State::Idle) || self.listing.is_some() {
             return None;
+        }
+        if let Some(name) = &self.forgotten_input {
+            return Some(format!(
+                "{name} is not offered as an input anymore: the system default is selected \
+                 instead. Choose your input before you connect."
+            ));
         }
         let asio = audio::is_single_driver_host(&self.effective_host());
         let problem = self.devices.problem.as_deref();
@@ -1364,12 +1382,14 @@ impl ClientApp {
                     ui.end_row();
 
                     ui.label(RichText::new("Input").color(MUTED));
-                    device_combo(
+                    if device_combo(
                         ui,
                         "input",
                         &mut self.settings.input_device,
                         &self.devices.inputs,
-                    );
+                    ) {
+                        self.forgotten_input = None;
+                    }
                     ui.end_row();
 
                     ui.label(RichText::new("Channels").color(MUTED));
@@ -2441,18 +2461,30 @@ fn eye_button(ui: &mut Ui, shown: bool) -> egui::Response {
     })
 }
 
-fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &[DeviceInfo]) {
+/// Returns true when a device was clicked, even the one already selected.
+fn device_combo(
+    ui: &mut Ui,
+    id: &str,
+    selected: &mut Option<String>,
+    devices: &[DeviceInfo],
+) -> bool {
+    let mut clicked = false;
     let label = selected.as_deref().unwrap_or("System default").to_owned();
     egui::ComboBox::from_id_salt(id)
         .width((ui.available_width() - 10.0).clamp(160.0, 340.0))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "System default");
+            clicked |= ui
+                .selectable_value(selected, None, "System default")
+                .clicked();
             for d in devices {
                 let text = format!("{}  ({} ch)", d.name, d.channels);
-                ui.selectable_value(selected, Some(d.name.clone()), text);
+                clicked |= ui
+                    .selectable_value(selected, Some(d.name.clone()), text)
+                    .clicked();
             }
         });
+    clicked
 }
 
 /// Entry of the Channels menu that opens the input mixer.

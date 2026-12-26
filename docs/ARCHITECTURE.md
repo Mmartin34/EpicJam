@@ -758,8 +758,11 @@ it is for visual cues, not for sync.
   same static binaries, a hardened systemd unit and `install.sh`.
 * **Linux client**: cpal's **PipeWire** host (low-latency quantum per stream, input
   and output in the same graph cycle, real-time audio threads), chosen automatically,
-  ALSA as fallback. Built on the oldest targeted Ubuntu (26.04 LTS) so it runs on
-  newer ones; needs `libpipewire-0.3` and `libasound2` (present on Ubuntu Desktop).
+  ALSA as fallback. `PIPEWIRE_QUANTUM` would override the chosen buffer: it is taken out
+  of the environment at launch and only used for "Driver default". Outputs are not listed
+  as inputs (cpal offers their monitor). Built on the oldest targeted Ubuntu (26.04 LTS)
+  so it runs on newer ones; needs `libpipewire-0.3` and `libasound2` (present on Ubuntu
+  Desktop).
 
 ## 13. Roadmap
 
