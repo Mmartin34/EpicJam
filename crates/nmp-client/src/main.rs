@@ -30,6 +30,7 @@ mod instrument_pictures;
 mod launcher;
 mod net;
 mod playback;
+mod practice;
 mod probe;
 mod rt;
 mod session;

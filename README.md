@@ -129,6 +129,7 @@ above -12 dBFS, red near 0; click to reset). Meters follow the fader and mute; a
 **Client**
 * Desktop window (egui) or command line; ASIO (Windows), PipeWire (Linux), CoreAudio.
 * Input/output meters, local monitoring, output level, test tone, latency probe.
+* **Practice** without a server: hear yourself with your effects, tune, prepare your sounds.
 * **Latency diagnosis** on demand: where the milliseconds go, stage by stage, in both
   directions (sound card, client, your Ethernet/Wi-Fi link, internet, server link,
   server buffers), with plain-language advice.
@@ -460,6 +461,15 @@ you send and hear. **Mixer** can be opened when **Mixer** is chosen under Channe
 faders of your inputs. **Effects** holds the effects of your voice, guitars and bass. **Diagnostics** shows where the latency comes from. **Connect** is
 at the top right, in every view. The bar at the bottom always shows the round trip,
 jitter buffer, device block and dropouts; a click on it opens Diagnostics.
+
+**Practice**, next to Connect, plays your inputs with their effects to you alone: no server, no
+password, nothing is sent. Choose your sounds, set your mixer or tune, then **Stop practice** and
+**Connect**: your settings stay. Practice and a session cannot use the sound card together, so each
+one waits for the end of the other. In practice the bar at the bottom shows its own volume (your
+**Local monitor** does not change), the level in your headphones and the delay with which you hear
+yourself (your sound card's, and the short wait between its input and its output). Switch your interface's direct monitoring off, or the plain sound covers the
+effects, and use headphones: a microphone near speakers howls. The metronome comes from the server:
+there is none in practice.
 
 Every card of Setup and Diagnostics folds (chevron on its title) and moves (drag the
 dotted grip left of its title: into either of the two top columns or the full-width list

@@ -88,6 +88,7 @@ impl ClientApp {
     /// What the musician gets in the headphones.
     pub(super) fn hear_card(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let practicing = self.practicing();
         row(ui, "Local monitor", |ui| {
             // Chosen, it must stay in sight: the monitor may have nothing to play.
             if self.tails_in_use() || self.settings.monitor_reverb_only {
@@ -95,8 +96,13 @@ impl ClientApp {
                 fit_slider(ui);
             }
             let gain = &mut self.settings.monitor_gain;
+            let slider = egui::Slider::new(gain, 0.0..=1.5).trailing_fill(true);
             if ui
-                .add(egui::Slider::new(gain, 0.0..=1.5).trailing_fill(true))
+                .add_enabled(!practicing, slider)
+                .on_disabled_hover_text(
+                    "For when you play with the band. Practice has its own volume, at the \
+                     bottom of the window.",
+                )
                 .on_hover_text(
                     "Hear yourself locally without network delay. Prefer your \
                      interface's direct monitoring if it has one (0 here, or \
@@ -104,7 +110,7 @@ impl ClientApp {
                 )
                 .changed()
             {
-                self.controls.set_monitor_gain(self.settings.monitor_gain);
+                self.apply_monitor();
             }
         });
         row(ui, "Output", |ui| {
@@ -265,7 +271,7 @@ impl ClientApp {
     /// Tune button of each input that carries a guitar or a bass: the tracks sent, or the
     /// mixer's strips (which have the same button).
     fn tuner_row(&mut self, ui: &mut Ui) {
-        let connected = self.session().is_some();
+        let playing = self.playing();
         let strips = self.mixer_strip_count();
         let (inputs, what) = match (strips, self.two_tracks()) {
             (0, false) => (1, ""),
@@ -293,7 +299,7 @@ impl ClientApp {
                     format!("{word}{}", i + 1)
                 };
                 let on = self.tuner.as_ref().is_some_and(|o| o.input == i);
-                if tune_button(ui, width, &text, on, connected).clicked() {
+                if tune_button(ui, width, &text, on, playing).clicked() {
                     clicked = Some(i);
                 }
             }

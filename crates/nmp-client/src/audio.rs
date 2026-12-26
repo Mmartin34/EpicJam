@@ -50,7 +50,7 @@ use nmp_core::protocol::ClickInfo;
 use nmp_core::resample::{PullResampler, PushResampler};
 use nmp_core::reverb::Reverb;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Capacity of the software local-monitor ring (input -> output), in samples
@@ -372,6 +372,10 @@ pub struct AudioControls {
     /// callback -> playback. 0 = the driver gives no timestamps.
     input_latency_us: AtomicU32,
     output_latency_us: AtomicU32,
+    /// When the input callback last fed the local monitor (`now_us`), and how long the
+    /// monitor waits between the two callbacks, on top of the latencies above.
+    monitor_fed_us: AtomicU64,
+    monitor_wait_us: AtomicU32,
     /// First fatal stream error reported by the driver (never touched by the audio
     /// callbacks themselves; only by cpal's error callback and the UI thread).
     stream_error: Mutex<Option<String>>,
@@ -403,6 +407,8 @@ impl AudioControls {
             output_block: AtomicU32::new(0),
             input_latency_us: AtomicU32::new(0),
             output_latency_us: AtomicU32::new(0),
+            monitor_fed_us: AtomicU64::new(0),
+            monitor_wait_us: AtomicU32::new(0),
             stream_error: Mutex::new(None),
         };
         c.set_input_gain_db(0, input_gain_db[0]);
@@ -439,6 +445,11 @@ impl AudioControls {
     /// The local monitor plays the reverb and the echoes without the voice.
     pub fn set_monitor_reverb_only(&self, on: bool) {
         self.monitor_reverb_only.store(on, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn monitor_gain(&self) -> f32 {
+        load_f32(&self.monitor_gain)
     }
 
     #[cfg(test)]
@@ -588,6 +599,17 @@ impl AudioControls {
         }
     }
 
+    /// Delay of the local monitor between the input and the output callback (µs): to add
+    /// to [`Self::device_latencies`] for what musicians hear of themselves.
+    pub fn monitor_wait_us(&self) -> u32 {
+        self.monitor_wait_us.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn fail_for_tests(&self, why: &str) {
+        *self.stream_error.lock().unwrap() = Some(why.to_owned());
+    }
+
     fn report_stream_error(&self, direction: &str, e: &cpal::Error) {
         // Xruns (driver overload) are recoverable: the stream keeps running.
         if matches!(e.kind(), cpal::ErrorKind::Xrun) {
@@ -630,6 +652,17 @@ fn publish_latency(avg: &mut f32, sample: Option<std::time::Duration>, out: &Ato
         *avg + (us - *avg) * SMOOTHING
     };
     out.store(*avg as u32, Ordering::Relaxed);
+}
+
+/// How long the local monitor waits between the callbacks. `queued`: samples per channel
+/// (48 kHz) the output callback finds in the ring, `since_fed_us` after the input callback
+/// added the last `block` samples (at `rate`). The start of that block is where the
+/// driver's input latency is counted from: what was queued before it waits longer.
+fn monitor_wait(queued: usize, block: u32, rate: u32, since_fed_us: u64) -> std::time::Duration {
+    let queued_us = queued as f64 * 1e6 / SAMPLE_RATE as f64;
+    let block_us = block as f64 * 1e6 / rate as f64;
+    let us = queued_us - block_us + since_fed_us as f64;
+    std::time::Duration::from_micros(us.max(0.0) as u64)
 }
 
 fn sanitize(g: f32, max: f32) -> f32 {
@@ -979,11 +1012,12 @@ fn describe(c: &SupportedStreamConfig) -> String {
     )
 }
 
-/// Opens input and output devices and starts streaming.
+/// Opens input and output devices and starts streaming. Without a `sender` (practice),
+/// the inputs are only heard in the local monitor.
 pub fn start(
     opts: &AudioOptions,
     controls: Arc<AudioControls>,
-    sender: AudioSender,
+    sender: Option<AudioSender>,
     jitter: JitterPlayer,
     stats: Arc<NetStats>,
 ) -> Result<AudioStreams> {
@@ -1118,6 +1152,7 @@ pub fn start(
         controls,
         // Allow at most ~2 device buffers of backlog in the monitor path (L/R pairs).
         monitor_backlog: 2 * buffer.map_or(DEFAULT_MONITOR_BACKLOG, |b| 2 * b as usize),
+        input_rate: in_rate,
     };
 
     // Step-by-step debug logs: if a native driver crashes the process, the last line
@@ -1328,8 +1363,10 @@ where
                     publish_peak(a, p);
                 }
             }
-            let block = &capture.controls.input_block;
-            block.store(frames as u32, Ordering::Relaxed);
+            let c = &capture.controls;
+            c.input_block.store(frames as u32, Ordering::Relaxed);
+            // At the end: an ASIO driver calls the output right after, in the same tick.
+            c.monitor_fed_us.store(now_us(), Ordering::Relaxed);
         },
         move |e| errors.report_stream_error("input", &e),
         None,
@@ -1348,7 +1385,7 @@ where
     let channels = playout.channels;
     let rate = cfg.sample_rate;
     let errors = playout.controls.clone();
-    let mut latency = 0.0f32;
+    let (mut latency, mut wait) = (0.0f32, 0.0f32);
     let stream = device.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -1359,6 +1396,14 @@ where
                 &playout.controls.output_latency_us,
             );
             playout.source.trim_monitor_backlog(playout.monitor_backlog);
+            let queued = playout.source.monitor.slots() / 2;
+            if queued > 0 {
+                let c = &playout.controls;
+                let since = now_us().saturating_sub(c.monitor_fed_us.load(Ordering::Relaxed));
+                let block = c.input_block.load(Ordering::Relaxed);
+                let now = monitor_wait(queued, block, playout.input_rate, since);
+                publish_latency(&mut wait, Some(now), &c.monitor_wait_us);
+            }
             playout.click.begin_block(data.len() / channels, rate);
             let monitor_gain = load_f32(&playout.controls.monitor_gain);
             let output_gain = load_f32(&playout.controls.output_gain);
@@ -1811,7 +1856,8 @@ impl InputReverb {
 
 /// 48 kHz side of the capture path: test tone, tails, local monitor, framing, sending.
 struct CaptureSink {
-    sender: AudioSender,
+    /// `None` in practice: nothing is sent.
+    sender: Option<AudioSender>,
     /// Frames are interleaved L/R when true, mono (left) otherwise.
     stereo: bool,
     /// L and R are two separate tracks: the local monitor hears them both centred.
@@ -1856,7 +1902,9 @@ impl CaptureSink {
             self.frame.push(r);
         }
         if self.frame.len() == self.frame_len {
-            self.sender.send_frame(&self.frame);
+            if let Some(sender) = &mut self.sender {
+                sender.send_frame(&self.frame);
+            }
             self.frame.clear();
         }
     }
@@ -1870,6 +1918,8 @@ struct Playout {
     channels: usize,
     controls: Arc<AudioControls>,
     monitor_backlog: usize,
+    /// Of the input device, which feeds the monitor.
+    input_rate: u32,
     click: ClickPlayer,
 }
 
@@ -2490,7 +2540,7 @@ mod tests {
         let capture = Capture {
             resampler: (rate != SAMPLE_RATE).then(|| PushResampler::new(rate, SAMPLE_RATE)),
             sink: CaptureSink {
-                sender: AudioSender::for_tests(socket, stats.clone(), false),
+                sender: Some(AudioSender::for_tests(socket, stats.clone(), false)),
                 stereo: false,
                 split: false,
                 frame_len: FRAME_SIZE,
@@ -2623,6 +2673,47 @@ mod tests {
             let step = steps(&heard[k * part - 10..k * part + part / 2]);
             assert!(step < 1.3 * usual, "change {k}: {step}, usually {usual}");
         }
+    }
+
+    #[test]
+    fn the_wait_of_the_monitor_is_what_was_queued_before_the_last_block() {
+        let us = |queued, block, rate, since| monitor_wait(queued, block, rate, since).as_micros();
+        // Same tick (ASIO): the block just added is played at once, or after another one.
+        assert_eq!(us(64, 64, 48_000, 0), 0);
+        assert_eq!(us(128, 64, 48_000, 0), 1333);
+        // Two devices: the output comes later, or has already played a part of the block.
+        assert_eq!(us(480, 480, 48_000, 4_000), 4_000);
+        assert_eq!(us(288, 480, 48_000, 4_000), 0);
+        // The ring is at 48 kHz whatever the device.
+        assert_eq!(us(480, 441, 44_100, 0), 0);
+    }
+
+    /// Practice: the musician hears exactly what a session would play them, at the same
+    /// time, and nothing leaves the computer.
+    #[test]
+    fn practice_only_leaves_out_the_sending() {
+        let play = |practice: bool| {
+            let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
+            controls.set_input_effects(&[with_amp(); MIXER_STRIPS]);
+            let mode = Some(InputMode::Mono);
+            let (mut capture, stats, mut heard, _peer) =
+                capture_for_tests(controls, SAMPLE_RATE, mode);
+            if practice {
+                capture.sink.sender = None;
+            }
+            let mut arrivals = Vec::new();
+            for block in 0..100 {
+                let read = |i: usize, _| 0.2 * ((block * 64 + i) as f32 * 0.05).sin();
+                capture.process(64, read, &mut [[0.0; 2]; MIXER_STRIPS], &mut [0.0; 2]);
+                arrivals.push(heard.slots());
+            }
+            let heard: Vec<f32> = std::iter::from_fn(|| heard.pop().ok()).collect();
+            (arrivals, heard, stats.tx_packets.load(Ordering::Relaxed))
+        };
+        let (session, practice) = (play(false), play(true));
+        assert!(session.1.iter().any(|s| s.abs() > 0.01), "nothing heard");
+        assert_eq!((session.0, session.1), (practice.0, practice.1));
+        assert_eq!((session.2, practice.2), (100, 0));
     }
 
     /// Every packet leaves after the same input sample with and without effects, and the
