@@ -208,6 +208,9 @@ fn main() -> Result<()> {
             return asio_drivers::child(args.next().as_deref());
         }
     }
+    // Before any thread starts: the environment is not safe to change afterwards.
+    #[cfg(target_os = "linux")]
+    let session_quantum = audio::take_pipewire_quantum();
     // A link opened from the browser comes alone: the window, without a console.
     let link = std::env::args()
         .nth(1)
@@ -227,6 +230,13 @@ fn main() -> Result<()> {
     }
     let previous_crashed = support::init_logging();
     tracing::info!("EpicJam client {}", build_info::summary());
+    #[cfg(target_os = "linux")]
+    if let Some(value) = session_quantum {
+        tracing::info!(
+            ?value,
+            "PIPEWIRE_QUANTUM only used as the driver default buffer"
+        );
+    }
     let invite = link.as_deref().and_then(|l| {
         let invite = launcher::parse(l);
         if invite.is_none() {
