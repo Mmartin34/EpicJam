@@ -1112,8 +1112,6 @@ pub fn start(
             last_channel + 1
         );
     }
-    // Channels the input callback reads: up to the last one used.
-    let used = last_channel + 1;
     let asio = is_single_driver_host(host_name);
     let in_rate = pick_rate(&input, &in_supported, true);
     let out_rate = pick_rate(&output, &out_supported, false);
@@ -1122,7 +1120,7 @@ pub fn start(
     // inputs) otherwise get every buffer allocated and switched for nothing.
     let out_device_channels = out_supported.channels() as usize;
     let (in_open, out_open) = if asio {
-        (used, out_device_channels.min(2))
+        (last_channel + 1, out_device_channels.min(2))
     } else {
         (in_channels, out_device_channels)
     };
@@ -1156,14 +1154,8 @@ pub fn start(
     // Same for the tuner: nothing is pushed while it is closed.
     let (tuner_tx, tuner_rx) = rtrb::RingBuffer::new(crate::tuner::ring_capacity(in_rate));
 
+    let mid = Mid48k::new(&router, in_rate);
     let capture = Capture {
-        in_resamplers: if in_rate != SAMPLE_RATE {
-            (0..used)
-                .map(|_| PushResampler::new(in_rate, SAMPLE_RATE))
-                .collect()
-        } else {
-            Box::default()
-        },
         sink: CaptureSink {
             sender,
             stereo: two,
@@ -1183,7 +1175,6 @@ pub fn start(
         channels: in_open,
         controls: controls.clone(),
     };
-    let mid = Mid48k::new(used, in_rate);
     let playout = Playout {
         source: MixSource {
             jitter,
@@ -1372,7 +1363,7 @@ fn build_input(
     channels: usize,
     buffer: Option<u32>,
     capture: Capture,
-    mid: Mid48k,
+    mid: Option<Mid48k>,
 ) -> Result<Stream> {
     let cfg = stream_config(supported, rate, channels, buffer);
     dispatch_format!(
@@ -1409,7 +1400,7 @@ fn input_stream<T>(
     device: &cpal::Device,
     cfg: StreamConfig,
     mut capture: Capture,
-    mut mid: Mid48k,
+    mut mid: Option<Mid48k>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -1623,6 +1614,32 @@ impl Router {
         }
     }
 
+    /// Device channels read by [`Self::route`]; the same one may come several times.
+    fn channels(&self) -> impl Iterator<Item = usize> {
+        let (channels, len) = match *self {
+            Self::Pair {
+                channel, channel_2, ..
+            } => {
+                let mut channels = [channel; MIXER_STRIPS];
+                channels[1] = channel_2;
+                (channels, 2)
+            }
+            Self::Mixer { sources, len } => (sources, len),
+        };
+        channels.into_iter().take(len)
+    }
+
+    /// Mixer: level of each strip as the interface delivers it, for its CLIP light. Read
+    /// before any conversion to 48 kHz, whose filter would hide a short clipping.
+    #[inline]
+    fn meter_inputs(&self, sample: impl Fn(usize) -> f32, peaks: &mut [StripPeak; MIXER_STRIPS]) {
+        if let Self::Mixer { sources, len } = self {
+            for (&ch, p) in sources[..*len].iter().zip(peaks) {
+                p[0] = p[0].max(sample(ch).abs());
+            }
+        }
+    }
+
     /// Tuner open on `input` (mixer strip, or track without the mixer): silences it in
     /// the levels of this block and returns the device channel to listen to. The other
     /// mixer strips, or the other track (`split`), are still sent. A stereo pair is one
@@ -1657,9 +1674,9 @@ impl Router {
         }
     }
 
-    /// The [`Bus`] of one device frame; `sample(ch)` reads device channel `ch`,
+    /// The [`Bus`] of one 48 kHz frame; `sample(ch)` reads device channel `ch`,
     /// `effects` returns an input through its effects, and its echoes. Mixer: `peaks`
-    /// gets each strip's levels.
+    /// gets each strip's level after its effects.
     #[inline]
     fn route(
         &self,
@@ -1688,9 +1705,7 @@ impl Router {
                 let mut out = [0.0f32; 6];
                 let strips = sources[..*len].iter().zip(mix).zip(peaks.iter_mut());
                 for (i, ((&ch, m), p)) in strips.enumerate() {
-                    let x = sample(ch);
-                    p[0] = p[0].max(x.abs());
-                    let (x, echo) = effects.one(i, x);
+                    let (x, echo) = effects.one(i, sample(ch));
                     p[1] = p[1].max((x + echo).abs());
                     out[0] += x * m[0];
                     out[1] += x * m[1];
@@ -1715,42 +1730,76 @@ fn input_chains(rate: u32) -> Box<[InputChain]> {
 /// hands out in a callback (WASAPI shared mode gives 10 ms blocks whatever was asked).
 const RESAMPLE_CHUNK: usize = 8192;
 
-/// The device channels of one input callback, at 48 kHz, interleaved: what the effects
-/// (and the captured amps) run on. Owned by the input callback and reused across
+/// The inputs in use converted to 48 kHz, for a device that runs at another rate: what the
+/// effects and the captured amps run on. Owned by the input callback and reused across
 /// callbacks: no allocation while playing.
 struct Mid48k {
-    buf: Vec<f32>,
-    channels: usize,
+    /// Each device channel in use, once, and its converter: the others cost nothing.
+    inputs: Box<[(usize, PushResampler<1>)]>,
+    /// Place in `inputs` of each device channel. Only those of the router are ever read.
+    slots: Box<[usize]>,
+    /// Converted frames, interleaved in the order of `inputs`.
+    buf: Box<[f32]>,
     /// 48 kHz frames written by the last fill.
     frames: usize,
 }
 
 impl Mid48k {
-    fn new(channels: usize, in_rate: u32) -> Self {
-        let in_rate = in_rate.max(1) as usize;
+    /// `None` when the device already runs at 48 kHz: its samples are then read where the
+    /// driver put them, without a copy.
+    fn new(router: &Router, in_rate: u32) -> Option<Self> {
+        if in_rate == SAMPLE_RATE {
+            return None;
+        }
+        let mut channels: Vec<usize> = router.channels().collect();
+        channels.sort_unstable();
+        channels.dedup();
+        let mut slots = vec![0; channels.last().map_or(0, |&last| last + 1)];
+        for (slot, &ch) in channels.iter().enumerate() {
+            slots[ch] = slot;
+        }
         // A chunk of device frames at `in_rate`, plus the converters' start-up.
-        let per = (RESAMPLE_CHUNK * SAMPLE_RATE as usize).div_ceil(in_rate) + 64;
-        Self {
-            buf: vec![0.0; channels * per],
-            channels,
+        let in_rate_frames = in_rate.max(1) as usize;
+        let most = (RESAMPLE_CHUNK * SAMPLE_RATE as usize).div_ceil(in_rate_frames) + 64;
+        Some(Self {
+            buf: vec![0.0; channels.len() * most].into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+            inputs: channels
+                .into_iter()
+                .map(|ch| (ch, PushResampler::new(in_rate, SAMPLE_RATE)))
+                .collect(),
             frames: 0,
+        })
+    }
+
+    /// Converts the next `frames` device frames, [`RESAMPLE_CHUNK`] at most; `sample(i, ch)`
+    /// reads device channel `ch` of frame `i`. The converters are all fed the same number of
+    /// frames, so they all return the same number: the channels stay aligned.
+    fn fill(&mut self, frames: usize, sample: impl Fn(usize, usize) -> f32) {
+        let width = self.inputs.len();
+        for (slot, (ch, converter)) in self.inputs.iter_mut().enumerate() {
+            let mut written = 0;
+            for i in 0..frames {
+                converter.push([sample(i, *ch)], |[x]| {
+                    self.buf[written * width + slot] = x;
+                    written += 1;
+                });
+            }
+            self.frames = written;
         }
     }
 
-    /// Channel `ch` of 48 kHz frame `frame`.
+    /// Device channel `ch` of 48 kHz frame `frame`.
     #[inline]
     fn get(&self, frame: usize, ch: usize) -> f32 {
-        self.buf[frame * self.channels + ch]
+        self.buf[frame * self.inputs.len() + self.slots[ch]]
     }
 }
 
-/// Input side state, owned by the input callback.
+/// Input side state, owned by the input callback. Everything here runs at 48 kHz, whatever
+/// the device runs at ([`Mid48k`]): a captured amp only sounds right at its own rate, and
+/// nearly all of them, those EpicJam offers included, are made at 48 kHz.
 struct Capture {
-    /// One converter per device channel actually used, device rate -> 48 kHz; empty when
-    /// the device already runs at 48 kHz. Everything below runs on their output, so at
-    /// 48 kHz whatever the device runs at — a captured amp only sounds right at its own
-    /// rate, and 48 kHz is the one every capture EpicJam serves is made at.
-    in_resamplers: Box<[PushResampler<1>]>,
     sink: CaptureSink,
     router: Router,
     /// One per input ([`MIXER_STRIPS`]), at 48 kHz; idle ones cost nothing.
@@ -1831,92 +1880,70 @@ impl Capture {
     }
 
     /// Processes the `frames` the device has just delivered; `sample(i, ch)` reads device
-    /// channel `ch` of frame `i`. Two passes: the channels are converted to 48 kHz into
-    /// `mid` first (the tuner hears the raw device samples), then the effects, the amps
-    /// and the sink run on `mid`.
+    /// channel `ch` of frame `i`. `mid`: converts them to 48 kHz first; `None` when the
+    /// device already runs at 48 kHz, whose samples are read in place.
     #[inline]
     fn process(
         &mut self,
         frames: usize,
         sample: impl Fn(usize, usize) -> f32,
-        mid: &mut Mid48k,
+        mid: &mut Option<Mid48k>,
         strip_peak: &mut [StripPeak; MIXER_STRIPS],
         peak: &mut [f32; 2],
     ) {
         let block = self.begin_block();
-        // Chunks keep `mid` bounded whatever the driver delivers in one callback.
-        let mut done = 0;
-        while done < frames {
-            let chunk = (frames - done).min(RESAMPLE_CHUNK);
-            let n48 = self.fill_48k(
-                chunk,
-                |i, ch| sample(done + i, ch),
-                mid,
-                block.tuned_channel,
-            );
-            for start in (0..n48).step_by(captured_amp::BLOCK) {
-                let len = (n48 - start).min(captured_amp::BLOCK);
-                self.play_amps(len, |i, ch| mid.get(start + i, ch), &block);
-                for i in 0..len {
-                    let read = |ch: usize| mid.get(start + i, ch);
-                    self.process_frame(i, read, &block, strip_peak, peak);
-                }
-            }
-            done += chunk;
+        self.read_raw(frames, &sample, block.tuned_channel, strip_peak);
+        let Some(mid) = mid else {
+            self.play(frames, sample, &block, strip_peak, peak);
+            return;
+        };
+        for start in (0..frames).step_by(RESAMPLE_CHUNK) {
+            let len = (frames - start).min(RESAMPLE_CHUNK);
+            mid.fill(len, |i, ch| sample(start + i, ch));
+            self.play(mid.frames, |i, ch| mid.get(i, ch), &block, strip_peak, peak);
         }
     }
 
-    /// First pass of [`Self::process`]: converts `frames` device-rate frames into 48 kHz
-    /// ones written to `mid`, and copies the tuned input to the tuner at the device's
-    /// rate. Returns the number of 48 kHz frames written. Every used channel goes through
-    /// its own converter, fed the very same frames: they emit the very same counts, so
-    /// the interleaved frames stay aligned.
-    fn fill_48k(
+    /// What needs the samples exactly as the device delivers them, at its own rate and
+    /// before any gain: the tuner and the CLIP lights.
+    #[inline]
+    fn read_raw(
         &mut self,
         frames: usize,
         sample: impl Fn(usize, usize) -> f32,
-        mid: &mut Mid48k,
         tuned: Option<usize>,
-    ) -> usize {
-        mid.frames = 0;
-        if self.in_resamplers.is_empty() {
-            // The device already runs at 48 kHz: the channels are copied as they are.
-            for i in 0..frames {
-                if let Some(ch) = tuned {
-                    // Raw input, before any gain. Ring full -> drop: the tuner is late.
-                    let _ = self.tuner.push(sample(i, ch));
-                }
-                for ch in 0..mid.channels {
-                    mid.buf[i * mid.channels + ch] = sample(i, ch);
-                }
-            }
-            mid.frames = frames;
-            return frames;
+        strip_peak: &mut [StripPeak; MIXER_STRIPS],
+    ) {
+        if !self.mixer && tuned.is_none() {
+            return;
         }
         for i in 0..frames {
             if let Some(ch) = tuned {
-                // Raw input, before any gain. Ring full -> drop: the tuner is late.
+                // Ring full -> drop: the tuner is late.
                 let _ = self.tuner.push(sample(i, ch));
             }
-            let base = mid.frames;
-            // Every converter emits the very same counts (its schedule depends only on
-            // the frame numbers, not on the samples), so each one's frames start again
-            // at `base`: a write index kept across the channels would shift one into
-            // the other's frames and leave holes in the interleaved buffer.
-            let mut count = 0usize;
-            for ch in 0..mid.channels {
-                count = 0;
-                let x = sample(i, ch);
-                self.in_resamplers[ch].push([x], |out| {
-                    let at = (base + count) * mid.channels + ch;
-                    debug_assert!(at < mid.buf.len());
-                    mid.buf[at] = out[0];
-                    count += 1;
-                });
-            }
-            mid.frames = base + count;
+            self.router.meter_inputs(|ch| sample(i, ch), strip_peak);
         }
-        mid.frames
+    }
+
+    /// Effects, amps and sending of `frames` 48 kHz frames.
+    #[inline]
+    fn play(
+        &mut self,
+        frames: usize,
+        sample: impl Fn(usize, usize) -> f32,
+        block: &BlockSettings,
+        strip_peak: &mut [StripPeak; MIXER_STRIPS],
+        peak: &mut [f32; 2],
+    ) {
+        for start in (0..frames).step_by(captured_amp::BLOCK) {
+            let len = (frames - start).min(captured_amp::BLOCK);
+            self.play_amps(len, |i, ch| sample(start + i, ch), block);
+            for i in 0..len {
+                let read = |ch: usize| sample(start + i, ch);
+                self.process_frame(i, read, block, strip_peak, peak);
+            }
+        }
     }
 
     /// Captured amps of the inputs that have one, for the next `len` frames, and the
@@ -1970,7 +1997,7 @@ impl Capture {
     }
 
     /// Processes one 48 kHz input frame (L and R are equal for a mono source);
-    /// `sample(ch)` reads 48 kHz channel `ch`. `at`: its place in the captured amps' block.
+    /// `sample(ch)` reads device channel `ch`. `at`: its place in the captured amps' block.
     #[inline]
     fn process_frame(
         &mut self,
@@ -2439,6 +2466,7 @@ mod tests {
         mix[0] = [1.0, 0.0, 0.0, 0.0];
         mix[1] = [0.5, 0.5, 0.5, 0.0]; // the only one with reverb
         mix[2] = [0.0; 4]; // muted: still metered
+        mixer.meter_inputs(sample, &mut peaks);
         let out = mixer.route(sample, &mix, dry, &mut peaks);
         assert!((out[0] - 0.0).abs() < 1e-6 && (out[1] - 0.25).abs() < 1e-6);
         assert_eq!(out[2..], [0.25, 0.0, 0.0, 0.0]);
@@ -2449,6 +2477,7 @@ mod tests {
         // where the strip goes, and to the reverb too.
         let mut peaks = [[0.0; 2]; MIXER_STRIPS];
         let effects = |i, x: f32| if i == 1 { (2.0 * x, 0.1) } else { (x, 0.0) };
+        mixer.meter_inputs(sample, &mut peaks);
         let out = mixer.route(sample, &mix, effects, &mut peaks);
         for (got, want) in out.iter().zip([0.25, 0.5, 0.55, 0.0, 0.05, 0.05]) {
             assert!((got - want).abs() < 1e-6, "{out:?}");
@@ -2709,8 +2738,8 @@ mod tests {
         (sent_after, heard.collect())
     }
 
-    /// The capture path of a device that delivers channels 0 and 1, the 48 kHz side of the
-    /// input callback, what it sent, and what the local monitor gets. `mode`: `None` for
+    /// The capture path of a device that delivers channels 0 and 1, its converter to 48 kHz
+    /// if it needs one, what it sent, and what the local monitor gets. `mode`: `None` for
     /// the mixer, with one strip. The last one is where the packets go: keep it until the
     /// end, or Linux and macOS refuse some of them.
     fn capture_for_tests(
@@ -2719,7 +2748,7 @@ mod tests {
         mode: Option<InputMode>,
     ) -> (
         Capture,
-        Mid48k,
+        Option<Mid48k>,
         Arc<NetStats>,
         rtrb::Consumer<f32>,
         std::net::UdpSocket,
@@ -2745,14 +2774,8 @@ mod tests {
             Some(InputMode::Stereo | InputMode::Split) => 2,
             _ => 1,
         };
+        let mid = Mid48k::new(&router, rate);
         let capture = Capture {
-            in_resamplers: if rate != SAMPLE_RATE {
-                (0..used)
-                    .map(|_| PushResampler::new(rate, SAMPLE_RATE))
-                    .collect()
-            } else {
-                Box::default()
-            },
             sink: CaptureSink {
                 sender: Some(AudioSender::for_tests(socket, stats.clone(), false)),
                 stereo: false,
@@ -2772,7 +2795,6 @@ mod tests {
             channels: used,
             controls,
         };
-        let mid = Mid48k::new(used, rate);
         (capture, mid, stats, heard, peer)
     }
 
@@ -3190,6 +3212,43 @@ mod tests {
         assert_eq!(c.take_mixer_peak(2), [0.3, 0.6]);
         assert_eq!(c.take_mixer_peak(2), [0.0; 2]);
         assert_eq!(c.take_mixer_peak(99), [0.0; 2]);
+    }
+
+    /// At 48 kHz nothing is converted nor copied. At another rate, only the inputs in use
+    /// are, each once, whatever their place on the interface.
+    #[test]
+    fn only_the_inputs_in_use_are_converted() {
+        let mut sources = [0; MIXER_STRIPS];
+        sources[..3].copy_from_slice(&[16, 2, 16]);
+        let router = Router::Mixer { sources, len: 3 };
+        assert!(Mid48k::new(&router, SAMPLE_RATE).is_none());
+        let mut mid = Mid48k::new(&router, 44_100).unwrap();
+        assert_eq!(mid.inputs.len(), 2);
+        // A constant level goes through the converters unchanged.
+        mid.fill(441, |_, ch| ch as f32 / 100.0);
+        assert!((479..=481).contains(&mid.frames), "{}", mid.frames);
+        let last = mid.frames - 1;
+        assert!((mid.get(last, 16) - 0.16).abs() < 1e-4);
+        assert!((mid.get(last, 2) - 0.02).abs() < 1e-4);
+    }
+
+    /// The CLIP light sees what the interface delivers: a single sample at full scale,
+    /// which the conversion to 48 kHz would lower.
+    #[test]
+    fn a_short_clipping_is_seen_at_every_rate() {
+        for rate in [44_100, SAMPLE_RATE, 96_000] {
+            let controls = Arc::new(AudioControls::new([0.0; 2], 1.0, false));
+            let (mut capture, mut mid, _, _heard, _peer) = capture_for_tests(controls, rate, None);
+            let mut strips = [[0.0; 2]; MIXER_STRIPS];
+            // The buffers of the test's sender grow at the first packets.
+            capture.process(1280, |_, _| 0.0, &mut mid, &mut strips, &mut [0.0; 2]);
+            let read = |i: usize, _| if i == 100 { -1.0 } else { 0.0 };
+            let work = captured_amp::tests::memory_work(|| {
+                capture.process(256, read, &mut mid, &mut strips, &mut [0.0; 2]);
+            });
+            assert_eq!(work, 0, "allocations and frees at {rate} Hz");
+            assert_eq!(strips[0][0], 1.0, "{rate} Hz");
+        }
     }
 
     /// The interface runs at 44.1 kHz and the capture was made at 48 kHz — the usual case:

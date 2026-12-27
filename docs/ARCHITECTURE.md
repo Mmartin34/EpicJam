@@ -356,7 +356,12 @@ jitter), close uploads/streaming (bufferbloat), use an audio interface.
   callbacks by `nmp_core::resample`: polyphase windowed sinc (48 taps, Blackman,
   256 phases), flat within 0.2 dB to 16 kHz, aliasing < -70 dB, **0.5 ms** of delay,
   allocation-free, generic over the channel count. (A cubic interpolator saved
-  0.45 ms but audibly dulled and aliased the sequence.) Drift compensation uses a
+  0.45 ms but audibly dulled and aliased the sequence.) The input is converted
+  **before** its effects (`audio::Mid48k`: only the inputs in use, each once), so that
+  the effects and the captured amps always run at 48 kHz; the delay is the same as after
+  them. A device at 48 kHz has no such step: its samples are read where the driver put
+  them, without a copy. The tuner and the mixer's CLIP lights read the device's own
+  samples, before the conversion. Drift compensation uses a
   cubic on purpose: its ratio stays within ±0.1 %, where the cubic's loss is small
   and slowly varying, and it sits on every frame's path where 0.5 ms would count.
 
@@ -434,7 +439,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
 * **Input effects (client only).** Offered for the inputs whose instrument is Voice,
   Electric guitar, Acoustic guitar or Bass (`gui/effects.rs` says which effects each has; an input keeps
   separate settings for each). Each one goes through its own `nmp_core::effects::InputChain` as
-  soon as it is read, at the device's rate, sample by sample: noise gate, low cut (40-240
+  soon as it is read, at 48 kHz (see "Device sample rate"), sample by sample: noise gate, low cut (40-240
   Hz, 12 dB/octave), octaver, auto-wah, compressor (soft knee, 5 ms attack, 120 ms release, **no lookahead**;
   its detector hears the input with the track's GAIN), gain, drive, cabinet, three-band EQ,
   chorus and delay. The amp has two saturating stages: lows are cut and upper mids pushed
@@ -494,9 +499,10 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   changes the sound more than the level, and output at rest. The callback takes a new amp by
   swapping two pointers under a `try_lock`, after a fade of ~5 ms, and leaves the old one there
   for the UI thread to free: it neither allocates nor frees (tested with a counting allocator).
-  Each audio stream builds its own amps from the files kept in `AudioControls`. No resampling:
-  it would add delay on both sides, so a capture made at another rate than the device's is not
-  played, the built-in amp is, and the GUI says why. In that case the cabinet comes back if the
+  Each audio stream builds its own amps from the files kept in `AudioControls`. They run at
+  48 kHz whatever the device runs at. No resampling around the amp: it would add delay on
+  both sides, so a capture made at another rate than 48 kHz (rare) is not played, even on a
+  device that runs at that rate; the built-in amp is, and the GUI says why. In that case the cabinet comes back if the
   capture had its own (`ClientApp::needs_cabinet`), and a ready-made sound changes to its
   built-in version (`fit_ready_made`), as settings made for one amp are wrong for another. Not
   when it was refused for its load, though: the computer may only have been busy at that time. The
