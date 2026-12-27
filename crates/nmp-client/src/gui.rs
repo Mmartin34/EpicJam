@@ -992,6 +992,8 @@ impl ClientApp {
             (self.input_meter_2 * METER_DECAY).max(self.controls.take_input_peak_2());
         self.output_meter = (self.output_meter * METER_DECAY).max(self.controls.take_output_peak());
         let now = Instant::now();
+        // The CLIP lights are those of the strips: without them, nothing to remember.
+        let mixer = self.mixer_strip_count() > 0;
         for (i, (m, hold)) in self
             .mixer_meters
             .iter_mut()
@@ -999,7 +1001,7 @@ impl ClientApp {
             .enumerate()
         {
             let [input, peak] = self.controls.take_mixer_peak(i);
-            if input >= CLIP_PEAK {
+            if mixer && input >= CLIP_PEAK {
                 self.mixer_clips[i] = Some(now);
             }
             let raw = &mut self.raw_meters[i];

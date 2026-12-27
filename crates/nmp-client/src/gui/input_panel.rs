@@ -17,8 +17,8 @@ const TUNE_H: f32 = 30.0;
 /// Name and value of a meter, on both sides of it.
 const METER_NAME_W: f32 = 26.0;
 const METER_VALUE_W: f32 = 44.0;
-/// Shown as "-inf" on a fader: silence.
-const FADER_FLOOR_DB: f32 = -60.0;
+/// Silence: "-inf" from there on, as on the strips of the mixer ([`gain_readout`]).
+const FADER_FLOOR_DB: f32 = -120.0;
 
 /// Of the card, whatever the input: the page does not move from one to the other.
 pub(super) const HEIGHT: f32 = 2.0 * EDGE + NAME_H + SLIDER_H + 2.0 * METER_H + TUNE_H;
@@ -220,6 +220,10 @@ mod tests {
         assert!((from_db(to_db(MIXER_MAX_GAIN)) - MIXER_MAX_GAIN).abs() < 1e-4);
         assert!((from_db(to_db(0.25)) - 0.25).abs() < 1e-4);
         assert_eq!(from_db(f32::INFINITY), MIXER_MAX_GAIN);
+        // Nearly closed, it reads as in the Mixer view.
+        for gain in [0.0, 0.0005, 0.01, 1.0, MIXER_MAX_GAIN] {
+            assert_eq!(gain_readout(from_db(to_db(gain))), gain_readout(gain));
+        }
     }
 
     fn app(input_mode: InputMode, mixer: bool) -> ClientApp {
