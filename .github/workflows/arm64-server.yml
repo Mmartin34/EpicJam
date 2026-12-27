@@ -1,10 +1,10 @@
 name: ARM64 server
 
 # Builds the native Linux server package for ARM64 (Raspberry Pi 4/5 and other aarch64
-# hosts). The releases ship x86_64 only, and a Pi only runs the server: run this
-# workflow manually (Actions > ARM64 server > Run workflow) on the tag to release, or
-# on a branch. The tarball is uploaded as an artifact and, on a tag whose release
-# exists, attached to it. Install it like the x86_64 package:
+# hosts). The Release workflow builds and attaches the same package automatically on
+# every tag; run this workflow manually (Actions > ARM64 server > Run workflow) to
+# build one on demand from a branch. The tarball is uploaded as an artifact and, on
+# a tag whose release exists, attached to it. Install it like the x86_64 package:
 #   tar xzf epicjam-server-*-linux-aarch64.tar.gz && sudo ./epicjam/install.sh
 # The build runs natively on an ARM runner (no emulation): the same Dockerfile stages
 # as the x86_64 package (static musl server + minimal static ffmpeg).

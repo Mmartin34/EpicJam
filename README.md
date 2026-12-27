@@ -202,6 +202,11 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 ./epicjam.sh up -- --http-bind 127.0.0.1:8080   # extra arguments for the native server
 ```
 
+The native dev server keeps its data (accounts, TLS certificate, logs) in `./tmp`, so a
+machine-wide `NMP_DATA_DIR` — set by the Windows installer to `C:\ProgramData\EpicJam` —
+never hijacks a dev run. Use another folder with
+`./epicjam.sh up -- --data-dir <dir>`.
+
 ### Deployment options on Linux
 
 | Option | Command | Notes |
@@ -209,7 +214,7 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 | **Docker Compose** | `docker compose up -d --build` | Recommended. Hardened: non-root, read-only, no capabilities, `rtprio` limit for the audio thread. Data in the `epicjam-data` volume. |
 | **Docker + HTTPS proxy** | `EPICJAM_DOMAIN=jam.example.com docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d` | Adds Caddy with an automatic Let's Encrypt certificate. Best for internet exposure. |
 | **Native (systemd)** | release `.tar.gz` (or `./epicjam.sh package`), then `sudo ./epicjam/install.sh` on the server | Static binaries in `/opt/epicjam`, settings in `/etc/epicjam/epicjam.env`, data in `/var/lib/epicjam`, sandboxed unit with `LimitRTPRIO`. Any x86_64 distribution. |
-| **ARM64 (Raspberry Pi 4/5)** | run the *ARM64 server* workflow on the tag (Actions), then `sudo ./epicjam/install.sh` | The releases ship x86_64 only; the workflow builds the same package for aarch64 on an ARM runner and attaches it to the release. |
+| **ARM64 (Raspberry Pi 4/5)** | download `epicjam-server-*-linux-aarch64.tar.gz` from the release, then `sudo ./epicjam/install.sh` | Built natively on an ARM runner (no emulation) by the Release workflow, like x86_64. The *ARM64 server* workflow (Actions) still builds one on demand from a branch. |
 | **From source** | `cargo run --release -p nmp-server -- --help` | Needs ffmpeg on the `PATH` for sequences and recording. |
 
 The Docker image is a multi-stage build: a static musl server, a **minimal static

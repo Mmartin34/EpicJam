@@ -376,9 +376,9 @@ impl ClientApp {
             let (effects, reverb) = (&mut strip.bass_effects, strip.bass_reverb);
             upgraded[i] |= upgrade(Source::Bass, effects, reverb, &mut s.strip_bass_amps[i]);
         }
-        for i in 0..s.track_amps.len() {
+        for (i, amp) in s.track_amps.iter_mut().enumerate() {
             let (effects, reverb) = (&mut s.track_guitar_effects[i], s.track_guitar_reverbs[i]);
-            upgraded[i] |= upgrade(Source::Guitar, effects, reverb, &mut s.track_amps[i]);
+            upgraded[i] |= upgrade(Source::Guitar, effects, reverb, amp);
             let (effects, reverb) = (&mut s.track_bass_effects[i], s.track_bass_reverbs[i]);
             upgraded[i] |= upgrade(Source::Bass, effects, reverb, &mut s.track_bass_amps[i]);
         }
