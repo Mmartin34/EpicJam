@@ -185,8 +185,10 @@ impl ClientApp {
         };
         let amount = Knob::new("Drive", UNIT, default.amount, percent, about);
         let tone = Knob::new("Tone", UNIT, default.tone, percent, "Dark to bright.");
-        let about = "Loudness after the amp.";
-        let level = Knob::new("Level", EQ_RANGE, default.level_db, decibels, about);
+        // Not "Level": guitarists look for the master volume of the amp.
+        let about = "Master volume of the amp: how loud you and the band hear it. It does not \
+                     change how much it distorts.";
+        let level = Knob::new("Master", EQ_RANGE, default.level_db, decibels, about);
         let knobs_h = KnobRow::height(KNOB_R);
         let knobs = if one_row {
             let left = rect.right() - 14.0 - 3.0 * KNOB_STEP;

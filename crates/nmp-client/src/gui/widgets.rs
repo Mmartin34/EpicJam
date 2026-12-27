@@ -94,17 +94,18 @@ pub(super) fn row_text(ui: &mut Ui, text: impl Into<String>, color: Color32) -> 
 /// Segmented peak meter on a -60..0 dBFS scale (green, amber above -12, red above -3),
 /// as wide as the sliders.
 pub(super) fn meter(ui: &mut Ui, peak: f32) {
-    const SEGMENTS: usize = 30;
+    // Fewer of them in a narrow one: they would run into each other.
+    let segments = (ui.spacing().slider_width / 4.0).clamp(8.0, 30.0) as usize;
     let db = to_dbfs(peak);
     let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
     let size = vec2(ui.spacing().slider_width, 14.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(4), INSET);
-    let seg_w = rect.width() / SEGMENTS as f32;
-    let lit = (fill * SEGMENTS as f32).round() as usize;
-    for i in 0..SEGMENTS {
-        let seg_db = -60.0 + 60.0 * (i as f32 + 1.0) / SEGMENTS as f32;
+    let seg_w = rect.width() / segments as f32;
+    let lit = (fill * segments as f32).round() as usize;
+    for i in 0..segments {
+        let seg_db = -60.0 + 60.0 * (i as f32 + 1.0) / segments as f32;
         let color = if seg_db > -3.0 {
             BAD
         } else if seg_db > -12.0 {

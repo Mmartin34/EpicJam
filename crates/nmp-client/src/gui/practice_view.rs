@@ -109,14 +109,16 @@ impl ClientApp {
         let name = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).size(12.0).color(MUTED));
         };
-        name(ui, "Volume");
+        // Its full name: it is neither the master of the amp nor the output of Setup.
+        name(ui, "Practice volume");
         ui.spacing_mut().slider_width = if wide { 130.0 } else { 70.0 };
         let volume = egui::Slider::new(&mut self.settings.practice_volume, 0.0..=1.5)
             .trailing_fill(true)
             .show_value(false);
         let volume = ui.add(volume).on_hover_text(
-            "How loud you hear yourself in practice. Local monitor, for when you play \
-             with the band, does not change.",
+            "How loud you hear yourself in practice, on headphones or speakers. The band \
+             will not hear a difference, and Local monitor, for when you play with it, \
+             does not change.",
         );
         if volume.changed() {
             self.apply_monitor();

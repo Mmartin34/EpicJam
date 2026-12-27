@@ -147,8 +147,9 @@ pub struct MixerStrip {
     pub acoustic_reverb: ReverbSend,
 }
 
-/// Levels of a mixer strip: as it comes from the interface (it may clip there), then after
-/// its effects, before its fader.
+/// Levels of an input: as it comes from the interface (it may clip there), then after its
+/// effects, before its fader. The second one is for the strips of the mixer only: without
+/// it, what is sent has its own meters.
 pub type StripPeak = [f32; 2];
 
 impl MixerStrip {
@@ -356,7 +357,7 @@ pub struct AudioControls {
     /// own direct monitoring of the voice.
     monitor_reverb_only: AtomicBool,
     /// Coefficients of each input ([`mixer_coefficients`], [`reverb_coefficients`]), and
-    /// the levels of each strip of the mixer ([`StripPeak`]).
+    /// the levels of each input ([`StripPeak`]).
     input_mix: [[AtomicU32; 4]; MIXER_STRIPS],
     mixer_peak: [[AtomicU32; 2]; MIXER_STRIPS],
     /// Effects of each input ([`InputEffects::to_params`]).
@@ -555,7 +556,8 @@ impl AudioControls {
         self.amps.iter().map(player).collect()
     }
 
-    /// Levels of mixer strip `strip` since the previous call (resets them).
+    /// Levels of an input since the previous call (resets them): a strip of the mixer, else
+    /// the first or second channel sent.
     pub fn take_mixer_peak(&self, strip: usize) -> StripPeak {
         self.mixer_peak.get(strip).map_or([0.0; 2], |peaks| {
             peaks
@@ -1428,11 +1430,14 @@ where
             capture.process(frames, read, &mut mid, &mut strip_peak, &mut peak);
             publish_peak(&capture.controls.input_peak, peak[0]);
             publish_peak(&capture.controls.input_peak_2, peak[1]);
-            if let Router::Mixer { len, .. } = capture.router {
-                let strips = capture.controls.mixer_peak.iter().zip(&strip_peak[..len]);
-                for (a, &p) in strips.flat_map(|(a, p)| a.iter().zip(p)) {
-                    publish_peak(a, p);
-                }
+            let inputs = capture.router.inputs();
+            let strips = capture
+                .controls
+                .mixer_peak
+                .iter()
+                .zip(&strip_peak[..inputs]);
+            for (a, &p) in strips.flat_map(|(a, p)| a.iter().zip(p)) {
+                publish_peak(a, p);
             }
             let c = &capture.controls;
             c.input_block.store(frames as u32, Ordering::Relaxed);
@@ -1593,6 +1598,14 @@ enum Router {
 }
 
 impl Router {
+    /// Inputs it reads: strips of the mixer, else channels sent.
+    fn inputs(&self) -> usize {
+        match self {
+            Self::Mixer { len, .. } => *len,
+            Self::Pair { mode, .. } => 1 + usize::from(mode.two_channels()),
+        }
+    }
+
     /// Device channel of each input, when each has its own effects. `None`: the two sides
     /// of a stereo source.
     fn separate(&self) -> Option<([usize; MIXER_STRIPS], usize)> {
@@ -1629,13 +1642,26 @@ impl Router {
         channels.into_iter().take(len)
     }
 
-    /// Mixer: level of each strip as the interface delivers it, for its CLIP light. Read
-    /// before any conversion to 48 kHz, whose filter would hide a short clipping.
+    /// Level of each input as the interface delivers it, for its raw meter and, for mixer
+    /// strips, its CLIP light. Read before conversion to 48 kHz, whose filter would hide
+    /// a short clipping.
     #[inline]
     fn meter_inputs(&self, sample: impl Fn(usize) -> f32, peaks: &mut [StripPeak; MIXER_STRIPS]) {
-        if let Self::Mixer { sources, len } = self {
-            for (&ch, p) in sources[..*len].iter().zip(peaks) {
-                p[0] = p[0].max(sample(ch).abs());
+        match self {
+            Self::Mixer { sources, len } => {
+                for (&ch, p) in sources[..*len].iter().zip(peaks) {
+                    p[0] = p[0].max(sample(ch).abs());
+                }
+            }
+            Self::Pair {
+                channel,
+                channel_2,
+                mode,
+            } => {
+                peaks[0][0] = peaks[0][0].max(sample(*channel).abs());
+                if mode.two_channels() {
+                    peaks[1][0] = peaks[1][0].max(sample(*channel_2).abs());
+                }
             }
         }
     }
@@ -1674,9 +1700,9 @@ impl Router {
         }
     }
 
-    /// The [`Bus`] of one 48 kHz frame; `sample(ch)` reads device channel `ch`,
-    /// `effects` returns an input through its effects, and its echoes. Mixer: `peaks`
-    /// gets each strip's level after its effects.
+    /// The [`Bus`] of one device frame; `sample(ch)` reads device channel `ch`,
+    /// `effects` returns an input through its effects, and its echoes. `peaks` gets the
+    /// levels of each input.
     #[inline]
     fn route(
         &self,
@@ -1692,11 +1718,17 @@ impl Router {
                 mode,
             } => {
                 let left = sample(*channel);
+                peaks[0][0] = peaks[0][0].max(left.abs());
+                let mut second = || {
+                    let right = sample(*channel_2);
+                    peaks[1][0] = peaks[1][0].max(right.abs());
+                    right
+                };
                 let [(a, echo_a), (b, echo_b)] = match mode {
                     // The effects of a single source are computed once.
                     InputMode::Mono => [effects.one(0, left); 2],
-                    InputMode::Stereo => effects.pair([left, sample(*channel_2)]),
-                    InputMode::Split => [effects.one(0, left), effects.one(1, sample(*channel_2))],
+                    InputMode::Stereo => effects.pair([left, second()]),
+                    InputMode::Split => [effects.one(0, left), effects.one(1, second())],
                 };
                 let send = |i: usize| (a + echo_a) * mix[0][i] + (b + echo_b) * mix[1][i];
                 [a, b, send(2), send(3), echo_a, echo_b]
@@ -1914,9 +1946,6 @@ impl Capture {
         tuned: Option<usize>,
         strip_peak: &mut [StripPeak; MIXER_STRIPS],
     ) {
-        if !self.mixer && tuned.is_none() {
-            return;
-        }
         for i in 0..frames {
             if let Some(ch) = tuned {
                 // Ring full -> drop: the tuner is late.
@@ -2457,8 +2486,22 @@ mod tests {
             pair.route(sample, &[[0.0; 4]; MIXER_STRIPS], dry, &mut peaks),
             [0.8, -0.25, 0.0, 0.0, 0.0, 0.0]
         );
-        assert_eq!(peaks, [[0.0; 2]; MIXER_STRIPS]);
+        // As they come in; what is sent is metered later on.
+        assert_eq!(peaks[..3], [[0.8, 0.0], [0.25, 0.0], [0.0; 2]]);
+        assert_eq!(pair.inputs(), 2);
+        let mut peaks = [[0.0; 2]; MIXER_STRIPS];
+        pair.meter_inputs(sample, &mut peaks);
+        assert_eq!(peaks[..2], [[0.8, 0.0], [0.25, 0.0]]);
+        let mono = Router::Pair {
+            channel: 3,
+            channel_2: 1,
+            mode: InputMode::Mono,
+        };
+        let mut peaks = [[0.0; 2]; MIXER_STRIPS];
+        mono.route(sample, &[[0.0; 4]; MIXER_STRIPS], dry, &mut peaks);
+        assert_eq!(peaks[..2], [[0.8, 0.0], [0.0; 2]], "one input");
 
+        let mut peaks = [[0.0; 2]; MIXER_STRIPS];
         let mut sources = [0; MIXER_STRIPS];
         sources[..3].copy_from_slice(&[1, 0, 3]);
         let mixer = Router::Mixer { sources, len: 3 };

@@ -327,7 +327,7 @@ pub(super) fn mixer_strip(
 
 /// Gain from the effects of an input to the mix: none while its tuner is open, which
 /// silences it for the band.
-fn sent_level(s: &MixerStrip, tuning: Option<bool>) -> f32 {
+pub(super) fn sent_level(s: &MixerStrip, tuning: Option<bool>) -> f32 {
     if tuning == Some(true) {
         0.0
     } else {
@@ -374,16 +374,16 @@ fn short_label(instrument: Instrument) -> &'static str {
 }
 
 /// Fader taper of the web console: cubic, fine resolution around 0 dB.
-fn fader_pos(gain: f32) -> f32 {
+pub(super) fn fader_pos(gain: f32) -> f32 {
     (gain.max(0.0) / MIXER_MAX_GAIN).cbrt().min(1.0)
 }
 
-fn fader_gain(pos: f32) -> f32 {
+pub(super) fn fader_gain(pos: f32) -> f32 {
     MIXER_MAX_GAIN * pos.clamp(0.0, 1.0).powi(3)
 }
 
 /// "+1.5", "0.0", "-12.0", "-inf" (the web console's readout).
-fn gain_readout(gain: f32) -> String {
+pub(super) fn gain_readout(gain: f32) -> String {
     if gain <= 1e-6 {
         return "-inf".into();
     }
