@@ -888,3 +888,70 @@ fn a_switched_off_interface_keeps_its_settings() {
         assert_eq!(app.settings.input_device, None);
     }
 }
+
+#[test]
+fn a_forgotten_input_is_told() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.input_device = Some("Monitor".into());
+    // Looking again changes nothing: the default input is still not the one chosen.
+    for _ in 0..2 {
+        app.set_devices(listing(&["Other"], None), false, |_| false);
+        assert_eq!(app.settings.input_device, None);
+        let notice = app.device_notice().expect("the musician is told");
+        assert!(notice.contains("Monitor is not offered"));
+    }
+    assert!(excess_height(&mut app, WINDOW) <= 0.0);
+
+    // A driver left out, so that another host is used, is told as well.
+    let mut fallback = listing(&["Other"], Some("X crashed."));
+    fallback.preferred = "WASAPI".into();
+    app.set_devices(fallback, false, |_| false);
+    let notice = app.device_notice().expect("the musician is told");
+    assert!(notice.contains("Monitor is not offered") && notice.contains("X crashed."));
+    assert!(excess_height(&mut app, WINDOW) <= 0.0);
+
+    // The names of another host mean nothing on the new one.
+    app.set_devices(listing(&["Other"], None), true, |_| false);
+    assert_eq!(app.settings.forgotten_input, None);
+}
+
+/// Looks for the devices, as at launch or with a click on refresh.
+fn look_again(app: &mut ClientApp, names: &[&str]) -> Option<Start> {
+    let (devices, rx) = std::sync::mpsc::channel();
+    app.await_listing(rx, false);
+    devices.send(Ok(listing(names, None))).unwrap();
+    app.poll_listing()
+}
+
+#[test]
+fn a_forgotten_input_that_is_back_is_selected_again() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.input_device = Some("Interface".into());
+    look_again(&mut app, &["Other"]);
+    assert_eq!(app.settings.input_device, None);
+    assert!(app.device_notice().is_some());
+
+    // The client is closed, then opened with the interface still off, then on.
+    let saved = serde_json::to_string(&app.settings).unwrap();
+    let mut app = ClientApp::with_settings(serde_json::from_str(&saved).unwrap(), false);
+    look_again(&mut app, &["Other"]);
+    assert!(app.device_notice().is_some(), "still told after a restart");
+    look_again(&mut app, &["Other", "Interface"]);
+    assert_eq!(app.settings.input_device.as_deref(), Some("Interface"));
+    assert_eq!(app.device_notice(), None);
+}
+
+/// Connect clicked while the devices are looked for, and the chosen input is gone.
+#[test]
+fn nobody_joins_with_another_input_without_being_told() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    app.settings.input_device = Some("Interface".into());
+    for start in [Start::Session, Start::Practice] {
+        app.start_when_listed = Some(start);
+        assert_eq!(look_again(&mut app, &["Other"]), None);
+        assert!(app.device_notice().is_some());
+    }
+    app.start_when_listed = Some(Start::Session);
+    let found = look_again(&mut app, &["Interface"]);
+    assert_eq!(found, Some(Start::Session));
+}

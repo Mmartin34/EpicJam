@@ -146,6 +146,9 @@ struct Settings {
     host: Option<String>,
     /// `None` = system default device.
     input_device: Option<String>,
+    /// The chosen input that is not offered anymore, until it is back or the musician chooses
+    /// again: without a word, the band would hear the default microphone.
+    forgotten_input: Option<String>,
     output_device: Option<String>,
     input_channel: usize,
     /// Second channel (stereo pair right side, or track 2).
@@ -243,6 +246,7 @@ impl Default for Settings {
             name: "musician".into(),
             host: None,
             input_device: None,
+            forgotten_input: None,
             output_device: None,
             input_channel: 0,
             input_channel_2: 1,
@@ -687,10 +691,12 @@ impl ClientApp {
     /// still counts: the selections are those of the host before it.
     fn await_listing(&mut self, rx: Receiver<Result<Listing>>, host_changed: bool) {
         let pending = self.listing.as_ref().is_some_and(|l| l.host_changed);
-        self.listing = Some(PendingListing {
-            rx,
-            host_changed: host_changed || pending,
-        });
+        let host_changed = host_changed || pending;
+        if !host_changed && self.settings.input_device.is_none() {
+            // It may be back: the choice again, unless this list says otherwise.
+            self.settings.input_device = self.settings.forgotten_input.take();
+        }
+        self.listing = Some(PendingListing { rx, host_changed });
     }
 
     /// Takes the listed devices. Returns what waited for them.
@@ -713,13 +719,16 @@ impl ClientApp {
                     // Names of the host before: they mean nothing on this one.
                     self.settings.input_device = None;
                     self.settings.output_device = None;
+                    self.settings.forgotten_input = None;
                     self.devices = DeviceList::default();
                 }
                 self.error = Some(format!("Cannot list audio devices: {e:#}"));
                 return None;
             }
         }
-        start
+        // The default microphone has just taken the place of the chosen input: the musician
+        // must be told before anyone hears it.
+        start.filter(|_| self.settings.forgotten_input.is_none())
     }
 
     fn set_devices(
@@ -739,7 +748,14 @@ impl ClientApp {
                 *sel = None;
             }
         };
+        let input = self.settings.input_device.clone();
         keep(&mut self.settings.input_device, &listing.devices.inputs);
+        if host_changed {
+            // The names of another host mean nothing here: nothing to tell.
+            self.settings.forgotten_input = None;
+        } else if self.settings.input_device.is_none() && input.is_some() {
+            self.settings.forgotten_input = input;
+        }
         keep(&mut self.settings.output_device, &listing.devices.outputs);
         self.devices = listing.devices;
     }
@@ -751,11 +767,26 @@ impl ClientApp {
         (!found && self.listing.is_none()).then_some(name)
     }
 
-    /// Why the audio interface is not there, and what to do.
+    /// What to know about the audio devices before connecting. An input no longer offered
+    /// must not hide a driver left out: that may be why it is gone.
     fn device_notice(&self) -> Option<String> {
         if !matches!(self.state, State::Idle) || self.listing.is_some() {
             return None;
         }
+        let forgotten = self.settings.forgotten_input.as_ref().map(|name| {
+            format!(
+                "{name} is not offered as an input anymore: the system default is selected \
+                 instead. Choose your input before you connect."
+            )
+        });
+        match (forgotten, self.interface_notice()) {
+            (Some(forgotten), Some(interface)) => Some(format!("{forgotten} {interface}")),
+            (forgotten, interface) => forgotten.or(interface),
+        }
+    }
+
+    /// Why the audio interface is not there, and what to do.
+    fn interface_notice(&self) -> Option<String> {
         let asio = audio::is_single_driver_host(&self.effective_host());
         let problem = self.devices.problem.as_deref();
         let mut text = match self.missing_input() {
@@ -1470,12 +1501,14 @@ impl ClientApp {
                     ui.end_row();
 
                     ui.label(RichText::new("Input").color(MUTED));
-                    device_combo(
+                    if device_combo(
                         ui,
                         "input",
                         &mut self.settings.input_device,
                         &self.devices.inputs,
-                    );
+                    ) {
+                        self.settings.forgotten_input = None;
+                    }
                     ui.end_row();
 
                     ui.label(RichText::new("Channels").color(MUTED));
@@ -2553,18 +2586,30 @@ fn eye_button(ui: &mut Ui, shown: bool) -> egui::Response {
     })
 }
 
-fn device_combo(ui: &mut Ui, id: &str, selected: &mut Option<String>, devices: &[DeviceInfo]) {
+/// Returns true when a device was clicked, even the one already selected.
+fn device_combo(
+    ui: &mut Ui,
+    id: &str,
+    selected: &mut Option<String>,
+    devices: &[DeviceInfo],
+) -> bool {
+    let mut clicked = false;
     let label = selected.as_deref().unwrap_or("System default").to_owned();
     egui::ComboBox::from_id_salt(id)
         .width((ui.available_width() - 10.0).clamp(160.0, 340.0))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "System default");
+            clicked |= ui
+                .selectable_value(selected, None, "System default")
+                .clicked();
             for d in devices {
                 let text = format!("{}  ({} ch)", d.name, d.channels);
-                ui.selectable_value(selected, Some(d.name.clone()), text);
+                clicked |= ui
+                    .selectable_value(selected, Some(d.name.clone()), text)
+                    .clicked();
             }
         });
+    clicked
 }
 
 /// Entry of the Channels menu that opens the input mixer.

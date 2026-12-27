@@ -84,7 +84,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   trait), `audio` (cpal streams, input mixer of up to 8 inputs mixed in the input
   callback, `AudioControls` atomics shared with the UI), `captured_amp` (Neural Amp Modeler
   `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
-  delivered, never waits for a block; built and freed on the UI thread only), `session`
+  delivered, never waits for a block; built and freed on the UI thread only),
+  `forced_quantum` (Linux: chosen buffer in place of a larger block size the computer forces, during a session or practice), `session`
   (one live connection, shared by CLI and GUI), `practice` (the same audio streams without a
   server: only the musician hears; never open together with a session), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
