@@ -585,8 +585,8 @@ are offered to both. The pictures are drawings made for EpicJam, which only sugg
 each amp; to see your own picture instead, put it in the same folder under the same name
 (`My amp.nam`, `My amp.jpg` or `.png`): it stays on your computer. **Drive** at 50 % plays it as it was captured, **Tone** and **Master**
 (the volume of the amp, for you and the band) come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
-speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
-always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
+speaker was captured too ("no cab" is understood). EpicJam plays captures at 48 kHz, whatever
+your interface runs at. Nearly all of them are made at that rate; for the others, the built-in amp is used and the client says so. A capture
 adds no latency, but takes some processor time, shown when hovering the name of the amp; one that is too
 heavy for your computer is refused, and so is one that was itself recorded late, by more than 1 ms. Playing them relies on
 [nam-rs](https://github.com/OpenSauce/nam-rs) (MIT).
@@ -601,7 +601,7 @@ the band's tempo), **Funk** (snappy, for sixteenth notes),
 **Strumming** (chords in a band: even and bright, lows left to the bass), **Fingerpicking** (full, each note heard) and **Ballad** (wide, much reverb) for an acoustic guitar;
 **Natural** (the voice itself, cleaned), **Pop / Rock** (even and clear, over the guitars), **Ballad** (soft, some reverb, a light echo on the beat) and **Slap echo** (one short echo, as in the fifties) for a voice. They replace the settings of its effects, except
 its cabinet file; those of an electric guitar or a bass use captured amps, most of which are to download first (above). Without them,
-or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the
+they use settings made for the built-in amp, and the
 client says so. After the download, the ready-made sounds in use change to the real amps by
 themselves; those whose settings you changed stay as they are.
 
