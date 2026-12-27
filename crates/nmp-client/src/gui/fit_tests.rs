@@ -293,6 +293,26 @@ fn connect_waits_for_the_end_of_practice() {
     assert_eq!(app.start_when_listed, None);
 }
 
+/// Practice clicked while the devices are looked for, then Enter in the password field: once
+/// the devices are there, the session must not end for practice.
+#[test]
+fn a_click_that_waited_does_not_end_a_session() {
+    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let (_server, answer) = std::sync::mpsc::channel();
+    for (state, starts) in [
+        (State::Idle, Some(Start::Practice)),
+        (State::Connecting(answer), None),
+    ] {
+        let (devices, rx) = std::sync::mpsc::channel();
+        app.await_listing(rx, false);
+        app.start_when_listed = Some(Start::Practice);
+        app.state = state;
+        devices.send(Ok(listing(&["Focusrite"], None))).unwrap();
+        assert_eq!(app.poll_listing(), starts);
+        assert_eq!(app.start_when_listed, None);
+    }
+}
+
 /// Practice is heard whatever the local monitor, whose settings come back after it.
 #[test]
 fn practice_has_its_own_volume() {

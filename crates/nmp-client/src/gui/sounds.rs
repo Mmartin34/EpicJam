@@ -1,5 +1,5 @@
 //! Sounds: all the effect settings of an input under one name. The ready-made ones of the
-//! electric guitar and of the bass (`ReadyMade`), and those the musician saves, kept with the client's
+//! guitars and of the bass (`ReadyMade`), and those the musician saves, kept with the client's
 //! settings. Menu of the Effects view, and its two small dialogs.
 
 use super::palette::*;
@@ -73,8 +73,9 @@ fn ready_made(sound: ReadyMade) -> (InputEffects, ReverbSend) {
 
 /// The same sound with a real amp, included with EpicJam (`included_amps`) or that it can
 /// download (`online_amps`): its name, and the effects around it. Set by measuring them next to the built-in version, for
-/// the same loudness and about the same balance of lows, mids and highs.
-fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
+/// the same loudness and about the same balance of lows, mids and highs. `None`: a sound
+/// without an amp.
+fn with_captured_amp(sound: ReadyMade) -> Option<(&'static str, InputEffects)> {
     // (file, drive, tone, level, EQ), the rest staying as it is.
     let (file, amount, tone, level_db, eq) = match sound {
         ReadyMade::Clean => ("1 Clean - Magnatone Super 59.nam", 0.45, 0.42, -0.5, None),
@@ -186,6 +187,7 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
             1.0,
             Some([5.0, 5.0, -4.0]),
         ),
+        ReadyMade::Strumming | ReadyMade::Fingerpicking | ReadyMade::Ballad => return None,
     };
     let mut effects = sound.settings().0;
     let drive = &mut effects.drive;
@@ -222,7 +224,7 @@ fn with_captured_amp(sound: ReadyMade) -> (&'static str, InputEffects) {
         ReadyMade::BassPunk => effects.compressor.amount = 0.25,
         _ => {}
     }
-    (file, effects)
+    Some((file, effects))
 }
 
 /// Name as it is saved: one line, not too long.
@@ -236,6 +238,7 @@ fn ready_made_for(instrument: &str) -> &'static [ReadyMade] {
     let source = [
         (Instrument::ElectricGuitar, Source::Guitar),
         (Instrument::Bass, Source::Bass),
+        (Instrument::AcousticGuitar, Source::Acoustic),
     ]
     .into_iter()
     .find(|(i, _)| i.key() == instrument);
@@ -288,9 +291,15 @@ impl ClientApp {
 
     /// With the real amp it was set for; see [`Self::fit_ready_made`] when it cannot play.
     fn load_ready_made(&mut self, input: usize, sound: ReadyMade) {
-        let (amp, effects) = with_captured_amp(sound);
-        self.set_sound(input, effects, ready_made(sound).1);
-        self.set_amp(input, amp.to_owned());
+        let (built_in, reverb) = ready_made(sound);
+        match with_captured_amp(sound) {
+            Some((amp, effects)) => {
+                self.set_sound(input, effects, reverb);
+                self.set_amp(input, amp.to_owned());
+            }
+            // The amp chosen here is the electric guitar's: left as it is.
+            None => self.set_sound(input, built_in, reverb),
+        }
         self.last_sound.clear();
     }
 
@@ -344,7 +353,7 @@ impl ClientApp {
             };
             let same = |s: &&ReadyMade| ready_made(**s) == (now, reverb);
             let sound = ReadyMade::of(source).iter().find(same);
-            let real = sound.map(|s| with_captured_amp(*s));
+            let real = sound.and_then(|s| with_captured_amp(*s));
             let Some((file, real)) = real.filter(|(file, _)| amp.is_empty() && there(file)) else {
                 return false;
             };
@@ -380,7 +389,7 @@ impl ClientApp {
             let same_amp = if now.amp.is_empty() {
                 now.effects == built_in
             } else {
-                with_captured_amp(*s) == (&now.amp, now.effects)
+                with_captured_amp(*s) == Some((&now.amp, now.effects))
             };
             same_amp && now.reverb == reverb
         };
@@ -691,6 +700,7 @@ pub(super) mod tests {
                 "bass",
                 &["Clean", "Sixties", "Funk", "Rock", "Punk rock", "Metal"],
             ),
+            ("acoustic-guitar", &["Strumming", "Fingerpicking", "Ballad"]),
             ("voice", &[]),
         ] {
             app.settings.instruments[0] = key.into();
@@ -700,7 +710,10 @@ pub(super) mod tests {
                 let (effects, reverb) = ready_made(sound);
                 app.set_sound(0, effects, reverb);
                 assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
-                assert!(app.input_effects()[0].cabinet.on, "{key}: {sound:?}");
+                let heard = app.input_effects()[0];
+                let cabinet = key != "acoustic-guitar";
+                assert_eq!(heard.cabinet.on, cabinet, "{key}: {sound:?}");
+                assert!(heard.eq.on || cabinet, "{key}: {sound:?}");
             }
         }
         // Each instrument kept its own.
@@ -708,6 +721,20 @@ pub(super) mod tests {
         assert_eq!(app.sound_name(0).as_deref(), Some("Lead"));
         app.settings.instruments[0] = "bass".into();
         assert_eq!(app.sound_name(0).as_deref(), Some("Metal"));
+    }
+
+    #[test]
+    fn an_acoustic_sound_leaves_the_amp_of_the_electric_guitar() {
+        let mut app = app();
+        app.settings.instruments[0] = "acoustic-guitar".into();
+        *app.amp_mut(0) = "mine.nam".into();
+        for &sound in ReadyMade::of(Source::Acoustic) {
+            app.load_ready_made(0, sound);
+            app.send_effects();
+            assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
+            assert_eq!(app.amp_mut(0), "mine.nam");
+            assert!(app.effects_of(0).1.on, "its reverb is heard");
+        }
     }
 
     #[test]
@@ -723,7 +750,7 @@ pub(super) mod tests {
             let bass = ReadyMade::of(Source::Bass).contains(&sound);
             let instrument = if bass { "bass" } else { "electric-guitar" };
             app.settings.instruments[0] = instrument.into();
-            let (file, effects) = with_captured_amp(sound);
+            let (file, effects) = with_captured_amp(sound).unwrap();
             // One speaker: the one of the capture, or the cabinet.
             let speaker = file.starts_with("6 Bass - RiffSmith");
             assert!(effects.drive.on, "{sound:?}");
@@ -781,7 +808,7 @@ pub(super) mod tests {
         let mut app = app();
         app.amps.folder = Some(folder.clone());
         app.settings.instruments[0] = "electric-guitar".into();
-        let (file, effects) = with_captured_amp(ReadyMade::PunkRock);
+        let (file, effects) = with_captured_amp(ReadyMade::PunkRock).unwrap();
         let any = crate::captured_amp::tests::standard_file();
         std::fs::write(folder.join(file), any).unwrap();
         refuse_as_too_heavy(&mut app, file);
@@ -843,7 +870,7 @@ pub(super) mod tests {
             app.controls.set_input_rate(48_000);
             app.upgrade_ready_made();
             app.send_effects();
-            let real = |sound| with_captured_amp(sound).0;
+            let real = |sound| with_captured_amp(sound).unwrap().0;
             assert_eq!(app.amp(0), real(ReadyMade::PunkRock));
             assert!(app.effects_mut(0).0.bypass, "still comparing");
             assert_eq!(app.sound_name(0).as_deref(), Some("Punk rock"));

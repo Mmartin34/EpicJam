@@ -703,7 +703,9 @@ impl ClientApp {
         };
         let host_changed = pending.host_changed;
         self.listing = None;
-        let start = self.start_when_listed.take();
+        // Only if nothing was started meanwhile (Enter in the password field connects at once).
+        let idle = matches!(self.state, State::Idle);
+        let start = self.start_when_listed.take().filter(|_| idle);
         match result {
             Ok(listing) => self.set_devices(listing, host_changed, is_asio_driver),
             Err(e) => {
@@ -796,6 +798,8 @@ impl ClientApp {
 
     fn connect(&mut self, ctx: &egui::Context) {
         self.error = None;
+        // A click on Practice that still waits must not end this session later.
+        self.start_when_listed = None;
         self.invited = false;
         let (tx, rx) = mpsc::channel();
         let server = self.settings.server.trim().to_owned();

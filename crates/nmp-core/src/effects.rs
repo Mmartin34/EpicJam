@@ -311,13 +311,20 @@ pub enum ReadyMade {
     BassPunk,
     /// Growling and heavy: distorted above, its lows whole, under a wall of guitars.
     BassMetal,
+    /// Chords strummed in a band: even, bright, its lows left to the bass.
+    Strumming,
+    /// Picked with the fingers: full and close, each note heard.
+    Fingerpicking,
+    /// Slow songs, a guitar hardly accompanied: wide, with much reverb.
+    Ballad,
 }
 
 impl ReadyMade {
     /// Those of an instrument.
     pub fn of(source: Source) -> &'static [Self] {
         match source {
-            Source::Voice | Source::Acoustic => &[],
+            Source::Voice => &[],
+            Source::Acoustic => &[Self::Strumming, Self::Fingerpicking, Self::Ballad],
             Source::Guitar => &[
                 Self::Clean,
                 Self::Jazz,
@@ -355,6 +362,9 @@ impl ReadyMade {
             Self::Lead => "Lead",
             Self::BassSixties => "Sixties",
             Self::BassRock => "Rock",
+            Self::Strumming => "Strumming",
+            Self::Fingerpicking => "Fingerpicking",
+            Self::Ballad => "Ballad",
         }
     }
 
@@ -367,6 +377,7 @@ impl ReadyMade {
             | Self::BassRock
             | Self::BassPunk
             | Self::BassMetal => (self.bass(), 0.0),
+            Self::Strumming | Self::Fingerpicking | Self::Ballad => self.acoustic(),
             _ => self.guitar(),
         }
     }
@@ -438,6 +449,27 @@ impl ReadyMade {
             _ => e.compressor.level_db = 2.0,
         }
         e
+    }
+
+    /// The boom of the body is turned down by the EQ, not by the low cut: that one would hold
+    /// back the body of the lowest notes.
+    fn acoustic(self) -> (InputEffects, f32) {
+        let mut e = InputEffects::default();
+        e.compressor.on = true;
+        e.eq.on = true;
+        // Fewer mids: the nasal side of a pickup under the saddle.
+        let (amount, level_db, eq, reverb) = match self {
+            Self::Strumming => (0.5, 1.5, [-4.0, -3.0, 3.0], 0.12),
+            Self::Fingerpicking => (0.35, 0.5, [-1.0, -3.0, 2.0], 0.2),
+            _ => (0.4, 0.0, [-2.0, -2.0, 1.0], 0.45),
+        };
+        (e.compressor.amount, e.compressor.level_db) = (amount, level_db);
+        [e.eq.low_db, e.eq.mid_db, e.eq.high_db] = eq;
+        if self == Self::Ballad {
+            e.chorus.on = true;
+            e.chorus.depth = 0.25;
+        }
+        (e, reverb)
     }
 
     fn guitar(self) -> (InputEffects, f32) {
@@ -2414,6 +2446,56 @@ mod tests {
         }
     }
 
+    /// Choosing one after the soundcheck does not change the balance of the band.
+    #[test]
+    fn acoustic_sounds_are_as_loud_as_the_guitar_alone() {
+        use crate::loudness::{LoudnessMeter, TARGET_LOUDNESS};
+        // A chord strummed twice a second: six strings, one after the other.
+        let strings = [82.4, 123.5, 164.8, 207.7, 246.9, 329.6];
+        let chord = |i: usize| -> f32 {
+            let string = |(n, hz): (usize, &f32)| {
+                let t = (i % (RATE / 2)) as f32 / RATE as f32 - 0.008 * n as f32;
+                if t < 0.0 {
+                    return 0.0;
+                }
+                (1..12)
+                    .map(|k| {
+                        let k = k as f32;
+                        let turn = (hz * k * t).fract();
+                        (-(1.0 + 0.6 * k) * t).exp() / k * (std::f32::consts::TAU * turn).sin()
+                    })
+                    .sum::<f32>()
+            };
+            strings.iter().enumerate().map(string).sum()
+        };
+        let chords: Vec<f32> = (0..4 * RATE).map(chord).collect();
+        // As the soundcheck hears it.
+        let run = |settings: InputEffects, level: f32| -> f32 {
+            let mut c = chain(|s| {
+                *s = settings;
+                s.source = Source::Acoustic;
+            });
+            let y: Vec<f32> = chords.iter().map(|x| c.process(level * x, 1.0).0).collect();
+            assert!(y.iter().all(|y| y.abs() < 1.0));
+            let mut meter = LoudnessMeter::default();
+            for frame in y.chunks(64) {
+                meter.feed_loudness(frame.iter().copied());
+            }
+            meter.measurement().loudness_db.unwrap()
+        };
+        let plain = run(InputEffects::default(), 0.05);
+        // Softer, the compressor brings the guitar up; louder, it holds it back.
+        for (played, most) in [(-4.0, 3.0), (0.0, 0.5), (2.0, 1.5)] {
+            let level = 0.05 * 10f32.powf((TARGET_LOUDNESS + played - plain) / 20.0);
+            let alone = run(InputEffects::default(), level);
+            for &sound in ReadyMade::of(Source::Acoustic) {
+                let db = run(sound.settings().0, level) - alone;
+                println!("{} at {alone:.1} dB: {db:+.1} dB", sound.name());
+                assert!(db.abs() < most, "{sound:?} at {alone} dB: {db} dB");
+            }
+        }
+    }
+
     /// Behind a note that is held, the gate is open: the drive must not bring the hiss of
     /// the pickups up to it.
     #[test]
@@ -2587,7 +2669,11 @@ mod tests {
             .flat_map(|&sound| bass.map(|(hz, most)| (Source::Bass, sound, hz, most)));
         let guitar = (ReadyMade::of(Source::Guitar).iter())
             .flat_map(|&sound| guitar.map(|(hz, most)| (Source::Guitar, sound, hz, most)));
-        for (source, sound, hz, most) in bass.chain(guitar) {
+        // From its low E up, without the low cut a driven guitar needs.
+        let acoustic = (ReadyMade::of(Source::Acoustic).iter()).flat_map(|&sound| {
+            [82.4, 110.0, 146.8, 220.0, 440.0].map(|hz| (Source::Acoustic, sound, hz, 1.0))
+        });
+        for (source, sound, hz, most) in bass.chain(guitar).chain(acoustic) {
             let mut c = chain(|s| {
                 *s = sound.settings().0;
                 s.source = source;
