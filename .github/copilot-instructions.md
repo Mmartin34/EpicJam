@@ -85,7 +85,7 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   callback, `AudioControls` atomics shared with the UI), `captured_amp` (Neural Amp Modeler
   `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
   delivered, never waits for a block; built and freed on the UI thread only),
-  `forced_quantum` (Linux: chosen buffer in place of the block size the computer forces, during a session), `session`
+  `forced_quantum` (Linux: chosen buffer in place of a larger block size the computer forces, during a session), `session`
   (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`

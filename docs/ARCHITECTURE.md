@@ -760,7 +760,7 @@ it is for visual cues, not for sync.
   and output in the same graph cycle, real-time audio threads), chosen automatically,
   ALSA as fallback. `PIPEWIRE_QUANTUM` would override the chosen buffer: it is taken out
   of the environment at launch and only used for "Driver default". When the
-  computer forces another size (Ubuntu Studio: 1024 at each login), the chosen buffer takes
+  computer forces a larger size (Ubuntu Studio: 1024 at each login), the chosen buffer takes
   its place in `clock.force-quantum` while a session runs; the setting is put back once the
   streams are closed (`forced_quantum`, with `pw-metadata`, never from a callback). Outputs are not listed
   as inputs (cpal offers their monitor). Built on the oldest targeted Ubuntu (26.04 LTS)

@@ -630,7 +630,7 @@ Without a port, the server's default audio port 7400 is used.
   client looks for devices is left out, and the window still opens.
 * **Linux: PipeWire** is used automatically, with the **Buffer** chosen in the client
   (`PIPEWIRE_QUANTUM`, set to 1024 by Ubuntu Studio, is only used with **Driver default**).
-  When the computer forces another quantum (`clock.force-quantum`, as Ubuntu Studio does),
+  When the computer forces a larger quantum (`clock.force-quantum`, as Ubuntu Studio does),
   yours takes its place while you are connected, for the other applications too, and the
   computer's setting is put back when you leave.
 * Run your interface at **48 kHz** if it can (otherwise the client converts, ~0.5 ms).

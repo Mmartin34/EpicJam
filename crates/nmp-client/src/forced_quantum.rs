@@ -1,4 +1,4 @@
-//! Makes PipeWire use the chosen buffer on a computer that forces another block size,
+//! Makes PipeWire use the chosen buffer on a computer that forces a larger block size,
 //! for the time of a session.
 //!
 //! Ubuntu Studio forces 1024 frames (21 ms) at each login, whatever the applications ask
@@ -6,7 +6,8 @@
 //! computer (`clock.force-quantum`), and in each application (`PIPEWIRE_QUANTUM`). Lifting
 //! the first is not enough: a browser that plays would still impose its 1024 on the sound
 //! card. The chosen buffer is thus forced in its place, and the computer's setting is put
-//! back when the session ends.
+//! back when the session ends. A smaller forced size is left as it is: replacing it would
+//! add latency.
 //!
 //! Runs `pw-metadata` (part of PipeWire): only when a session starts and ends, never
 //! from an audio callback.
@@ -23,7 +24,7 @@ pub struct SessionQuantum {
 }
 
 impl SessionQuantum {
-    /// Forces `buffer`, the size chosen in the client, if the computer forces another one.
+    /// Forces `buffer`, the size chosen in the client, if the computer forces a larger one.
     /// `applications`: the size its applications are told to force, if any. Without
     /// `pw-metadata`, the session goes on with the computer's setting.
     pub fn force(buffer: u32, applications: Option<u32>) -> Option<Self> {
@@ -56,11 +57,11 @@ impl Drop for SessionQuantum {
     }
 }
 
-/// Does the computer (0: no) or its applications force another size than `buffer`?
+/// Does the computer (0: no) or its applications force a larger size than `buffer`?
 fn in_the_way(computer: u32, applications: Option<u32>, buffer: u32) -> bool {
     match computer {
-        0 => applications.is_some_and(|a| a != buffer),
-        forced => forced != buffer,
+        0 => applications.is_some_and(|a| a > buffer),
+        forced => forced > buffer,
     }
 }
 
@@ -106,11 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn leaves_a_computer_that_forces_nothing_else() {
+    fn only_a_larger_size_is_in_the_way() {
         assert!(in_the_way(1024, None, 128));
         assert!(in_the_way(0, Some(1024), 128));
         assert!(!in_the_way(0, None, 128));
         assert!(!in_the_way(0, Some(128), 128));
         assert!(!in_the_way(128, Some(1024), 128));
+        // Replacing a smaller size would add latency.
+        assert!(!in_the_way(64, None, 128));
+        assert!(!in_the_way(0, Some(64), 128));
     }
 }
