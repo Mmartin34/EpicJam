@@ -470,8 +470,9 @@ jitter buffer, device block and dropouts; a click on it opens Diagnostics.
 **Practice**, next to Connect, plays your inputs with their effects to you alone: no server, no
 password, nothing is sent. Choose your sounds, set your mixer or tune, then **Stop practice** and
 **Connect**: your settings stay. Practice and a session cannot use the sound card together, so each
-one waits for the end of the other. In practice the bar at the bottom shows its own volume (your
-**Local monitor** does not change), the level in your headphones and the delay with which you hear
+one waits for the end of the other. In practice the bar at the bottom shows its own **Practice
+volume** (how loud you hear yourself, on headphones or speakers: neither your **Local monitor** nor
+what the band will hear changes), the level you hear and the delay with which you hear
 yourself (your sound card's, and the short wait between its input and its output). Switch your interface's direct monitoring off, or the plain sound covers the
 effects, and use headphones: a microphone near speakers howls. The metronome comes from the server:
 there is none in practice.
@@ -533,7 +534,11 @@ taller window gives longer faders. The mix goes on whatever the view shown.
 
 **Effects**: your inputs on the left, the effects of the chosen one on the right, each with
 its switch and knobs (drag up or down, double-click for the default), and **All effects** to
-compare with the plain sound. Each input has its own, in the order the sound goes through
+compare with the plain sound. Under the list, the level and the tuner of the chosen input, the
+same as in *You send* and Mixer: **Input gain** (with the mixer, the **Fader** of its strip), its
+level as it comes **In** from your interface and as it goes **Out** after the effects and that
+gain, and **Tune**. The gain comes after the amp: it changes how loud you are, not how much the amp
+distorts. Each input has its own effects, in the order the sound goes through
 them. For a voice:
 
 - **Low cut**: removes pops, rumble and stand noise.
@@ -578,8 +583,8 @@ are not part of EpicJam. Many others are free, for example on
 **Open the folder…** shows where you choose an amp. A guitar is not offered the bass amps, nor the other way round; your own files
 are offered to both. The pictures are drawings made for EpicJam, which only suggest the look of
 each amp; to see your own picture instead, put it in the same folder under the same name
-(`My amp.nam`, `My amp.jpg` or `.png`): it stays on your computer. **Drive** at 50 % plays it as it was captured, **Tone** and **Level**
-come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
+(`My amp.nam`, `My amp.jpg` or `.png`): it stays on your computer. **Drive** at 50 % plays it as it was captured, **Tone** and **Master**
+(the volume of the amp, for you and the band) come after it. The cabinet switches itself off when the file, or its name ("cab"), says that the
 speaker was captured too ("no cab" is understood). A capture only plays at the rate it was made at, nearly
 always 48 kHz: set your interface to it, or the built-in amp is used and the client says so. It
 adds no latency, but takes some processor time, shown when hovering the name of the amp; one that is too

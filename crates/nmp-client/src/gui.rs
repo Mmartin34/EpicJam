@@ -56,6 +56,7 @@ mod files;
 #[cfg(test)]
 mod fit_tests;
 mod included_amps;
+mod input_panel;
 mod layout;
 mod levels;
 mod mixer_strip;
@@ -378,6 +379,8 @@ pub struct ClientApp {
     input_meter: f32,
     input_meter_2: f32,
     output_meter: f32,
+    /// Of each input, as it comes from the interface.
+    raw_meters: [f32; MIXER_STRIPS],
     /// Of the mixer's strips: after the effects, before the fader (applied when drawn, so
     /// that the meter follows it at once).
     mixer_meters: [f32; MIXER_STRIPS],
@@ -539,6 +542,7 @@ impl ClientApp {
             input_meter: 0.0,
             input_meter_2: 0.0,
             output_meter: 0.0,
+            raw_meters: [0.0; MIXER_STRIPS],
             mixer_meters: [0.0; MIXER_STRIPS],
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
             mixer_clips: [None; MIXER_STRIPS],
@@ -998,6 +1002,8 @@ impl ClientApp {
             if input >= CLIP_PEAK {
                 self.mixer_clips[i] = Some(now);
             }
+            let raw = &mut self.raw_meters[i];
+            *raw = (*raw * METER_DECAY).max(input);
             *m = (*m * METER_DECAY).max(peak);
             if peak >= hold.0 || now.duration_since(hold.1) > PEAK_HOLD {
                 *hold = (peak, now);

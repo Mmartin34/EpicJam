@@ -273,11 +273,7 @@ impl ClientApp {
     fn tuner_row(&mut self, ui: &mut Ui) {
         let playing = self.playing();
         let strips = self.mixer_strip_count();
-        let (inputs, what) = match (strips, self.two_tracks()) {
-            (0, false) => (1, ""),
-            (0, true) => (2, "Track"),
-            _ => (strips, "Input"),
-        };
+        let inputs = self.effect_inputs();
         let tunable: Vec<usize> = (0..inputs)
             .filter(|&i| tuner_panel::is_tunable(self.input_instrument(i)))
             .collect();
@@ -319,12 +315,7 @@ impl ClientApp {
             }
         });
         if let Some(i) = clicked {
-            let name = if what.is_empty() {
-                "Your input".to_owned()
-            } else {
-                format!("{what} {}", i + 1)
-            };
-            self.toggle_tuner(i, name);
+            self.toggle_tuner(i, self.tuner_name(i));
         }
     }
 }

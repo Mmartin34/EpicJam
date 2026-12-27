@@ -106,7 +106,7 @@ impl ClientApp {
         fader_scale(ui.painter(), strips_rect.left() - 4.0, fader);
         debug_assert!(count <= MIXER_STRIPS);
         match asked {
-            Some((StripAction::Tune, i)) => self.toggle_tuner(i, format!("Input {}", i + 1)),
+            Some((StripAction::Tune, i)) => self.toggle_tuner(i, self.tuner_name(i)),
             Some((StripAction::Effects, i)) => self.open_effects(i),
             None => {}
         }

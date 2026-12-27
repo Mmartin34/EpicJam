@@ -83,7 +83,8 @@ generation) are deterministic and tested without sockets or sound cards.
 
 On the client, `session.rs` owns one live connection (cpal streams + network
 threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`; its
-levels, Mixer and Effects views in `gui/levels.rs`, `gui/mixer_view.rs` and `gui/effects.rs`)
+levels, Mixer and Effects views in `gui/levels.rs`, `gui/mixer_view.rs` and `gui/effects.rs`,
+with the level and tuner of the chosen input in `gui/input_panel.rs`)
 never touches samples: live settings (gains, test tone) and meters go through
 `AudioControls` atomics read once per audio callback; the blocking handshake runs on
 a helper thread so the window stays responsive. The cards of its Setup and Diagnostics views follow a user layout
@@ -426,7 +427,9 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   sum of inputs can exceed full scale: below the knee the mix is sent bit-exact, as
   without the mixer, and the Sent meters read before the limiter so that a mix too hot
   still shows above 0 dBFS. A strip's meter shows its level after the effects, with the
-  fader and mute applied by the UI; its CLIP light watches the raw input. Sample by sample, no buffer: no added latency, and the
+  fader and mute applied by the UI; its CLIP light watches the raw input. The raw level is
+  measured without the mixer too (one `max` per sample and input, an atomic per callback), for the
+  In meter of the Effects view (`gui/input_panel.rs`). Sample by sample, no buffer: no added latency, and the
   protocol, the upload and the server are unchanged. The band hears the musician's
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
   the console, `instrument_pictures.rs`) is a label for the musician: the server

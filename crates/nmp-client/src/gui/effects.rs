@@ -1,5 +1,6 @@
-//! The Effects view: the inputs on the left, the effects of the chosen one on the right,
-//! one card per effect (switch and knobs), in the order the sound goes through them.
+//! The Effects view: on the left the inputs, and the level and tuner of the chosen one
+//! (`input_panel`); on the right its effects, one card per effect (switch and knobs), in the
+//! order the sound goes through them.
 //!
 //! Which effects an input has depends on its instrument ([`effects_for`]). To add one: a
 //! variant of [`Effect`], its settings and sound in `nmp_core::effects`, and its card in
@@ -7,7 +8,7 @@
 
 use super::palette::*;
 use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{amp_block, amps, cabinets, toggle, ClientApp, State, View, GAP};
+use super::{amp_block, amps, cabinets, input_panel, toggle, ClientApp, State, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
 use crate::instrument_pictures as pictures;
 use eframe::egui::{
@@ -23,6 +24,8 @@ use nmp_core::instrument::Instrument;
 const LIST_W: f32 = 200.0;
 const SIDE_BY_SIDE_WIDTH: f32 = 560.0;
 const INPUT_H: f32 = 44.0;
+/// In a low window with many inputs: their names alone.
+const LOW_INPUT_H: f32 = 28.0;
 const HEAD_H: f32 = 38.0;
 /// Card of an effect: at least this wide, room for three knobs.
 const EFFECT_MIN_W: f32 = 142.0;
@@ -371,25 +374,47 @@ impl ClientApp {
         self.close_gallery();
     }
 
-    /// `height`: what the window offers; both cards take all of it.
+    /// `height`: what the window offers; both columns take all of it.
     pub(super) fn effects_view(&mut self, ui: &mut Ui, height: f32) {
         let count = self.effect_inputs();
         // An input can go away: another interface, or other channels.
         self.effects_input = self.effects_input.min(count - 1);
         self.take_dropped_files(ui);
         let width = ui.available_width();
-        let list = 2.0 * EDGE + TITLE_H + count as f32 * INPUT_H;
+        let list = |row: f32| 2.0 * EDGE + TITLE_H + count as f32 * row;
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
         if width >= SIDE_BY_SIDE_WIDTH {
             let room = width - LIST_W - GAP;
-            let height = height.max(list).max(self.effects_height(room));
+            let panel = input_panel::HEIGHT;
+            let height = height
+                .max(list(LOW_INPUT_H) + GAP + panel)
+                .max(self.effects_height(room));
             ui.horizontal_top(|ui| {
-                card(ui, vec2(LIST_W, height), |ui| self.input_list(ui, count));
+                ui.vertical(|ui| {
+                    let room = height - GAP - panel;
+                    let row = if room >= list(INPUT_H) {
+                        INPUT_H
+                    } else {
+                        LOW_INPUT_H
+                    };
+                    card(ui, vec2(LIST_W, room), |ui| self.input_list(ui, count, row));
+                    // After the list: it is for the input just chosen there.
+                    card(ui, vec2(LIST_W, panel), |ui| {
+                        self.input_panel(ui, self.effects_input)
+                    });
+                });
                 card(ui, vec2(room, height), |ui| self.effect_cards(ui));
             });
         } else {
-            card(ui, vec2(width, list), |ui| self.input_list(ui, count));
-            let height = (height - list - GAP).max(self.effects_height(width));
+            let list = list(INPUT_H);
+            card(ui, vec2(width, list), |ui| {
+                self.input_list(ui, count, INPUT_H)
+            });
+            let panel = input_panel::HEIGHT;
+            card(ui, vec2(width, panel), |ui| {
+                self.input_panel(ui, self.effects_input)
+            });
+            let height = (height - list - panel - 2.0 * GAP).max(self.effects_height(width));
             card(ui, vec2(width, height), |ui| self.effect_cards(ui));
         }
     }
@@ -411,10 +436,11 @@ impl ClientApp {
         }
     }
 
-    fn input_list(&mut self, ui: &mut Ui, count: usize) {
+    /// `row`: height of an input, [`INPUT_H`] or [`LOW_INPUT_H`].
+    fn input_list(&mut self, ui: &mut Ui, count: usize, row: f32) {
         title(ui, "Inputs", "");
         for input in 0..count {
-            let size = vec2(ui.available_width(), INPUT_H);
+            let size = vec2(ui.available_width(), row);
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             let shown = input == self.effects_input;
             let fill = if shown {
@@ -440,14 +466,16 @@ impl ClientApp {
                 Some(on) => on,
             };
             let builder = egui::UiBuilder::new()
-                .max_rect(frame.shrink2(vec2(8.0, 4.0)))
+                .max_rect(frame.shrink2(vec2(8.0, if row < INPUT_H { 2.0 } else { 4.0 })))
                 .layout(Layout::left_to_right(Align::Center));
             let mut ui = ui.new_child(builder);
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
             ui.add(egui::WidgetAtom::new(pictures::atom(instrument, 16.0)));
             ui.vertical(|ui| {
                 let name = format!("{} {}", input + 1, instrument.label());
-                for (text, size, color) in [(name, 13.0, FG), (names, 11.0, DIM)] {
+                let lines = [(name, 13.0, FG), (names, 11.0, DIM)];
+                let shown = if row < INPUT_H { 1 } else { 2 };
+                for (text, size, color) in lines.into_iter().take(shown) {
                     let text = RichText::new(text).size(size).color(color);
                     // Not selectable: the text must not take the clicks of its line.
                     ui.add(egui::Label::new(text).selectable(false).truncate());
