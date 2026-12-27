@@ -466,9 +466,9 @@ pub mod tests {
         WORK.with(Cell::get) - before
     }
 
-    /// The network of most captures ("standard" WaveNet), with made-up weights: its cost is
-    /// the real one, its sound is nobody's.
-    pub fn standard_file() -> String {
+    /// The network of most captures ("standard" WaveNet), at `rate`, with made-up weights:
+    /// its cost is the real one, its sound is nobody's.
+    pub fn standard_file_at(rate: u32) -> String {
         let mut seed = 1u32;
         let mut weights: Vec<f32> = (0..13_801)
             .map(|_| {
@@ -486,7 +486,7 @@ pub mod tests {
             })
         };
         serde_json::json!({
-            "version": "0.5.4", "architecture": "WaveNet", "sample_rate": 48_000,
+            "version": "0.5.4", "architecture": "WaveNet", "sample_rate": rate,
             "metadata": { "gear_type": "amp" },
             "config": {
                 "layers": [layers(1, 8, 16, false), layers(16, 1, 8, true)],
@@ -495,6 +495,10 @@ pub mod tests {
             "weights": weights,
         })
         .to_string()
+    }
+
+    pub fn standard_file() -> String {
+        standard_file_at(48_000)
     }
 
     pub fn standard() -> AmpFile {

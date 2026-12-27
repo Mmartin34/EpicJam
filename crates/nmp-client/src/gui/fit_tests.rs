@@ -676,9 +676,8 @@ fn the_amps_fit_with_the_offer_of_real_ones() {
 fn the_longest_message_about_an_amp_fits() {
     let mut app = app(View::Effects, 2, InputMode::Mono, false);
     app.settings.instruments[0] = "electric-guitar".into();
-    let text = "Built-in amp used instead: this one was captured at 48 kHz and your interface \
-                runs at 44.1 kHz. Change it in the interface's control panel. Then choose this \
-                sound again.";
+    let text = "Built-in amp used instead: this one was captured at 44.1 kHz and EpicJam \
+                plays every capture at 48 kHz. Then choose this sound again.";
     app.set_amp_notice(0, text.into());
     assert_fits(&mut app, WINDOW, "amp message");
     let text = "Built-in amp used instead. 3 Crunch - Magnatone Super 59 pushed is not on this \

@@ -6,7 +6,6 @@ use super::palette::*;
 use super::{card_frame, online_amps, ClientApp, MIXER_STRIPS};
 use crate::audio::ReverbSend;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::effects::{Eq, InputEffects, ReadyMade, Source};
 use nmp_core::instrument::Instrument;
 
@@ -311,10 +310,10 @@ impl ClientApp {
     }
 
     /// The ready-made sounds whose real amp cannot play here become their built-in version:
-    /// the settings made for one amp are wrong for another. Checked at every redraw: the rate
-    /// of the interface is only known once it is opened. An amp found too heavy may only have
-    /// been measured at a bad time: that is no reason to change what is saved. `true` if there
-    /// were some.
+    /// the settings made for one amp are wrong for another. Checked at every redraw: an
+    /// amp's file can arrive or change after the sound was saved. An amp found too heavy may
+    /// only have been measured at a bad time: that is no reason to change what is saved.
+    /// `true` if there were some.
     pub(super) fn fit_ready_made(&mut self) -> bool {
         let mut changed = false;
         for input in 0..self.effect_inputs() {
@@ -346,10 +345,6 @@ impl ClientApp {
     /// input, play them from now on. Only those left as they are: once a knob was turned, it is
     /// the musician's own sound.
     pub(super) fn upgrade_ready_made(&mut self) {
-        // At another rate, the built-in version is the right one.
-        if self.controls.input_rate().is_some_and(|r| r != SAMPLE_RATE) {
-            return;
-        }
         let folder = self.amps.folder();
         let there = |amp: &str| online_amps::find(amp).is_some() && folder.join(amp).exists();
         let upgrade = |source, effects: &mut InputEffects, reverb: ReverbSend, amp: &mut String| {
@@ -782,9 +777,13 @@ pub(super) mod tests {
             assert!(app.amps.get(file).is_some(), "{file} is not played");
             assert_eq!(app.effects_mut(0).0.drive, effects.drive);
             assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
-            // An interface at another rate, known only once it is opened, cannot play it.
+            // A capture made at another rate cannot play, whatever the interface runs at.
+            // On disk and in the cache: choosing the sound again reads the file again.
+            use super::super::amps::tests::as_captured_at;
+            let other = crate::captured_amp::tests::standard_file_at(44_100);
             for choose_again in [false, true] {
-                app.controls.set_input_rate(44_100);
+                std::fs::write(folder.join(file), other.as_bytes()).unwrap();
+                as_captured_at(&mut app, file, 44_100);
                 if choose_again {
                     app.load_ready_made(0, sound);
                 }
@@ -799,7 +798,11 @@ pub(super) mod tests {
                 app.send_effects();
                 assert!(app.amp_warning(0).is_some(), "still said");
             }
-            app.controls.set_input_rate(48_000);
+            std::fs::write(
+                folder.join(file),
+                crate::captured_amp::tests::standard_file(),
+            )
+            .unwrap();
             app.load_ready_made(0, sound);
             app.send_effects();
             assert_eq!((app.amp(0), app.amp_warning(0)), (file, None));
@@ -871,10 +874,6 @@ pub(super) mod tests {
                 let any = crate::captured_amp::tests::standard_file();
                 std::fs::write(folder.join(amp.name), any).unwrap();
             }
-            app.controls.set_input_rate(44_100);
-            app.upgrade_ready_made();
-            assert_eq!(app.amp(0), "", "it could not play them");
-            app.controls.set_input_rate(48_000);
             app.upgrade_ready_made();
             app.send_effects();
             let real = |sound| with_captured_amp(sound).unwrap().0;

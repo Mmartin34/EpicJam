@@ -3,13 +3,13 @@
 //! Some devices only run at another rate (many guitar multi-effects are 44.1 kHz only):
 //! these converters run inside the audio callbacks.
 //!
-//! Design: polyphase **windowed-sinc** interpolation (32 taps, Blackman window, 256
-//! phases linearly interpolated). Flat to ~19 kHz with aliasing below about -70 dB,
-//! for a fixed delay of 16 input samples (0.33 ms at 48 kHz). A cubic interpolator
-//! would save ~0.3 ms but audibly dulls cymbals and backing tracks (several dB lost
-//! above 10 kHz) and aliases: quality wins here, the delay is negligible next to the
-//! network. The kernel table is built in `new` (outside callbacks); processing never
-//! allocates.
+//! Design: polyphase **windowed-sinc** interpolation (48 taps, Blackman window, 256
+//! phases linearly interpolated). Flat within 0.2 dB to 16 kHz with aliasing below
+//! about -70 dB, for a fixed delay of 24 input samples (0.5 ms at 48 kHz). A cubic
+//! interpolator would save 0.45 ms but audibly dulls cymbals and backing tracks
+//! (several dB lost above 10 kHz) and aliases: quality wins here, the delay is
+//! negligible next to the network. The kernel table is built in `new` (outside
+//! callbacks); processing never allocates.
 
 const TAPS: usize = 48;
 const HALF: usize = TAPS / 2;

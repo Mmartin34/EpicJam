@@ -6,6 +6,7 @@ use super::files::Shelf;
 use super::{included_amps, online_amps};
 use super::{ClientApp, InputMode, MIXER_STRIPS};
 use crate::captured_amp::{AmpFile, Refused, MAX_FILE_BYTES};
+use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::effects::{Drive, Source};
 use std::borrow::Cow;
 use std::path::Path;
@@ -251,14 +252,15 @@ impl ClientApp {
             }
             Err(e) => return Some(format!("Built-in amp used instead. {e}")),
         };
-        let khz = |rate: u32| rate as f32 / 1000.0;
-        let rate = self.controls.input_rate().filter(|&r| r != file.rate)?;
-        Some(format!(
-            "Built-in amp used instead: this one was captured at {} kHz and your interface runs \
-             at {} kHz. Change it in the interface's control panel.",
-            khz(file.rate),
-            khz(rate)
-        ))
+        // The input is converted to 48 kHz before the effects, so the interface's rate
+        // does not matter: only a capture made at another rate cannot play.
+        (file.rate != SAMPLE_RATE).then(|| {
+            format!(
+                "Built-in amp used instead: this one was captured at {} kHz and EpicJam \
+                 plays every capture at 48 kHz.",
+                file.rate as f32 / 1000.0
+            )
+        })
     }
 
     /// Whether the cabinet was switched off for a capture that has its own, and that the
@@ -406,6 +408,13 @@ pub(super) mod tests {
         let refused = Refused::too_heavy("60 % of a processor core").about(name);
         app.amps.files.retain(|(n, _)| n != name);
         app.amps.files.push((name.into(), Err(refused)));
+    }
+
+    /// As if the file had been a capture made at `rate`.
+    pub(in super::super) fn as_captured_at(app: &mut ClientApp, name: &str, rate: u32) {
+        let file = Arc::new(plain(rate));
+        app.amps.files.retain(|(n, _)| n != name);
+        app.amps.files.push((name.into(), Ok(file)));
     }
 
     /// As if the file had been read.
@@ -606,14 +615,14 @@ pub(super) mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A capture made at 44.1 kHz cannot play at the 48 kHz the chain runs at, whatever
+    /// the interface runs at; a 48 kHz one plays whatever that is.
     #[test]
     fn a_wrong_rate_is_explained() {
         let mut app = guitar(false);
         put(&mut app, "Other.nam", plain(44_100));
-        assert_eq!(app.amp_warning(0), None, "no interface opened yet");
-        app.controls.set_input_rate(48_000);
         assert!(app.amp_warning(0).unwrap().contains("44.1 kHz"));
-        app.controls.set_input_rate(44_100);
+        put(&mut app, "Mine.nam", plain(48_000));
         assert_eq!(app.amp_warning(0), None);
     }
 
@@ -642,19 +651,21 @@ pub(super) mod tests {
         let effects = app.effects_mut(0).0;
         (effects.drive.on, effects.cabinet.on) = (true, false);
         let cabinet = |app: &ClientApp| app.input_effects()[0].cabinet.on;
-        app.controls.set_input_rate(48_000);
+        // A 48 kHz capture plays whatever the interface runs at: the cabinet stays off.
         assert!(!cabinet(&app), "the capture plays");
-        app.controls.set_input_rate(44_100);
-        assert!(cabinet(&app));
         app.effects_mut(0).0.drive.on = false;
         assert!(!cabinet(&app), "no amp at all");
         app.effects_mut(0).0.drive.on = true;
-        app.controls.set_input_rate(48_000);
         assert!(!cabinet(&app) && !app.effects_of(0).0.cabinet.on);
-        // Switched off on purpose behind an amp alone: left so.
+        // A capture made at another rate is refused: the built-in amp gets the speaker
+        // the capture had.
+        put(&mut app, "Other.nam", plain(44_100));
+        app.send_effects();
+        assert!(app.amp_problem(0).is_some() && cabinet(&app));
+        // A 48 kHz one is found again as it was, the cabinet left off on purpose.
         put(&mut app, "Amp.nam", standard());
-        app.controls.set_input_rate(44_100);
-        assert!(app.amp_problem(0).is_some() && !cabinet(&app));
+        app.send_effects();
+        assert!(app.amp_problem(0).is_none() && !cabinet(&app));
         // The file is gone.
         *app.amp_mut(0) = "Gone.nam".into();
         app.send_effects();
