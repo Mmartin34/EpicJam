@@ -588,7 +588,8 @@ are also ready-made sounds to start from: **Clean**, **Jazz** (round and dark), 
 the band's tempo), **Funk** (snappy, for sixteenth notes),
 **Blues** (clean under a light touch, sings when played hard), **Crunch**, **Hard rock** (a British amp turned up, open chords, mids forward), **Punk rock** (tight, bright power chords), **Metal** (much gain, heavy palm mutes) and **Lead** for an electric guitar;
 **Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock**, **Punk rock** and **Metal** (growling, full lows) for a bass;
-**Strumming** (chords in a band: even and bright, lows left to the bass), **Fingerpicking** (full, each note heard) and **Ballad** (wide, much reverb) for an acoustic guitar. They replace the settings of its effects, except
+**Strumming** (chords in a band: even and bright, lows left to the bass), **Fingerpicking** (full, each note heard) and **Ballad** (wide, much reverb) for an acoustic guitar;
+**Natural** (the voice itself, cleaned), **Pop / Rock** (even and clear, over the guitars), **Ballad** (soft, some reverb, a light echo on the beat) and **Slap echo** (one short echo, as in the fifties) for a voice. They replace the settings of its effects, except
 its cabinet file; those of an electric guitar or a bass use captured amps, most of which are to download first (above). Without them,
 or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the
 client says so. After the download, the ready-made sounds in use change to the real amps by

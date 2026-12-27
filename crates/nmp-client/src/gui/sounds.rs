@@ -1,6 +1,6 @@
 //! Sounds: all the effect settings of an input under one name. The ready-made ones of the
-//! guitars and of the bass (`ReadyMade`), and those the musician saves, kept with the client's
-//! settings. Menu of the Effects view, and its two small dialogs.
+//! voice, the guitars and the bass (`ReadyMade`), and those the musician saves, kept with the
+//! client's settings. Menu of the Effects view, and its two small dialogs.
 
 use super::palette::*;
 use super::{card_frame, online_amps, ClientApp, MIXER_STRIPS};
@@ -187,7 +187,13 @@ fn with_captured_amp(sound: ReadyMade) -> Option<(&'static str, InputEffects)> {
             1.0,
             Some([5.0, 5.0, -4.0]),
         ),
-        ReadyMade::Strumming | ReadyMade::Fingerpicking | ReadyMade::Ballad => return None,
+        ReadyMade::Strumming
+        | ReadyMade::Fingerpicking
+        | ReadyMade::Ballad
+        | ReadyMade::VoiceNatural
+        | ReadyMade::VoicePop
+        | ReadyMade::VoiceBallad
+        | ReadyMade::VoiceSlap => return None,
     };
     let mut effects = sound.settings().0;
     let drive = &mut effects.drive;
@@ -239,6 +245,7 @@ fn ready_made_for(instrument: &str) -> &'static [ReadyMade] {
         (Instrument::ElectricGuitar, Source::Guitar),
         (Instrument::Bass, Source::Bass),
         (Instrument::AcousticGuitar, Source::Acoustic),
+        (Instrument::Voice, Source::Voice),
     ]
     .into_iter()
     .find(|(i, _)| i.key() == instrument);
@@ -701,7 +708,7 @@ pub(super) mod tests {
                 &["Clean", "Sixties", "Funk", "Rock", "Punk rock", "Metal"],
             ),
             ("acoustic-guitar", &["Strumming", "Fingerpicking", "Ballad"]),
-            ("voice", &[]),
+            ("voice", &["Natural", "Pop / Rock", "Ballad", "Slap echo"]),
         ] {
             app.settings.instruments[0] = key.into();
             let sounds = ready_made_for(key);
@@ -711,7 +718,7 @@ pub(super) mod tests {
                 app.set_sound(0, effects, reverb);
                 assert_eq!(app.sound_name(0).as_deref(), Some(sound.name()));
                 let heard = app.input_effects()[0];
-                let cabinet = key != "acoustic-guitar";
+                let cabinet = matches!(key, "electric-guitar" | "bass");
                 assert_eq!(heard.cabinet.on, cabinet, "{key}: {sound:?}");
                 assert!(heard.eq.on || cabinet, "{key}: {sound:?}");
             }
