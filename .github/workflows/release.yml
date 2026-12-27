@@ -3,8 +3,9 @@ name: Release
 # Push a tag `vX.Y.Z` to build and publish a GitHub release with:
 # - EpicJam-Server-Setup-X.Y.Z-windows-x86_64.exe  (Windows server installer)
 # - epicjam-server-X.Y.Z-linux-x86_64.tar.gz      (Linux server, systemd)
+# - epicjam-server-X.Y.Z-linux-aarch64.tar.gz     (Linux server ARM64, Raspberry Pi 4/5)
 # - nmp-client-windows-x86_64.exe / nmp-client-linux-x86_64 / nmp-client-macos-aarch64 / nmp-client-macos-x86_64 (standalone clients)
-# Both server packages contain the Windows, Linux and macOS clients ("Join the jam").
+# Both x86_64 server packages contain the Windows, Linux and macOS clients ("Join the jam").
 # Run it manually (Actions > Release > Run workflow) to build the packages as
 # artifacts without publishing anything.
 
@@ -129,6 +130,26 @@ jobs:
           name: server-linux
           path: dist/epicjam-server-*.tar.gz
 
+  # ARM64 (Raspberry Pi 4/5): native build on an ARM runner, no emulation, the same
+  # Dockerfile stages as the x86_64 package. No clients inside (the x86_64 packages
+  # carry the ones musicians download); the ARM64 server works without them.
+  arm64-server:
+    needs: version
+    runs-on: ubuntu-24.04-arm
+    env:
+      ARCH: aarch64
+      EPICJAM_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p dist/clients
+          bash scripts/package-server.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-aarch64
+          path: dist/epicjam-server-*-linux-aarch64.tar.gz
+
   windows-server:
     needs: [version, windows-client, macos-client, linux-builds]
     runs-on: windows-latest
@@ -172,7 +193,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [version, linux-server, windows-server]
+    needs: [version, linux-server, windows-server, arm64-server]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -203,13 +224,15 @@ jobs:
           |---|---|
           | \`EpicJam-Server-Setup-${VERSION}-windows-x86_64.exe\` | **Server for Windows**: installer (background service at boot, firewall rules, first admin password shown at the end) |
           | \`epicjam-server-${VERSION}-linux-x86_64.tar.gz\` | **Server for Linux**: \`tar xzf\` then \`sudo ./epicjam/install.sh\` (systemd) |
+          | \`epicjam-server-${VERSION}-linux-aarch64.tar.gz\` | **Server for Linux ARM64** (Raspberry Pi 4/5): \`tar xzf\` then \`sudo ./epicjam/install.sh\` (systemd) |
           | \`nmp-client-windows-x86_64.exe\` | Musician client for Windows (ASIO / WASAPI) |
           | \`nmp-client-linux-x86_64\` | Musician client for Linux (PipeWire / ALSA), Ubuntu 26.04+ |
           | \`nmp-client-macos-aarch64\` | Musician client for macOS on Apple Silicon (CoreAudio), unsigned: \`chmod +x\` then \`xattr -d com.apple.quarantine\` |
           | \`nmp-client-macos-x86_64\` | Musician client for macOS on Intel Macs (CoreAudio), unsigned: same as above |
           | \`nmp-client-credits.txt\` | Authors and licences of the captured amps |
 
-          Both servers also offer the clients for download in their control room ("Join the jam").
+          Both x86_64 servers also offer the clients for download in their control room ("Join the jam");
+          the ARM64 package carries none (download the x86_64 clients from this release).
           For Docker, see the README (\`docker compose up -d --build\`).
           EOF
           gh release create "$GITHUB_REF_NAME" release/* \
