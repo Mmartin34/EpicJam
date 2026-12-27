@@ -482,9 +482,9 @@ pub(super) fn tune_button(
     width: f32,
     text: &str,
     on: bool,
-    connected: bool,
+    playing: bool,
 ) -> egui::Response {
-    ui.add_enabled_ui(connected, |ui| {
+    ui.add_enabled_ui(playing, |ui| {
         let response = strip_button(ui, width, text, on, ACCENT);
         if text.is_empty() {
             let c = response.rect.center();
@@ -506,8 +506,8 @@ pub(super) fn tune_button(
         response
     })
     .inner
-    .on_hover_text("Tune your instrument. The band does not hear this input meanwhile.")
-    .on_disabled_hover_text("Tuner: connect first.")
+    .on_hover_text("Tune your instrument. This input is not heard meanwhile.")
+    .on_disabled_hover_text("Tuner: connect or practice first.")
 }
 
 /// Where the cap's centre travels, so that the cap never leaves the fader zone.

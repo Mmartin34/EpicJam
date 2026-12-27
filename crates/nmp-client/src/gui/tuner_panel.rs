@@ -130,21 +130,32 @@ impl ClientApp {
     }
 
     fn apply_tuner(&self) {
-        if let Some(session) = self.session() {
-            let (input, mode) = match &self.tuner {
-                Some(t) => (Some(t.input), t.mode()),
-                None => (None, TunerMode::default()),
-            };
-            session.set_tuner(input, mode);
+        let (input, mode) = match &self.tuner {
+            Some(t) => (Some(t.input), t.mode()),
+            None => (None, TunerMode::default()),
+        };
+        match &self.state {
+            State::Connected(session) => session.set_tuner(input, mode),
+            State::Practicing(practice) => practice.set_tuner(input, mode),
+            _ => {}
         }
     }
 
     /// Draws the tuner over the page while it is open.
     pub(super) fn tuner_window(&mut self, ctx: &egui::Context) {
-        let Some(pitch) = self.session().map(Session::tuner_pitch) else {
-            // The session is over: it closed its side of the tuner itself.
-            self.tuner = None;
-            return;
+        let pitch = match &self.state {
+            State::Connected(session) => session.tuner_pitch(),
+            State::Practicing(practice) => practice.tuner_pitch(),
+            _ => {
+                // The session is over: it closed its side of the tuner itself.
+                self.tuner = None;
+                return;
+            }
+        };
+        let muted = if self.practicing() {
+            "Muted: you do not hear this input while you tune."
+        } else {
+            "Muted: the band does not hear this input while you tune."
         };
         let Some((input, instrument)) = self.tuner.as_ref().map(|t| (t.input, t.instrument)) else {
             return;
@@ -163,7 +174,7 @@ impl ClientApp {
             half_step_down: &mut self.settings.tuner_half_step_down,
             five_string_bass: &mut self.settings.tuner_five_string_bass,
         };
-        let done = show_window(ctx, tuner, &mut saved, pitch);
+        let done = show_window(ctx, tuner, &mut saved, pitch, muted);
         let changed = tuner.mode() != mode;
         if done {
             self.tuner = None;
@@ -181,6 +192,7 @@ fn show_window(
     tuner: &mut OpenTuner,
     saved: &mut Saved,
     pitch: Option<f32>,
+    muted: &str,
 ) -> bool {
     let mut done = escape_pressed(ctx, &mut tuner.escape_taken);
     let screen = ctx.content_rect();
@@ -199,6 +211,9 @@ fn show_window(
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
             done |= panel(ui, tuner, saved, pitch, head_height);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(muted).size(12.0).color(WARN));
+            });
         });
     done
 }
@@ -229,7 +244,7 @@ fn panel(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             done = ui
                 .button("Done")
-                .on_hover_text("Close the tuner and send this input to the band again (Esc)")
+                .on_hover_text("Close the tuner: this input is heard again (Esc)")
                 .clicked();
         });
     });
@@ -293,13 +308,6 @@ fn panel(
             tuner.string = (tuner.string != Some(i)).then_some(i);
         }
     }
-    ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new("Muted: the band does not hear this input while you tune.")
-                .size(12.0)
-                .color(WARN),
-        );
-    });
     done
 }
 

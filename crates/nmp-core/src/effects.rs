@@ -311,13 +311,33 @@ pub enum ReadyMade {
     BassPunk,
     /// Growling and heavy: distorted above, its lows whole, under a wall of guitars.
     BassMetal,
+    /// Chords strummed in a band: even, bright, its lows left to the bass.
+    Strumming,
+    /// Picked with the fingers: full and close, each note heard.
+    Fingerpicking,
+    /// Slow songs, a guitar hardly accompanied: wide, with much reverb.
+    Ballad,
+    /// The voice itself, cleaned: to talk, or to sing without thinking about it.
+    VoiceNatural,
+    /// Even and clear, over the guitars.
+    VoicePop,
+    /// Soft and wide: reverb, and an echo on the beat behind it.
+    VoiceBallad,
+    /// One short echo, nearly dry: rock'n'roll of the fifties.
+    VoiceSlap,
 }
 
 impl ReadyMade {
     /// Those of an instrument.
     pub fn of(source: Source) -> &'static [Self] {
         match source {
-            Source::Voice | Source::Acoustic => &[],
+            Source::Voice => &[
+                Self::VoiceNatural,
+                Self::VoicePop,
+                Self::VoiceBallad,
+                Self::VoiceSlap,
+            ],
+            Source::Acoustic => &[Self::Strumming, Self::Fingerpicking, Self::Ballad],
             Source::Guitar => &[
                 Self::Clean,
                 Self::Jazz,
@@ -355,6 +375,12 @@ impl ReadyMade {
             Self::Lead => "Lead",
             Self::BassSixties => "Sixties",
             Self::BassRock => "Rock",
+            Self::Strumming => "Strumming",
+            Self::Fingerpicking => "Fingerpicking",
+            Self::Ballad | Self::VoiceBallad => "Ballad",
+            Self::VoiceNatural => "Natural",
+            Self::VoicePop => "Pop / Rock",
+            Self::VoiceSlap => "Slap echo",
         }
     }
 
@@ -367,6 +393,10 @@ impl ReadyMade {
             | Self::BassRock
             | Self::BassPunk
             | Self::BassMetal => (self.bass(), 0.0),
+            Self::Strumming | Self::Fingerpicking | Self::Ballad => self.acoustic(),
+            Self::VoiceNatural | Self::VoicePop | Self::VoiceBallad | Self::VoiceSlap => {
+                self.voice()
+            }
             _ => self.guitar(),
         }
     }
@@ -438,6 +468,68 @@ impl ReadyMade {
             _ => e.compressor.level_db = 2.0,
         }
         e
+    }
+
+    /// Little compression and few highs: the first brings up what else the microphone hears
+    /// (speakers: it howls), the second the "s".
+    fn voice(self) -> (InputEffects, f32) {
+        let mut e = InputEffects::default();
+        e.low_cut.on = true;
+        e.low_cut.hz = 80.0;
+        e.compressor.on = true;
+        e.eq.on = true;
+        let (amount, level_db, eq, reverb) = match self {
+            Self::VoiceNatural => (0.25, 0.0, [0.0, 0.0, 1.0], 0.08),
+            Self::VoicePop => (0.45, -1.0, [-2.0, 1.5, 2.0], 0.15),
+            Self::VoiceBallad => (0.35, 0.7, [1.0, -1.0, 1.5], 0.25),
+            _ => (0.4, -0.6, [-1.0, 1.0, 0.0], 0.08),
+        };
+        (e.compressor.amount, e.compressor.level_db) = (amount, level_db);
+        [e.eq.low_db, e.eq.mid_db, e.eq.high_db] = eq;
+        match self {
+            Self::VoiceBallad => {
+                e.delay = Delay {
+                    on: true,
+                    // The same at 120 beats per minute, until the band's tempo is known.
+                    time_ms: 500.0,
+                    sync: DelaySync::Quarter,
+                    repeat: 0.25,
+                    mix: 0.12,
+                };
+            }
+            Self::VoiceSlap => {
+                e.delay = Delay {
+                    on: true,
+                    time_ms: 110.0,
+                    sync: DelaySync::Free,
+                    repeat: 0.0,
+                    mix: 0.35,
+                };
+            }
+            _ => {}
+        }
+        (e, reverb)
+    }
+
+    /// The boom of the body is turned down by the EQ, not by the low cut: that one would hold
+    /// back the body of the lowest notes.
+    fn acoustic(self) -> (InputEffects, f32) {
+        let mut e = InputEffects::default();
+        e.compressor.on = true;
+        e.eq.on = true;
+        // Fewer mids: the nasal side of a pickup under the saddle.
+        let (amount, level_db, eq, reverb) = match self {
+            Self::Strumming => (0.5, 1.5, [-4.0, -3.0, 3.0], 0.12),
+            Self::Fingerpicking => (0.35, 0.5, [-1.0, -3.0, 2.0], 0.2),
+            _ => (0.4, 0.0, [-2.0, -2.0, 1.0], 0.45),
+        };
+        (e.compressor.amount, e.compressor.level_db) = (amount, level_db);
+        [e.eq.low_db, e.eq.mid_db, e.eq.high_db] = eq;
+        if self == Self::Ballad {
+            e.chorus.on = true;
+            e.chorus.depth = 0.25;
+        }
+        (e, reverb)
     }
 
     fn guitar(self) -> (InputEffects, f32) {
@@ -2414,6 +2506,98 @@ mod tests {
         }
     }
 
+    /// Choosing one after the soundcheck does not change the balance of the band: its sounds
+    /// are as loud as `played` alone.
+    fn check_loudness(source: Source, played: &[f32]) {
+        use crate::loudness::{LoudnessMeter, TARGET_LOUDNESS};
+        // As the soundcheck hears it.
+        let run = |settings: InputEffects, level: f32| -> f32 {
+            let mut c = chain(|s| {
+                *s = settings;
+                s.source = source;
+            });
+            let y: Vec<f32> = played.iter().map(|x| c.process(level * x, 1.0).0).collect();
+            assert!(y.iter().all(|y| y.abs() < 1.0));
+            let mut meter = LoudnessMeter::default();
+            for frame in y.chunks(64) {
+                meter.feed_loudness(frame.iter().copied());
+            }
+            meter.measurement().loudness_db.unwrap()
+        };
+        let plain = run(InputEffects::default(), 0.05);
+        // Softer, the compressor brings it up; louder, it holds it back.
+        for (more_db, most) in [(-4.0, 3.0), (0.0, 0.5), (2.0, 1.5)] {
+            let level = 0.05 * 10f32.powf((TARGET_LOUDNESS + more_db - plain) / 20.0);
+            let alone = run(InputEffects::default(), level);
+            for &sound in ReadyMade::of(source) {
+                let db = run(sound.settings().0, level) - alone;
+                println!("{} at {alone:.1} dB: {db:+.1} dB", sound.name());
+                assert!(db.abs() < most, "{sound:?} at {alone} dB: {db} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn voice_sounds_are_as_loud_as_the_voice_alone() {
+        // A low and a high voice: three syllables a second, each vowel after a short "s".
+        for pitch in [130.0, 260.0] {
+            let mut seed = 1u32;
+            let mut phase = 0.0f32;
+            let sung: Vec<f32> = (0..4 * RATE)
+                .map(|i| {
+                    let t = (i % (RATE / 3)) as f32 / RATE as f32;
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    if t < 0.05 {
+                        // Differences of noise: mostly highs.
+                        let noise = |s: u32| s as f32 / u32::MAX as f32 - 0.5;
+                        let next = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        return 0.15 * (noise(next) - noise(seed));
+                    }
+                    let vibrato = 1.0 + 0.01 * (std::f32::consts::TAU * 5.5 * t).sin();
+                    phase = (phase + pitch * vibrato / RATE as f32).fract();
+                    let shape = ((t - 0.05) / 0.03)
+                        .min((1.0 / 3.0 - t) / 0.08)
+                        .clamp(0.0, 1.0);
+                    let partials = (1..=(4_000.0 / pitch) as usize).map(|k| {
+                        let hz = pitch * k as f32;
+                        // Resonances of an "a".
+                        let near = |at: f32, wide: f32| 1.0 / (1.0 + ((hz - at) / wide).powi(2));
+                        let level = near(750.0, 200.0) + 0.6 * near(1_250.0, 200.0);
+                        let level = level + 0.15 * near(2_700.0, 400.0) + 0.3 / k as f32;
+                        level * (std::f32::consts::TAU * (phase * k as f32).fract()).sin()
+                    });
+                    shape * partials.sum::<f32>()
+                })
+                .collect();
+            println!("voice at {pitch} Hz");
+            check_loudness(Source::Voice, &sung);
+        }
+    }
+
+    #[test]
+    fn acoustic_sounds_are_as_loud_as_the_guitar_alone() {
+        // A chord strummed twice a second: six strings, one after the other.
+        let strings = [82.4, 123.5, 164.8, 207.7, 246.9, 329.6];
+        let chord = |i: usize| -> f32 {
+            let string = |(n, hz): (usize, &f32)| {
+                let t = (i % (RATE / 2)) as f32 / RATE as f32 - 0.008 * n as f32;
+                if t < 0.0 {
+                    return 0.0;
+                }
+                (1..12)
+                    .map(|k| {
+                        let k = k as f32;
+                        let turn = (hz * k * t).fract();
+                        (-(1.0 + 0.6 * k) * t).exp() / k * (std::f32::consts::TAU * turn).sin()
+                    })
+                    .sum::<f32>()
+            };
+            strings.iter().enumerate().map(string).sum()
+        };
+        let chords: Vec<f32> = (0..4 * RATE).map(chord).collect();
+        check_loudness(Source::Acoustic, &chords);
+    }
+
     /// Behind a note that is held, the gate is open: the drive must not bring the hiss of
     /// the pickups up to it.
     #[test]
@@ -2587,14 +2771,31 @@ mod tests {
             .flat_map(|&sound| bass.map(|(hz, most)| (Source::Bass, sound, hz, most)));
         let guitar = (ReadyMade::of(Source::Guitar).iter())
             .flat_map(|&sound| guitar.map(|(hz, most)| (Source::Guitar, sound, hz, most)));
-        for (source, sound, hz, most) in bass.chain(guitar) {
+        // From its low E up, without the low cut a driven guitar needs.
+        let acoustic = (ReadyMade::of(Source::Acoustic).iter()).flat_map(|&sound| {
+            [82.4, 110.0, 146.8, 220.0, 440.0].map(|hz| (Source::Acoustic, sound, hz, 1.0))
+        });
+        // The low cut every singer uses, under the lowest notes.
+        let voice = (ReadyMade::of(Source::Voice).iter()).flat_map(|&sound| {
+            [
+                (82.4, 3.0),
+                (110.0, 2.0),
+                (146.8, 1.2),
+                (220.0, 1.0),
+                (440.0, 1.0),
+            ]
+            .map(|(hz, most)| (Source::Voice, sound, hz, most))
+        });
+        let all = bass.chain(guitar).chain(acoustic).chain(voice);
+        for (source, sound, hz, most) in all {
             let mut c = chain(|s| {
                 *s = sound.settings().0;
                 s.source = source;
                 // It would cut the start and the end.
                 s.gate.on = false;
-                // A second guitar, late on purpose.
+                // A second guitar and echoes, late on purpose.
                 s.chorus.on = false;
+                s.delay.on = false;
             });
             let len = (8.0 / hz * RATE as f32).max(2_400.0);
             // Middle of the energy of what goes in and comes out: (sum of times, sum).

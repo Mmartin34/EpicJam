@@ -61,7 +61,7 @@ impl ClientApp {
             "Input mixer",
             &format!("{which}sent as {}", input_mode_label(mode).to_lowercase()),
         );
-        let connected = self.session().is_some();
+        let playing = self.playing();
         let tuned = self.tuner.as_ref().map(|t| t.input);
         let effects: Vec<_> = (0..count).map(|i| self.effects_on(i)).collect();
         let clips = self
@@ -92,7 +92,7 @@ impl ClientApp {
                             clip: clips[index],
                             mode,
                             size,
-                            tuning: connected.then_some(tuned == Some(index)),
+                            tuning: playing.then_some(tuned == Some(index)),
                             effects,
                         };
                         let (action, range) = mixer_strip(ui, &view, strip, instrument);

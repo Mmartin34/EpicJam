@@ -182,7 +182,7 @@ impl Session {
         let mut streams = audio::start(
             audio_opts,
             controls.clone(),
-            sender,
+            Some(sender),
             player,
             session.stats.clone(),
         )?;
@@ -241,7 +241,7 @@ impl Session {
         });
         SessionStatus {
             client_id: self.conn.client_id,
-            rtt_ms: (rtt_us > 0).then(|| rtt_us as f64 / 1000.0),
+            rtt_ms: (rtt_us > 0).then_some(rtt_us as f64 / 1000.0),
             jb_depth,
             jb_target,
             jb_auto,

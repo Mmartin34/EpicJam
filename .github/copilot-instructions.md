@@ -85,14 +85,16 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   callback, `AudioControls` atomics shared with the UI), `captured_amp` (Neural Amp Modeler
   `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
   delivered, never waits for a block; built and freed on the UI thread only), `session`
-  (one live connection, shared by CLI and GUI), `gui` (egui/eframe window, default when
+  (one live connection, shared by CLI and GUI), `practice` (the same audio streams without a
+  server: only the musician hears; never open together with a session), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
   (on-demand latency diagnosis on a helper thread), `asio_drivers` (Windows: lists the ASIO
   drivers in a second copy of the executable, so that one that crashes does not take the
   client down; never walk ASIO devices in the client itself), `launcher` (`epicjam://` links from the
   control room: handler registration, prefill server/user, never a password), `gui/layout`
-  (user arrangement of the window's cards), `tuner` (pitch detection thread, fed by
+  (user arrangement of the window's cards), `gui/practice_view` (practice: start, stop, its
+  volume in the status bar), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,
   headstocks in `gui/tuner_head`), `main` (CLI).
   The GUI has four views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),

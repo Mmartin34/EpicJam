@@ -7,7 +7,7 @@
 
 use super::palette::*;
 use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{amp_block, amps, cabinets, toggle, ClientApp, View, GAP};
+use super::{amp_block, amps, cabinets, toggle, ClientApp, State, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
 use crate::instrument_pictures as pictures;
 use eframe::egui::{
@@ -777,6 +777,24 @@ impl ClientApp {
     fn effects_tip(&self) -> (&'static str, egui::Color32) {
         let source = self.source(self.effects_input);
         let amp = self.has_cabinet(self.effects_input);
+        if matches!(self.state, State::Idle) {
+            let text = "To hear your effects without a server, put your headphones on and click \
+                        Practice.";
+            return (text, MUTED);
+        }
+        if self.practicing() {
+            let text = if !amp {
+                "Only you hear this. Switch off your interface's direct monitoring, or you \
+                 hear yourself twice."
+            } else if source == Source::Bass {
+                "Only you hear this. Switch off your interface's direct monitoring, or the \
+                 plain bass covers your effects."
+            } else {
+                "Only you hear this. Switch off your interface's direct monitoring, or the \
+                 plain guitar covers your effects."
+            };
+            return (text, MUTED);
+        }
         if self.settings.monitor_gain <= 0.0 {
             let text = if amp {
                 "The band hears your effects. To hear them too, raise Local monitor in Setup \
