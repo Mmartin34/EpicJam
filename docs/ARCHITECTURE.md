@@ -777,7 +777,9 @@ it is for visual cues, not for sync.
   of the environment at launch and only used for "Driver default". When the
   computer forces a larger size (Ubuntu Studio: 1024 at each login), the chosen buffer takes
   its place in `clock.force-quantum` while a session runs; the setting is put back once the
-  streams are closed (`forced_quantum`, with `pw-metadata`, never from a callback). Outputs are not listed
+  streams are closed (`forced_quantum`, with `pw-metadata`, never from a callback). It is noted meanwhile
+  in a locked file of the client's folder (`pipewire-quantum`): after a crash the lock is gone, and the
+  next launch puts the setting back. Outputs are not listed
   as inputs (cpal offers their monitor). Built on the oldest targeted Ubuntu (26.04 LTS)
   so it runs on newer ones; needs `libpipewire-0.3` and `libasound2` (present on Ubuntu
   Desktop).

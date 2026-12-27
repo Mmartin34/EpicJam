@@ -146,6 +146,9 @@ struct Settings {
     host: Option<String>,
     /// `None` = system default device.
     input_device: Option<String>,
+    /// The chosen input that is not offered anymore, until it is back or the musician chooses
+    /// again: without a word, the band would hear the default microphone.
+    forgotten_input: Option<String>,
     output_device: Option<String>,
     input_channel: usize,
     /// Second channel (stereo pair right side, or track 2).
@@ -243,6 +246,7 @@ impl Default for Settings {
             name: "musician".into(),
             host: None,
             input_device: None,
+            forgotten_input: None,
             output_device: None,
             input_channel: 0,
             input_channel_2: 1,
@@ -351,9 +355,6 @@ pub struct ClientApp {
     listing: Option<PendingListing>,
     /// Clicked before the chosen device was known to be there.
     start_when_listed: Option<Start>,
-    /// The chosen input that is not offered anymore, until the musician chooses again:
-    /// without a word, the band would hear the default microphone.
-    forgotten_input: Option<String>,
     controls: Arc<AudioControls>,
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
@@ -521,7 +522,6 @@ impl ClientApp {
             devices: DeviceList::default(),
             listing: None,
             start_when_listed: None,
-            forgotten_input: None,
             controls,
             test_tone: false,
             view: View::Setup,
@@ -691,10 +691,12 @@ impl ClientApp {
     /// still counts: the selections are those of the host before it.
     fn await_listing(&mut self, rx: Receiver<Result<Listing>>, host_changed: bool) {
         let pending = self.listing.as_ref().is_some_and(|l| l.host_changed);
-        self.listing = Some(PendingListing {
-            rx,
-            host_changed: host_changed || pending,
-        });
+        let host_changed = host_changed || pending;
+        if !host_changed && self.settings.input_device.is_none() {
+            // It may be back: the choice again, unless this list says otherwise.
+            self.settings.input_device = self.settings.forgotten_input.take();
+        }
+        self.listing = Some(PendingListing { rx, host_changed });
     }
 
     /// Takes the listed devices. Returns what waited for them.
@@ -717,14 +719,16 @@ impl ClientApp {
                     // Names of the host before: they mean nothing on this one.
                     self.settings.input_device = None;
                     self.settings.output_device = None;
-                    self.forgotten_input = None;
+                    self.settings.forgotten_input = None;
                     self.devices = DeviceList::default();
                 }
                 self.error = Some(format!("Cannot list audio devices: {e:#}"));
                 return None;
             }
         }
-        start
+        // The default microphone has just taken the place of the chosen input: the musician
+        // must be told before anyone hears it.
+        start.filter(|_| self.settings.forgotten_input.is_none())
     }
 
     fn set_devices(
@@ -748,9 +752,9 @@ impl ClientApp {
         keep(&mut self.settings.input_device, &listing.devices.inputs);
         if host_changed {
             // The names of another host mean nothing here: nothing to tell.
-            self.forgotten_input = None;
+            self.settings.forgotten_input = None;
         } else if self.settings.input_device.is_none() && input.is_some() {
-            self.forgotten_input = input;
+            self.settings.forgotten_input = input;
         }
         keep(&mut self.settings.output_device, &listing.devices.outputs);
         self.devices = listing.devices;
@@ -769,7 +773,7 @@ impl ClientApp {
         if !matches!(self.state, State::Idle) || self.listing.is_some() {
             return None;
         }
-        let forgotten = self.forgotten_input.as_ref().map(|name| {
+        let forgotten = self.settings.forgotten_input.as_ref().map(|name| {
             format!(
                 "{name} is not offered as an input anymore: the system default is selected \
                  instead. Choose your input before you connect."
@@ -1503,7 +1507,7 @@ impl ClientApp {
                         &mut self.settings.input_device,
                         &self.devices.inputs,
                     ) {
-                        self.forgotten_input = None;
+                        self.settings.forgotten_input = None;
                     }
                     ui.end_row();
 

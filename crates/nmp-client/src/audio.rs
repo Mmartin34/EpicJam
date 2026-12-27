@@ -807,15 +807,16 @@ static SESSION_QUANTUM: OnceLock<u32> = OnceLock::new();
 /// Ubuntu Studio sets for the whole session (1024 frames, 21 ms), takes precedence over
 /// the size a stream asks for: far too late to play together, and constant dropouts.
 /// Its size is kept for "Driver default", where the computer's setting is what is wanted.
-/// Returns the value found, to be logged.
+/// Returns the value found and its frames, if it can be read, to be logged.
 #[cfg(target_os = "linux")]
-pub fn take_pipewire_quantum() -> Option<std::ffi::OsString> {
+pub fn take_pipewire_quantum() -> Option<(std::ffi::OsString, Option<u32>)> {
     let value = std::env::var_os("PIPEWIRE_QUANTUM")?;
     std::env::remove_var("PIPEWIRE_QUANTUM");
-    if let Some(frames) = value.to_str().and_then(quantum_frames) {
+    let frames = value.to_str().and_then(quantum_frames);
+    if let Some(frames) = frames {
         let _ = SESSION_QUANTUM.set(frames);
     }
-    Some(value)
+    Some((value, frames))
 }
 
 /// Frames of a PipeWire quantum, written `frames/rate`.
