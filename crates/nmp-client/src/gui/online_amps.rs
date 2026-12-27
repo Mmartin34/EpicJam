@@ -10,7 +10,6 @@ use super::palette::*;
 use super::{card_frame, ClientApp};
 use crate::captured_amp::MAX_FILE_BYTES;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use nmp_core::audio::SAMPLE_RATE;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -289,14 +288,12 @@ impl ClientApp {
                         (None, "Hide")
                     }
                     State::Ended(Ok(())) => {
-                        let rate = self.controls.input_rate();
-                        let text = if rate.is_none_or(|r| r == SAMPLE_RATE) {
-                            "Done. Your ready-made sounds now play their real amps."
-                        } else {
-                            "Done. To hear them, set your interface to 48 kHz, then choose your \
-                             ready-made sound again."
-                        };
-                        ui.label(RichText::new(text).color(OK));
+                        // The captures are at 48 kHz, the rate the chain runs at whatever
+                        // the interface runs at: they play as soon as they are here.
+                        ui.label(
+                            RichText::new("Done. Your ready-made sounds now play their real amps.")
+                                .color(OK),
+                        );
                         (None, "Close")
                     }
                     State::Ended(Err(e)) => {
