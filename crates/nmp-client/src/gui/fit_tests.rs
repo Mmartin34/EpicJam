@@ -760,6 +760,14 @@ fn a_forgotten_input_is_told() {
     }
     assert!(excess_height(&mut app, WINDOW) <= 0.0);
 
+    // A driver left out, so that another host is used, is told as well.
+    let mut fallback = listing(&["Other"], Some("X crashed."));
+    fallback.preferred = "WASAPI".into();
+    app.set_devices(fallback, false, |_| false);
+    let notice = app.device_notice().expect("the musician is told");
+    assert!(notice.contains("Monitor is not offered") && notice.contains("X crashed."));
+    assert!(excess_height(&mut app, WINDOW) <= 0.0);
+
     // The names of another host mean nothing on the new one.
     app.set_devices(listing(&["Other"], None), true, |_| false);
     assert_eq!(app.forgotten_input, None);

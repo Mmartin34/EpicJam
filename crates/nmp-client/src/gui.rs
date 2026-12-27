@@ -743,17 +743,26 @@ impl ClientApp {
         (!found && self.listing.is_none()).then_some(name)
     }
 
-    /// Why the audio interface is not there, and what to do.
+    /// What to know about the audio devices before connecting. An input no longer offered
+    /// must not hide a driver left out: that may be why it is gone.
     fn device_notice(&self) -> Option<String> {
         if !matches!(self.state, State::Idle) || self.listing.is_some() {
             return None;
         }
-        if let Some(name) = &self.forgotten_input {
-            return Some(format!(
+        let forgotten = self.forgotten_input.as_ref().map(|name| {
+            format!(
                 "{name} is not offered as an input anymore: the system default is selected \
                  instead. Choose your input before you connect."
-            ));
+            )
+        });
+        match (forgotten, self.interface_notice()) {
+            (Some(forgotten), Some(interface)) => Some(format!("{forgotten} {interface}")),
+            (forgotten, interface) => forgotten.or(interface),
         }
+    }
+
+    /// Why the audio interface is not there, and what to do.
+    fn interface_notice(&self) -> Option<String> {
         let asio = audio::is_single_driver_host(&self.effective_host());
         let problem = self.devices.problem.as_deref();
         let mut text = match self.missing_input() {
