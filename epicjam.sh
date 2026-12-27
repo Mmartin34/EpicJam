@@ -84,8 +84,11 @@ case $command in
       log "Web panel: https://localhost:8080 (audio UDP 7400). First admin password: docker compose logs nmp-server | grep admin. Stop with: ./epicjam.sh down"
     else
       build_server
-      log "Starting the native server (Ctrl+C to stop). Web panel: https://localhost:8080 (data in ./data)"
-      exec target/release/nmp-server --clients-dir dist/clients ${server_args[@]+"${server_args[@]}"}
+      log "Starting the native server (Ctrl+C to stop). Web panel: https://localhost:8080 (data in ./tmp)"
+      # Dev data lives in the repo's tmp/ folder, passed on the command line so it wins
+      # over a machine-wide NMP_DATA_DIR (the Windows installer sets one, which would
+      # otherwise hijack this dev run). Override: ./epicjam.sh up -- --data-dir <dir>
+      exec target/release/nmp-server --clients-dir dist/clients --data-dir tmp ${server_args[@]+"${server_args[@]}"}
     fi
     ;;
   package)

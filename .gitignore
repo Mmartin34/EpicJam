@@ -10,6 +10,8 @@
 
 # Native server data: users, TLS key, sequences, recordings (never commit)
 /data/
+# Dev data directory of `epicjam.sh up` (passes --data-dir tmp; never commit)
+/tmp/
 # Native server packages and their scratch folders (scripts/package-*.sh)
 /dist/*.tar.gz
 /dist/.*/

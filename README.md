@@ -202,6 +202,11 @@ on Windows run it from **Git Bash** (plain `bash` in PowerShell is WSL's).
 ./epicjam.sh up -- --http-bind 127.0.0.1:8080   # extra arguments for the native server
 ```
 
+The native dev server keeps its data (accounts, TLS certificate, logs) in `./tmp`, so a
+machine-wide `NMP_DATA_DIR` — set by the Windows installer to `C:\ProgramData\EpicJam` —
+never hijacks a dev run. Use another folder with
+`./epicjam.sh up -- --data-dir <dir>`.
+
 ### Deployment options on Linux
 
 | Option | Command | Notes |
