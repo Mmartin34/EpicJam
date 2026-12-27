@@ -455,7 +455,10 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   1 ms at 147 Hz (tested). For a **bass** the amp lets the lows (one-pole split at 350 Hz) go around
   the distortion, clean, a gentle treble cut (first order, 1.3 kHz) before it keeps the hiss
   of the pickups from being brought up behind the notes, and its cabinet has no low cut, so that the body of a note is less
-  than 1.5 ms late down to 41 Hz (tested too). The octaver flips the polarity of the lowest
+  than 1.5 ms late down to 41 Hz (tested too). The ready-made sounds of a **voice** have the low
+  cut singers use, at 80 Hz: under 3 ms at 82 Hz, 2 ms at 110 Hz and 1.2 ms at 147 Hz, hardly
+  anything above 220 Hz; those of an **acoustic guitar** have none, their EQ turns the boom down:
+  under 1 ms down to 82 Hz (tested too). The octaver flips the polarity of the lowest
   partial one cycle out of two, like the first octave pedals, instead of shifting the pitch,
   which would need to hear some cycles first; the auto-wah is a resonant filter (up to 5 ms
   at its resonance, that is its sound), and part of the bass goes around it. GAIN comes after the
@@ -547,6 +550,18 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   pitches searched and the headstock drawn (`gui/tuner_head.rs`: an SVG generated from
   the geometry of the strings). The target is the string nearest to the pitch, or the
   one the musician clicked; the 12th fret harmonic of a string counts as that string.
+* **Practice (client only, no server).** `practice.rs` opens the same audio streams as a session
+  with `audio::start`, without an `AudioSender` and with a jitter buffer that never receives
+  anything. The input callback then only feeds the local monitor (and the tuner), so the musician
+  hears the inputs with their effects after the delay of the sound card, plus the wait in the
+  monitor's ring between the two callbacks (0 ms with ASIO, 2 to 9 ms with WASAPI; the output callback
+  measures it, `audio::monitor_wait`, and the status bar shows the sum). The code is the one
+  of a session, not a second path: a test checks that both play the same samples at the same time.
+  For a session it costs one `Option` check per 64-sample frame, no added latency. The GUI
+  (`gui/practice_view.rs`) holds either a `Session` or a `Practice`, never both (an ASIO driver
+  serves one user at a time): Connect is disabled until practice stops, and the other way round.
+  Practice has its own volume and always plays everything, whatever the local monitor of the
+  sessions, which is often at 0 or on the tails alone.
 * **GAIN knob = the client's input gain.** Level differences between musicians come
   from upstream of the software (instrument output, interface preamp, input gain),
   so the fix is the input gain, applied by the **client** before sending: its meters

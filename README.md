@@ -129,6 +129,7 @@ above -12 dBFS, red near 0; click to reset). Meters follow the fader and mute; a
 **Client**
 * Desktop window (egui) or command line; ASIO (Windows), PipeWire (Linux), CoreAudio.
 * Input/output meters, local monitoring, output level, test tone, latency probe.
+* **Practice** without a server: hear yourself with your effects, tune, prepare your sounds.
 * **Latency diagnosis** on demand: where the milliseconds go, stage by stage, in both
   directions (sound card, client, your Ethernet/Wi-Fi link, internet, server link,
   server buffers), with plain-language advice.
@@ -461,6 +462,15 @@ faders of your inputs. **Effects** holds the effects of your voice, guitars and 
 at the top right, in every view. The bar at the bottom always shows the round trip,
 jitter buffer, device block and dropouts; a click on it opens Diagnostics.
 
+**Practice**, next to Connect, plays your inputs with their effects to you alone: no server, no
+password, nothing is sent. Choose your sounds, set your mixer or tune, then **Stop practice** and
+**Connect**: your settings stay. Practice and a session cannot use the sound card together, so each
+one waits for the end of the other. In practice the bar at the bottom shows its own volume (your
+**Local monitor** does not change), the level in your headphones and the delay with which you hear
+yourself (your sound card's, and the short wait between its input and its output). Switch your interface's direct monitoring off, or the plain sound covers the
+effects, and use headphones: a microphone near speakers howls. The metronome comes from the server:
+there is none in practice.
+
 Every card of Setup and Diagnostics folds (chevron on its title) and moves (drag the
 dotted grip left of its title: into either of the two top columns or the full-width list
 below); the arrangement is saved with the client's settings on that computer, and
@@ -577,8 +587,10 @@ back, or save under the same name to replace it. Each instrument has its own lis
 are also ready-made sounds to start from: **Clean**, **Jazz** (round and dark), **Ambient** (much reverb, dotted 1/8 echoes on
 the band's tempo), **Funk** (snappy, for sixteenth notes),
 **Blues** (clean under a light touch, sings when played hard), **Crunch**, **Hard rock** (a British amp turned up, open chords, mids forward), **Punk rock** (tight, bright power chords), **Metal** (much gain, heavy palm mutes) and **Lead** for an electric guitar;
-**Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock**, **Punk rock** and **Metal** (growling, full lows) for a bass. They replace the settings of its effects, except
-its cabinet file, and use captured amps, most of which are to download first (above). Without them,
+**Clean**, **Sixties** (round and warm, little treble), **Funk** (snappy, scooped), **Rock**, **Punk rock** and **Metal** (growling, full lows) for a bass;
+**Strumming** (chords in a band: even and bright, lows left to the bass), **Fingerpicking** (full, each note heard) and **Ballad** (wide, much reverb) for an acoustic guitar;
+**Natural** (the voice itself, cleaned), **Pop / Rock** (even and clear, over the guitars), **Ballad** (soft, some reverb, a light echo on the beat) and **Slap echo** (one short echo, as in the fifties) for a voice. They replace the settings of its effects, except
+its cabinet file; those of an electric guitar or a bass use captured amps, most of which are to download first (above). Without them,
 or if your interface does not run at 48 kHz, they use settings made for the built-in amp, and the
 client says so. After the download, the ready-made sounds in use change to the real amps by
 themselves; those whose settings you changed stay as they are.
