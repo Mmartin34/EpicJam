@@ -455,7 +455,10 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   1 ms at 147 Hz (tested). For a **bass** the amp lets the lows (one-pole split at 350 Hz) go around
   the distortion, clean, a gentle treble cut (first order, 1.3 kHz) before it keeps the hiss
   of the pickups from being brought up behind the notes, and its cabinet has no low cut, so that the body of a note is less
-  than 1.5 ms late down to 41 Hz (tested too). The octaver flips the polarity of the lowest
+  than 1.5 ms late down to 41 Hz (tested too). The ready-made sounds of a **voice** have the low
+  cut singers use, at 80 Hz: under 3 ms at 82 Hz, 2 ms at 110 Hz and 1.2 ms at 147 Hz, hardly
+  anything above 220 Hz; those of an **acoustic guitar** have none, their EQ turns the boom down:
+  under 1 ms down to 82 Hz (tested too). The octaver flips the polarity of the lowest
   partial one cycle out of two, like the first octave pedals, instead of shifting the pitch,
   which would need to hear some cycles first; the auto-wah is a resonant filter (up to 5 ms
   at its resonance, that is its sound), and part of the bass goes around it. GAIN comes after the

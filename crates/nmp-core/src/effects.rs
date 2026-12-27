@@ -2777,8 +2777,14 @@ mod tests {
         });
         // The low cut every singer uses, under the lowest notes.
         let voice = (ReadyMade::of(Source::Voice).iter()).flat_map(|&sound| {
-            [(110.0, 2.0), (146.8, 1.2), (220.0, 1.0), (440.0, 1.0)]
-                .map(|(hz, most)| (Source::Voice, sound, hz, most))
+            [
+                (82.4, 3.0),
+                (110.0, 2.0),
+                (146.8, 1.2),
+                (220.0, 1.0),
+                (440.0, 1.0),
+            ]
+            .map(|(hz, most)| (Source::Voice, sound, hz, most))
         });
         let all = bass.chain(guitar).chain(acoustic).chain(voice);
         for (source, sound, hz, most) in all {
