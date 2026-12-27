@@ -630,8 +630,9 @@ Without a port, the server's default audio port 7400 is used.
   client looks for devices is left out, and the window still opens.
 * **Linux: PipeWire** is used automatically, with the **Buffer** chosen in the client
   (`PIPEWIRE_QUANTUM`, set to 1024 by Ubuntu Studio, is only used with **Driver default**).
-  A quantum forced for the whole computer still wins: `pw-metadata -n settings` shows it as `clock.force-quantum`;
-  release it with `pw-metadata -n settings 0 clock.force-quantum 0`.
+  When the computer forces another quantum (`clock.force-quantum`, as Ubuntu Studio does),
+  yours takes its place while you are connected, for the other applications too, and the
+  computer's setting is put back when you leave.
 * Run your interface at **48 kHz** if it can (otherwise the client converts, ~0.5 ms).
 * Ethernet rather than Wi-Fi, headphones, close uploads and streaming. If you hear
   crackles, the jitter buffer grows by itself (**Auto**); otherwise raise the buffer.

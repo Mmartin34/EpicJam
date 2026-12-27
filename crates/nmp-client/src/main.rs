@@ -24,6 +24,8 @@ mod build_info;
 mod captured_amp;
 mod console;
 mod diag;
+#[cfg(target_os = "linux")]
+mod forced_quantum;
 mod gui;
 mod history;
 mod instrument_pictures;

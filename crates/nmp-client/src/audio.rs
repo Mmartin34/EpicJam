@@ -33,6 +33,8 @@
 //! everything off nothing is computed and the inputs are sent bit-exact.
 
 use crate::captured_amp::{self, AmpFile, AmpPlayer, LoadedAmp};
+#[cfg(target_os = "linux")]
+use crate::forced_quantum::SessionQuantum;
 use crate::net::{now_us, AudioSender, NetStats};
 use crate::playback::JitterPlayer;
 use anyhow::{anyhow, bail, Context, Result};
@@ -691,6 +693,9 @@ pub struct AudioStreams {
     pub info: StreamInfo,
     /// The tuned input at the device's rate (`info.input_rate`), for the tuner's thread.
     pub tuner: Option<rtrb::Consumer<f32>>,
+    /// Last: the computer's setting comes back once the streams are closed.
+    #[cfg(target_os = "linux")]
+    _quantum: Option<SessionQuantum>,
 }
 
 /// A device as shown to the user.
@@ -1044,6 +1049,11 @@ pub fn start(
             "buffer size not accepted by the driver right now"
         );
     }
+    // With "Driver default", the computer's setting is what is wanted.
+    #[cfg(target_os = "linux")]
+    let quantum = buffer
+        .filter(|_| opts.buffer_frames.is_some() && host_name.eq_ignore_ascii_case("PipeWire"))
+        .and_then(|b| SessionQuantum::force(b, SESSION_QUANTUM.get().copied()));
     let in_channels = in_supported.channels() as usize;
     let two = opts.input_mode.two_channels();
     let second = if two {
@@ -1171,6 +1181,8 @@ pub fn start(
         _output: output_stream,
         info,
         tuner: Some(tuner_rx),
+        #[cfg(target_os = "linux")]
+        _quantum: quantum,
     })
 }
 
