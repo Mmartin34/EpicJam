@@ -21,6 +21,7 @@
     <a href="#client">The client: inputs and levels</a>
     <a href="#mixer">Mixer, GAIN and soundcheck</a>
     <a href="#click">Metronome and clicks</a>
+    <a href="#drums">Drum machine</a>
     <a href="#local-click">Local click (ahead of time)</a>
     <a href="#sequences">Sequences and recordings</a>
     <a href="#video">Video wall and chat</a>
@@ -83,7 +84,7 @@
   <section class="card" id="mixer">
     <div class="label">Mixer, GAIN and soundcheck</div>
     <p>One strip per musician (and a second one, <code>#id · 2</code>, for a musician sending 2 tracks),
-      then the sequence, its click, the metronome and the master. Under the strip number: a picture of
+      then the sequence, its click, the drum machine, the metronome and the master. Under the strip number: a picture of
       what the strip carries (for a musician, the instrument chosen in their client, or "Not set").</p>
     <table>
       <tr><th>GAIN</th><td>The knob at the top: the musician's <b>input gain</b>, like the trim of a
@@ -123,6 +124,22 @@
       could not be told from accented clicks). <b>Sync seq.</b> locks the metronome on it: same tempo, same bar, each beat starting
       exactly on a sequence click, tempo changes included. The server click itself may stay off: the beat
       display then simply follows the sequence.</p>
+  </section>
+
+  <section class="card" id="drums">
+    <div class="label">Drum machine</div>
+    <p>Played by the server into everyone's return mix, without adding latency. Anyone logged in can start,
+      stop and change it. Choose a <b>style</b>, set the <b>BPM</b>, then Play. A change of
+      style, time signature, groove or part is heard from the next bar.</p>
+    <p><b>Groove</b>: what the drummer plays in this style; Varied goes through them, a new one every 4 bars.
+      <b>Drum sound</b>: the instrument it is played on, whatever the style.</p>
+    <p><b>Time signature</b>: 4/4 for every style, and 3/4, 6/8 or 12/8 for those really played so. In 6/8 and
+      12/8 the BPM counts the big beats, of three eighth notes each: a slow blues in 12/8 is at 60 BPM, not 180.
+      Lower the tempo when you choose one of them.</p>
+    <p>The tempo is the metronome's, and the metronome follows the beats and the bar of the drums while they
+      play. The click may stay off. The drums do not follow a sequence's click.</p>
+    <p><b>Part</b>: verse, chorus, or both in turn (Auto). <b>Fill every</b>: a fill at the end of every 4, 8 or
+      16 bars. The level, mute and recording button are on the <b>DRUMS</b> strip.</p>
   </section>
 
   <section class="card" id="local-click">

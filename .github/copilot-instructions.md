@@ -32,7 +32,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   silence frames), `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`;
   `SilenceGate` turns quiet frames into silence frames at the same packet rate), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
-  `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
+  `metronome`, `drums` (drum machine: `patterns` step grid format and meters, `styles` the grooves of each style, `kit` recorded hits; rendered in the
+  server's tick, bars composed without allocation), `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `effects` (client's voice, guitar and bass inputs: gate, low cut, octaver, auto-wah,
   compressor, gain, amp, cabinet, EQ, chorus, delay; the sound is never delayed;
   `ReadyMade`: ready-made sounds),
@@ -57,7 +58,9 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `nmp-client report`. Never log from audio callbacks.
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
   `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
-  `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
+  `sequence` (ffmpeg decode + engine player), `drumkits` (kits of the drum machine embedded from
+  `drumkits/*.flac`, decoded off the engine and never freed: recordings only with a licence as free as
+  CC0, and a line in `drumkits/CREDITS.txt`), `recorder` (ring -> ffmpeg MP3/FLAC thread),
   `lanprobe` (server first-hop probe thread, atomics only toward the engine),
   `chat` (text chat + WebRTC signaling relay for the browsers' video wall; media is
   peer-to-peer and never reaches the server), `stun` (own STUN thread and port, never

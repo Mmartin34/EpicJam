@@ -56,7 +56,7 @@ pub struct Mixer {
     frame_size: usize,
     /// Sum of all musicians' contributions (gain/pan applied), interleaved L/R.
     bus: Vec<f32>,
-    /// Sequence music for this tick, interleaved L/R (goes through the master gain).
+    /// Sequence music and drum machine for this tick, interleaved L/R (goes through the master gain).
     music: Vec<f32>,
     /// Mono clicks heard by the musicians (metronome + sequence click), after master gain.
     click: Vec<f32>,
@@ -79,7 +79,7 @@ impl Mixer {
     }
 
     /// Phase 1 (once per tick): sums every interleaved stereo `(frame, gains)` source
-    /// and stores the stereo sequence music, the mono monitor click of this tick and
+    /// and stores the stereo music (sequence, drum machine), the mono monitor click of this tick and
     /// its metronome part `metro`.
     pub fn begin<'a>(
         &mut self,
@@ -155,23 +155,21 @@ impl Mixer {
         &self.out[..if stereo { 2 * n } else { n }]
     }
 
-    /// Recording mix: every musician, the sequence music if `include_music`, and the
-    /// given mono `click` (the clicks selected for recording, which can differ from
-    /// the monitor click). Stereo (interleaved) or mono, like [`Self::mix_for`].
+    /// Recording mix: every musician, plus the stereo `music` and the mono `click`
+    /// selected for the recording, which can differ from what the musicians hear. Stereo (interleaved) or mono, like [`Self::mix_for`].
     pub fn record_mix(
         &mut self,
-        include_music: bool,
+        music: &[f32],
         click: &[f32],
         master_gain: f32,
         stereo: bool,
     ) -> &[f32] {
-        let mg = if include_music { 1.0 } else { 0.0 };
         let n = self.frame_size;
         let bus = self.bus.as_chunks::<2>().0;
-        let music = self.music.as_chunks::<2>().0;
+        let music = music.as_chunks::<2>().0;
         for i in 0..n {
-            let l = (bus[i][0] + mg * music[i][0]) * master_gain;
-            let r = (bus[i][1] + mg * music[i][1]) * master_gain;
+            let l = (bus[i][0] + music[i][0]) * master_gain;
+            let r = (bus[i][1] + music[i][1]) * master_gain;
             if stereo {
                 self.out[2 * i] = soft_clip(l + click[i]);
                 self.out[2 * i + 1] = soft_clip(r + click[i]);
@@ -333,8 +331,14 @@ mod tests {
         // Mono fold-down of the music.
         assert!(close(m.mix_for(&a, C, false, 1.0, false, false), &[0.4]));
         // Recording without music nor click: musicians only.
-        assert!(close(m.record_mix(false, &[0.0], 1.0, true), &[0.1, 0.1]));
+        assert!(close(
+            m.record_mix(&[0.0; 2], &[0.0], 1.0, true),
+            &[0.1, 0.1]
+        ));
         // Recording with music and a different click selection.
-        assert!(close(m.record_mix(true, &[0.05], 1.0, true), &[0.35, 0.15]));
+        assert!(close(
+            m.record_mix(&[0.2, 0.0], &[0.05], 1.0, true),
+            &[0.35, 0.15]
+        ));
     }
 }

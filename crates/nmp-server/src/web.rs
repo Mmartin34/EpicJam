@@ -20,6 +20,8 @@
 //! | GET    | `/api/chat`                       | WebSocket: chat + WebRTC signaling (see `chat`) |
 //! | PUT    | `/api/metronome`                  | `MetronomeSettings`              |
 //! | PUT    | `/api/metronome/sync`             | `{ enabled }`: follow the sequence click |
+//! | GET    | `/api/drums`                      | -> styles, their meters and grooves |
+//! | PUT    | `/api/drums`                      | `DrumUpdate` (partial): drum machine, for everyone |
 //! | PUT    | `/api/master`                     | `{ gain }`                       |
 //! | PUT    | `/api/clients/{id}/gain`          | admin: `{ track, db }` GAIN knob (the client's input gain) |
 //! | POST   | `/api/soundcheck`                 | admin: `{ start }` start / cancel a soundcheck |
@@ -54,11 +56,12 @@
 
 use crate::chat::{ChatHub, IceConfig};
 use crate::control::{
-    ClientUpdate, ControlCommand, ControlHandle, RecordSourcesUpdate, SequenceMixUpdate,
-    SequenceTransport, ServerSnapshot,
+    ClientUpdate, ControlCommand, ControlHandle, DrumUpdate, RecordSourcesUpdate,
+    SequenceMixUpdate, SequenceTransport, ServerSnapshot,
 };
 use crate::diaglog::DiagnosisLog;
 use crate::downloads::{ClientBinary, ClientDir};
+use crate::drumkits;
 use crate::prefs::{JoinPort, Layout, LayoutStore};
 use crate::recorder::{self, ActiveRecording, RecordSettings};
 use crate::sequence::{self, ChannelMap, Library};
@@ -73,6 +76,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::BodyExt;
+use nmp_core::drums::{Meter, Style};
 use nmp_core::metronome::MetronomeSettings;
 use nmp_support::logs::LogTarget;
 use nmp_support::report::Report;
@@ -299,6 +303,7 @@ pub fn router(ctx: WebContext) -> Router {
         .route("/api/chat", any(chat_socket))
         .route("/api/metronome", put(put_metronome))
         .route("/api/metronome/sync", put(put_metronome_sync))
+        .route("/api/drums", get(list_drums).put(put_drums))
         .route("/api/master", put(put_master))
         .route("/api/soundcheck", post(soundcheck))
         .route("/api/clients/{id}", put(put_client).delete(delete_client))
@@ -1141,6 +1146,45 @@ async fn put_metronome(
     Json(s): Json<MetronomeSettings>,
 ) -> Response {
     dispatch(&c, ControlCommand::SetMetronome(s.sanitized()))
+}
+
+/// Menus of the drum machine: styles, the meters of each and the grooves in each meter.
+async fn list_drums() -> Response {
+    let styles: Vec<_> = Style::ALL
+        .iter()
+        .map(|s| {
+            let in_meter = |&m: &Meter| {
+                let grooves: Vec<_> = s.bars(m)?.grooves.iter().map(|g| g.name).collect();
+                Some(json!({ "key": m, "beats": m.beats(), "grooves": grooves }))
+            };
+            let meters: Vec<_> = Meter::ALL.iter().filter_map(in_meter).collect();
+            json!({ "key": s, "name": s.book().name, "meters": meters })
+        })
+        .collect();
+    Json(json!({ "styles": styles })).into_response()
+}
+
+/// Drum machine: any logged-in user, like the metronome. The kit is decoded here the
+/// first time it is played, so the engine only receives a reference.
+async fn put_drums(State(c): State<ControlHandle>, Json(update): Json<DrumUpdate>) -> Response {
+    let wanted = match update.kit {
+        None if update.play == Some(true) => Some(c.snapshot().drums.kit),
+        kit => kit,
+    };
+    let kit = match wanted {
+        None => None,
+        Some(id) => match tokio::task::spawn_blocking(move || drumkits::load(id)).await {
+            Ok(Ok(kit)) => Some((id, kit)),
+            failed => {
+                tracing::error!("drum kit not loaded: {failed:?}");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "this drum kit could not be loaded",
+                );
+            }
+        },
+    };
+    dispatch(&c, ControlCommand::SetDrums { update, kit })
 }
 
 async fn put_master(State(c): State<ControlHandle>, Json(m): Json<MasterGain>) -> Response {

@@ -1,0 +1,28 @@
+Drum kits of EpicJam
+====================
+
+Each kit is one recording holding all its hits (<kit>.flac, mono, 48 kHz, 16 bit) and its
+index (<kit>.txt, format described in crates/nmp-core/src/drums/kit.rs; the "mix" lines are
+the level and the pan of each drum).
+
+rock.flac
+    from "Big Rusty Drums" by Karoryfer Samples
+    https://github.com/sfzinstruments/karoryfer.big-rusty-drums
+    Licence: CC0 1.0 (public domain)
+studio.flac
+    from "Virtuosity Drums" by Versilian Studios and Karoryfer Samples
+    https://github.com/sfzinstruments/virtuosity_drums
+    Licence: CC0 1.0 (public domain)
+brushes.flac
+    from "Swirly Drums" by Karoryfer Samples
+    https://github.com/sfzinstruments/karoryfer.swirly-drums
+    Licence: CC0 1.0 (public domain)
+electro.flac
+    synthesised for EpicJam, same licence as EpicJam (MIT)
+
+Changes made to the original recordings: a selection of the hits, their microphones mixed
+to mono, silence before the attack removed, tails shortened, levels evened out (their
+dynamics come back from the index), 44.1 kHz ones converted to 48 kHz. The middle tom of
+"studio" is its high tom, tuned lower.
+
+CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/

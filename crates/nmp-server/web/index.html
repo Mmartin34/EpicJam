@@ -50,12 +50,50 @@
 </aside>
 
 <main class="bento">
-  <section class="card s12" data-card="mixer">
+  <section class="card s9" data-card="mixer">
     <div class="label">Mixer <span class="hint">GAIN = musician's input level (admins) · drag faders · double-click = 0 dB · click then wheel = fine · M mute · S hear self · R include in recording</span>
       <span class="hint warn" id="soundcheck-hint"></span>
       <button id="soundcheck-btn" class="admin-only" title="Everyone plays normally for 8 s with the return mixes muted; then every GAIN is set so all tracks arrive at the same level, and problems (clipping, too quiet, no signal) are shown on the strips.">Soundcheck</button></div>
     <div class="console" id="console">
       <div class="placeholder" id="console-empty">No musician connected.</div>
+    </div>
+  </section>
+
+  <section class="card s3" data-card="drums">
+    <div class="label"><span class="drum-title"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path d="M6 9v19M4 28l2-3 2 3M26 9v19M24 28l2-3 2 3" stroke="#8b93a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <ellipse cx="6" cy="8.5" rx="5" ry="1.5" fill="#f2c14e" stroke="#a87a1c" stroke-width=".8"/>
+      <ellipse cx="26" cy="7" rx="5" ry="1.5" fill="#f2c14e" stroke="#a87a1c" stroke-width=".8"/>
+      <rect x="9.3" y="8" width="6" height="6" rx="1.4" fill="#8b7cff" stroke="#c9ced6"/>
+      <rect x="16.7" y="8" width="6" height="6" rx="1.4" fill="#8b7cff" stroke="#c9ced6"/>
+      <circle cx="16" cy="21" r="7.5" fill="#8b7cff" stroke="#c9ced6" stroke-width="1.4"/>
+      <circle cx="16" cy="21" r="5" fill="#f1ece0"/>
+    </svg>Drum machine</span></div>
+    <div class="drums">
+      <button id="dr-play" class="primary" title="Starts at the first beat for the whole band. The metronome then follows the drums.">▶ Play</button>
+      <div class="hint" id="dr-now">stopped</div>
+      <label class="group"><span class="hint">Style</span>
+        <select id="dr-style" title="Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Time signature</span>
+        <select id="dr-meter" title="Those of the style. The metronome follows. Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Groove</span>
+        <select id="dr-groove" title="Several ways of playing the style. Varied: another one every 4 bars. Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Drum sound</span>
+        <select id="dr-kit" title="The instrument, not what it plays: any style can be played on any of them">
+          <option value="rock">Rock kit: big and powerful</option>
+          <option value="studio">Studio kit: clean, with sticks</option>
+          <option value="brushes">Brushes: soft</option>
+          <option value="electro">Electro: 80s drum machine</option>
+        </select></label>
+      <div class="group"><span class="hint" id="dr-bpm-label" title="Same tempo as the metronome: the band has only one">BPM</span>
+        <span class="bpm-edit"><button data-bpm="-5">−5</button><button data-bpm="-1">−1</button><input type="number" id="dr-bpm" class="num" min="20" max="300" step="1" value="120" aria-label="BPM"><button data-bpm="1">+1</button><button data-bpm="5">+5</button></span></div>
+      <div class="group"><span class="hint">Part</span>
+        <span class="seg" id="dr-part" title="Auto: verse and chorus in turn. Heard from the next bar">
+          <button data-v="auto">Auto</button><button data-v="verse">Verse</button><button data-v="chorus">Chorus</button></span></div>
+      <div class="group"><span class="hint">Fill every (bars)</span>
+        <span class="seg" id="dr-fill" title="A fill at the end of every 4, 8 or 16 bars, then a crash">
+          <button data-v="0">Off</button><button data-v="4">4</button><button data-v="8">8</button><button data-v="16">16</button></span></div>
+      <div class="hint bad" id="dr-error"></div>
     </div>
   </section>
 

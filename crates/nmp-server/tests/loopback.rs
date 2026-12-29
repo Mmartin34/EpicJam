@@ -8,12 +8,14 @@ use nmp_core::audio::{frames_for_ms, frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioEncoder, CodecId, Pcm16};
 use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
+use nmp_core::drums::Meter;
 use nmp_core::instrument::Instrument;
 use nmp_core::link::{LinkEncoder, LinkMode};
 use nmp_core::metronome::MetronomeSettings;
 use nmp_core::protocol::{seal, Packet, RejectReason, VersionNotice, VERSION};
 use nmp_server::config::EngineConfig;
-use nmp_server::control::{ClientUpdate, ControlCommand};
+use nmp_server::control::{ClientUpdate, ControlCommand, DrumUpdate};
+use nmp_server::drumkits::{self, KitId};
 use nmp_server::engine;
 use nmp_server::users::AudioKeys;
 use std::net::{SocketAddr, UdpSocket};
@@ -819,6 +821,114 @@ fn split_tracks_get_their_own_pan_and_mute() {
         mostly(&after, [0.4, 0.0]),
         "track 2 still audible after its mute"
     );
+}
+
+#[test]
+fn drum_machine_is_heard_and_leads_the_metronome() {
+    let engine = engine::spawn(EngineConfig {
+        snapshot_interval: Duration::from_millis(10),
+        ..config()
+    })
+    .unwrap();
+    let kit = (KitId::Studio, drumkits::load(KitId::Studio).unwrap());
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    // Peak of Alice's mix, and what a local click is told, over `secs`.
+    let listen = |secs: f32| {
+        let end = Instant::now() + Duration::from_secs_f32(secs);
+        let (mut peak, mut grid) = (0.0f32, None);
+        let mut rx = [0u8; 2048];
+        let mut pcm = vec![0.0f32; 2 * FRAME_SIZE];
+        while Instant::now() < end {
+            let Ok(n) = alice.socket.recv(&mut rx) else {
+                continue;
+            };
+            match Packet::decode(&rx[..n]) {
+                Ok(Packet::Audio { payload, codec, .. }) => {
+                    let mut dec = decoder_for(codec).unwrap();
+                    let pcm = &mut pcm[..dec.channels() * FRAME_SIZE];
+                    dec.decode(payload, pcm).unwrap();
+                    peak = pcm.iter().fold(peak, |m, s| m.max(s.abs()));
+                }
+                Ok(Packet::ClickInfo(i)) => grid = Some(i),
+                _ => {}
+            }
+        }
+        (peak, grid)
+    };
+    let drums = |update| ControlCommand::SetDrums {
+        update,
+        kit: Some(kit),
+    };
+    engine
+        .control
+        .send(ControlCommand::SetMetronome(MetronomeSettings {
+            enabled: false,
+            bpm: 120.0,
+            beats_per_bar: 3,
+            volume: 0.5,
+        }))
+        .unwrap();
+    assert_eq!(listen(0.3).0, 0.0, "silent before Play");
+
+    let play = |play| DrumUpdate {
+        play: Some(play),
+        ..Default::default()
+    };
+    engine.control.send(drums(play(true))).unwrap();
+    alice.send_packet(&Packet::Ping {
+        token: alice.token,
+        client_time_us: 1,
+        last_rtt_us: 0,
+        down_mode: 0,
+        flags: nmp_core::protocol::PING_LOCAL_CLICK,
+        input_gains: [0; 2],
+        gain_ack: 0,
+        instruments: [0; 2],
+    });
+    let (peak, a) = listen(1.2);
+    assert!(peak > 0.1, "drums not heard: {peak}");
+    let (_, b) = listen(0.6);
+    // The local click gets the drums' grid: whole beats apart, in 4/4.
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let beats = (b.beat_server_us as f64 - a.beat_server_us as f64) / 500_000.0;
+    assert!((beats - beats.round()).abs() < 0.01, "{beats}");
+    assert_eq!(
+        (a.beat_in_bar as i64 + beats.round() as i64).rem_euclid(4),
+        b.beat_in_bar as i64
+    );
+    let s = engine.control.snapshot();
+    assert!(s.drums.playing && s.drums.level_dbfs > -30.0);
+    assert_eq!((s.drums.kit, s.drums.bar), (KitId::Studio, 0));
+    assert_eq!(s.metronome.beats_per_bar, 4, "the drums set the bar");
+
+    // A new meter: the metronome and the local clicks change with the bar, not before.
+    let meter = |meter| DrumUpdate {
+        meter: Some(meter),
+        ..Default::default()
+    };
+    engine.control.send(drums(meter(Meter::ThreeFour))).unwrap();
+    // A bar lasts 2 s.
+    let (_, grid) = listen(2.3);
+    let s = engine.control.snapshot();
+    assert_eq!(s.drums.playing_meter, Meter::ThreeFour);
+    assert_eq!(s.metronome.beats_per_bar, 3);
+    assert_eq!(grid.unwrap().beats_per_bar, 3);
+    engine.control.send(drums(meter(Meter::FourFour))).unwrap();
+    println!("mix time with drums: {:.1} µs per frame", s.mix_time_us);
+
+    engine
+        .control
+        .send(drums(DrumUpdate {
+            muted: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    listen(0.1);
+    assert_eq!(listen(0.6).0, 0.0, "muted");
+    engine.control.send(drums(play(false))).unwrap();
+    listen(0.1);
+    assert!(!engine.control.snapshot().drums.playing);
+    engine.stop();
 }
 
 #[test]

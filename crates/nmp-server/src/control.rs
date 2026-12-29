@@ -6,10 +6,12 @@
 //!   The engine only uses `try_lock`; if the web side is reading, the publication
 //!   is simply skipped until the next interval.
 
+use crate::drumkits::KitId;
 use crate::recorder::RecordTap;
 use crate::sequence::Sequence;
 use crate::users::AudioKeys;
 use nmp_core::diag::LatencyReport;
+use nmp_core::drums::{DrumKit, DrumSettings, Meter, Part, Style};
 use nmp_core::metronome::MetronomeSettings;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,6 +22,11 @@ pub enum ControlCommand {
     SetMetronome(MetronomeSettings),
     /// Lock the metronome on the loaded sequence's click track (tempo, bar, phase).
     SetMetronomeSync(bool),
+    /// Drum machine. `kit`: the kit to play from now on, decoded beforehand, off-thread.
+    SetDrums {
+        update: DrumUpdate,
+        kit: Option<(KitId, &'static DrumKit)>,
+    },
     SetMasterGain(f32),
     /// GAIN knob: input gain (dB) of track 0 or 1 of a client, applied by the client.
     SetInputGain {
@@ -69,12 +76,30 @@ pub struct SequenceMixUpdate {
     pub click_muted: Option<bool>,
 }
 
+/// JSON body of `PUT /api/drums` (partial: two people may turn different knobs at once).
+/// The tempo is the metronome's (`PUT /api/metronome`).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct DrumUpdate {
+    pub play: Option<bool>,
+    pub kit: Option<KitId>,
+    pub style: Option<Style>,
+    pub meter: Option<Meter>,
+    /// Groove of the style in this meter, from 1; 0: all of them in turn.
+    pub groove: Option<u8>,
+    pub part: Option<Part>,
+    pub fill_every: Option<u8>,
+    pub gain: Option<f32>,
+    pub muted: Option<bool>,
+}
+
 /// JSON body of `PUT /api/record/sources` (partial): what goes into the recording
 /// besides the musicians (always recorded).
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct RecordSourcesUpdate {
     /// Server metronome click.
     pub click: Option<bool>,
+    /// Drum machine.
+    pub drums: Option<bool>,
     /// Sequence music.
     pub sequence: Option<bool>,
     /// Sequence's own click track.
@@ -120,6 +145,7 @@ pub struct ServerSnapshot {
     pub master_level_dbfs: f32,
     /// Peak of the server metronome click (dBFS).
     pub click_level_dbfs: f32,
+    pub drums: DrumSnapshot,
     pub sequence: Option<SequenceSnapshot>,
     pub record: RecordSnapshot,
     pub clients: Vec<ClientSnapshot>,
@@ -138,6 +164,25 @@ pub struct RecentDiagnosis {
     pub user: String,
     pub report: LatencyReport,
     pub age_s: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DrumSnapshot {
+    pub playing: bool,
+    pub kit: KitId,
+    #[serde(flatten)]
+    pub settings: DrumSettings,
+    /// Bar being played, from 0.
+    pub bar: u32,
+    /// Meter being played (`meter` is the choice, heard from the next bar).
+    pub playing_meter: Meter,
+    /// Groove being played, from 1 (`groove` is the choice).
+    pub playing_groove: u8,
+    /// The bar belongs to a chorus (else a verse).
+    pub chorus: bool,
+    /// The bar ends with a fill.
+    pub filling: bool,
+    pub level_dbfs: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +215,7 @@ pub struct RecordSnapshot {
     pub dropped_samples: u64,
     pub stereo: bool,
     pub include_click: bool,
+    pub include_drums: bool,
     pub include_sequence: bool,
     pub include_sequence_click: bool,
 }

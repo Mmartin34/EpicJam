@@ -356,6 +356,11 @@ const seqClickStrip = makeStrip({
   onGain: (g) => seqMix({ click_gain: g }), onMute: (m) => seqMix({ click_muted: m }),
   onRec: (v) => recSrc({ sequence_click: v }),
 });
+const drumStrip = makeStrip({
+  title: 'DRUMS', name: 'Drum machine', color: '#3ecf8e', maxGain: 2, kind: 'special', icon: ['🥁', 'Drum machine'],
+  onGain: (g) => sendDrums({ gain: g }), onMute: (m) => sendDrums({ muted: m }),
+  onRec: (v) => recSrc({ drums: v }),
+});
 const clickStrip = makeStrip({
   title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special', icon: ['⏱️', 'Metronome'],
   onGain: (g) => { metro.volume = g; sendMetro(); },
@@ -369,7 +374,7 @@ const masterStrip = makeStrip({
 
 const consoleEl = $('console');
 const strips = new Map(); // client id (or "id:2" for a split uplink's track 2) -> strip
-consoleEl.append(seqStrip.el, seqClickStrip.el, clickStrip.el, masterStrip.el);
+consoleEl.append(seqStrip.el, seqClickStrip.el, drumStrip.el, clickStrip.el, masterStrip.el);
 
 function clientStrip(c) {
   let s = strips.get(c.id);
@@ -384,7 +389,7 @@ function clientStrip(c) {
     onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 0, db })),
   });
   strips.set(c.id, s);
-  consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, click, master
+  consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, drums, click, master
   return s;
 }
 
@@ -451,12 +456,90 @@ function renderMetro(beat) {
   const whole = Math.abs(metro.bpm - Math.round(metro.bpm)) < 0.05;
   $('m-bpm').textContent = whole ? Math.round(metro.bpm) : metro.bpm.toFixed(1);
   $('m-bpb').textContent = metro.beats_per_bar;
+  if (document.activeElement !== $('dr-bpm')) $('dr-bpm').value = whole ? Math.round(metro.bpm) : metro.bpm.toFixed(1);
   const beats = $('beats');
   if (beats.children.length !== metro.beats_per_bar) {
     beats.replaceChildren(...Array.from({ length: metro.beats_per_bar }, (_, i) =>
       Object.assign(document.createElement('div'), { className: 'beat' + (i === 0 ? ' first' : '') })));
   }
-  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', (metro.enabled || metroSync) && i === beat));
+  if (beat !== undefined) [...beats.children].forEach((b, i) => b.classList.toggle('on', (metro.enabled || metroSync || drums.playing) && i === beat));
+}
+
+// ---------- Drum machine card ----------
+// Any logged-in user drives it. Only what changed is sent, so that two people can turn
+// different knobs at once; the tempo is the metronome's.
+let drums = { playing: false, kit: 'rock', style: 'rock', meter: '4/4', groove: 0, part: 'auto', fill_every: 8, gain: 1, muted: false };
+let drumsEditedAt = 0;
+async function sendDrums(body) {
+  const { play, ...settings } = body;
+  Object.assign(drums, settings);
+  if (play !== undefined) drums.playing = play;
+  drumsEditedAt = performance.now();
+  renderDrums();
+  try { await api('PUT', '/api/drums', body); $('dr-error').textContent = ''; } catch (e) { $('dr-error').textContent = e.message; }
+}
+$('dr-play').addEventListener('click', () => sendDrums({ play: !drums.playing }));
+let drumStyles = []; // [{ key, name, meters: [{ key, beats, grooves: [name] }] }], from the server
+const drumStyle = () => drumStyles.find((s) => s.key === drums.style);
+const drumMeter = (key) => drumStyle()?.meters.find((m) => m.key === key);
+const option = (value, textContent) => Object.assign(document.createElement('option'), { value, textContent });
+async function loadDrumStyles() {
+  drumStyles = (await api('GET', '/api/drums')).styles;
+  $('dr-style').replaceChildren(...drumStyles.map((s) => option(s.key, s.name)));
+  renderDrums();
+}
+// As on the server: a new style keeps the meter if it has it, and a new style or meter
+// starts with all its grooves in turn.
+$('dr-style').addEventListener('change', (e) => {
+  const has = drumStyles.find((s) => s.key === e.target.value)?.meters.some((m) => m.key === drums.meter);
+  sendDrums({ style: e.target.value, meter: has ? drums.meter : '4/4', groove: 0 });
+});
+$('dr-meter').addEventListener('change', (e) => sendDrums({ meter: e.target.value, groove: 0 }));
+$('dr-groove').addEventListener('change', (e) => sendDrums({ groove: Number(e.target.value) }));
+$('dr-kit').addEventListener('change', (e) => sendDrums({ kit: e.target.value }));
+const DRUM_CHOICES = { 'dr-part': 'part', 'dr-fill': 'fill_every' };
+for (const [id, key] of Object.entries(DRUM_CHOICES)) {
+  $(id).addEventListener('click', (e) => {
+    const v = e.target.dataset?.v;
+    if (v !== undefined) sendDrums({ [key]: key === 'fill_every' ? Number(v) : v });
+  });
+}
+$('dr-bpm').addEventListener('change', () => {
+  const v = Number($('dr-bpm').value);
+  if (v > 0) metro.bpm = Math.max(20, Math.min(300, v));
+  sendMetro();
+  $('dr-bpm').blur();
+});
+function renderDrums(state) {
+  $('dr-play').textContent = drums.playing ? '■ Stop' : '▶ Play';
+  for (const [id, key] of Object.entries(DRUM_CHOICES)) {
+    for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === String(drums[key]));
+  }
+  const style = drumStyle();
+  const meter = drumMeter(drums.meter);
+  if (style && meter) {
+    const menu = $('dr-groove');
+    const shown = `${style.key} ${meter.key}`;
+    if (menu.dataset.shown !== shown) {
+      menu.dataset.shown = shown;
+      menu.replaceChildren(option(0, 'Varied (all in turn)'), ...meter.grooves.map((name, i) => option(i + 1, name)));
+      $('dr-meter').replaceChildren(...style.meters.map((m) => option(m.key, m.key)));
+    }
+    // Set only when different: a menu someone has open must stay open.
+    for (const [id, v] of [['dr-style', drums.style], ['dr-meter', drums.meter], ['dr-groove', String(drums.groove)]]) if ($(id).value !== v) $(id).value = v;
+  }
+  if ($('dr-kit').value !== drums.kit) $('dr-kit').value = drums.kit;
+  // In 6/8 and 12/8 the tempo counts the big beats, so it is a much lower number.
+  $('dr-bpm-label').textContent = drums.meter.endsWith('/8') ? `BPM of the ${meter?.beats ?? ''} big beats (often 50 to 80)` : 'BPM';
+  // The metronome follows the bar of the drums.
+  document.querySelectorAll('[data-bpb]').forEach((b) => {
+    b.disabled = drums.playing;
+    b.title = drums.playing ? `The drum machine plays in ${drums.meter}` : '';
+  });
+  if (state) {
+    const playing = drumMeter(state.playing_meter)?.grooves[state.playing_groove - 1] ?? '';
+    $('dr-now').textContent = state.playing ? `bar ${state.bar + 1} · ${state.playing_meter} · ${state.chorus ? 'chorus' : 'verse'} · ${state.filling ? 'fill' : playing}` : 'stopped';
+  }
 }
 
 // ---------- Sequence card ----------
@@ -929,9 +1012,13 @@ function render(state) {
   if (performance.now() - metroSyncEditedAt > HOLD_MS) metroSync = state.metronome_sync;
   renderSoundcheck(state.soundcheck_s);
   $('version').textContent = `v${state.version}`;
+  if (performance.now() - drumsEditedAt > HOLD_MS) drums = { ...state.drums };
+  renderDrums(state.drums);
   renderMetro(state.metronome_beat);
   const rec = state.record;
   clickStrip.update({ gain: state.metronome.volume, muted: !state.metronome.enabled, recOn: rec.include_click, levelDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
+  const dr = state.drums;
+  drumStrip.update({ gain: dr.gain, muted: dr.muted, recOn: rec.include_drums, levelDb: dr.level_dbfs, info: `${drumStyle()?.name ?? dr.style}\n${dr.kit} kit · ${dr.meter}\n${dr.playing ? 'playing' : 'stopped'}` });
   masterStrip.update({ gain: state.master_gain, levelDb: state.master_level_dbfs, info: 'N−1 mixes\nsoft clip' });
   renderSequence(state.sequence, rec);
   renderRecord(rec);
@@ -996,6 +1083,8 @@ api('GET', '/api/me').then((me) => {
   document.body.classList.toggle('is-admin', me.admin);
 }, () => {});
 renderMetro();
+renderDrums();
+quiet(loadDrumStyles());
 quiet(loadLibrary());
 quiet(loadRecordings());
 quiet(loadHistory());

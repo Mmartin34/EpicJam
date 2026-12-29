@@ -46,7 +46,7 @@ goal: **add as little as possible on top of the network itself**.
   themself, who they hear locally without delay), in **stereo**, with pan, mute and
   levels set from a mixing console in the browser.
 * **Made for rehearsals**: server **metronome** inside the mix (sample-aligned for
-  everybody), **backing sequences** with their own click (e.g. 5.0 AC3 files),
+  everybody), **drum machine** (14 styles, from rock to bossa nova), **backing sequences** with their own click (e.g. 5.0 AC3 files),
   **recording** in MP3 320 or FLAC 24-bit, and instant **playback of a take** to the
   whole band.
 * **Works through home routers**: only the server needs an open port; musicians
@@ -103,6 +103,9 @@ a server exposed to the internet and handling live audio needs.
   **follow a sequence's click track** (tempo, bar and beats detected at load time),
   or be played by each client **ahead of time** (latency-compensated local click), so
   every musician lands on the beat at the server whatever their distance.
+* Drum machine played by the server for the whole band: 14 styles with several grooves
+  each, in 4/4, 3/4, 6/8 or 12/8, 4 drum sounds, its own fills and variations, at the
+  metronome's tempo, driven by anyone from the control room.
 * Backing sequences: music in stereo plus their own click track (any ffmpeg-readable
   file; AC3 5.0 layout by default), decoded once, played sample-accurately; several
   files can be uploaded at once.
@@ -328,7 +331,7 @@ page they can also **Disconnect** someone (ends their audio session and logs the
 of the control room; they may come back) or **Block** them for 15 min, 1 hour, 1 day,
 7 days or until unblocked (no audio, no control room meanwhile; kept across restarts).
 Every logged-in
-user can drive the mixer, transport, metronome and recording, and change their own
+user can drive the mixer, transport, metronome, drum machine and recording, and change their own
 password (which logs out their other browsers). Musicians use the same name and
 password in the client.
 
@@ -344,7 +347,7 @@ meter with hold, **M** mute, **S** hear yourself from the server, pan (double-cl
 centre), jitter buffer, kick. A musician sending **two
 tracks** gets a second strip (`#id · 2`: its own GAIN, fader, mute and pan): each track
 is placed with its own pan. Then **SEQ**, **SEQ
-CLICK**, **CLICK** (metronome) and **MASTER**. The **R** buttons choose what goes into
+CLICK**, **DRUMS** (drum machine), **CLICK** (metronome) and **MASTER**. The **R** buttons choose what goes into
 the recording besides the musicians. Whether a musician receives a stereo or mono
 return mix is their choice in the client, shown in the **Mix** column of Link quality.
 
@@ -373,6 +376,24 @@ under the sequence. **Sync seq.** (metronome card) locks the metronome on the
 sequence's clicks: same tempo and bar, each beat starting exactly on a sequence click
 (tempo changes included). The server click itself can stay off: the beat display
 then follows the sequence.
+
+**Drum machine.** On the right of the mixer. Choose a **style** (rock, punk, metal, pop,
+ballad, disco, funk, soul, hip-hop, blues, jazz, country, reggae, bossa nova), then Play:
+the whole band hears it, and any logged-in user can change it while it plays. **Groove**
+chooses what the drummer plays in that style (at least four ways in 4/4, two or three in
+the others), or **Varied** to go through them, a new one every four bars. **Drum sound** is
+the instrument it is played on: rock, studio, brushes or electro, whatever the style.
+**Time signature** offers 4/4 and, where the style is really played so, 3/4 (rock, ballad,
+blues, jazz, country), 6/8 (rock, pop, ballad, soul, blues) and 12/8 (ballad, soul, blues).
+The tempo is the metronome's, whose beats and bar follow the drums. In 6/8 and 12/8 it
+counts the big beats, of three eighth notes each: a slow blues in 12/8 is at 60 BPM, not
+180. A new style, time signature, groove or part is heard from the next bar. It does not
+loop: some notes are left to chance, each drum has several takes and the playing is
+slightly human. **Part** chooses the verse, the chorus or both in turn (Auto), and **Fill
+every** ends every 4, 8 or 16 bars with a fill. Its level, mute and recording button are on
+the **DRUMS** strip. It is rendered inside the audio tick: **no added latency**. As with a
+sequence, everyone plays along with what reaches them. It does not follow a sequence's
+click.
 
 **Recording.** **REC** in the header records the mix to `recordings/` in **MP3 320
 kbps** or **FLAC 24-bit**, stereo or mono (Recordings card). Encoding runs in a
@@ -732,7 +753,9 @@ buffering, copying or a hop on the audio path must justify it.
 
 ## License
 
-[MIT](LICENSE). The two captured amps included in the client
+[MIT](LICENSE). The acoustic drum kits of the server are public domain recordings (CC0) by
+Karoryfer Samples and Versilian Studios
+([crates/nmp-server/drumkits](crates/nmp-server/drumkits/CREDITS.txt)). The two captured amps included in the client
 ([crates/nmp-client/amps](crates/nmp-client/amps/CREDITS.txt)) are those of RiffSmith, also under
 MIT. The ones it can download are under the GNU GPL v3: they are neither in this repository nor in
 the packages, and each musician gets them from their original site. The client shows these

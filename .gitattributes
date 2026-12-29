@@ -4,3 +4,5 @@ Dockerfile text eol=lf
 packaging/linux/* text eol=lf
 # Captured amps: kept byte for byte.
 *.nam -text -diff
+# Drum kits of the server.
+*.flac binary

@@ -606,7 +606,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   Replaced sequences are freed by a "garbage" thread, never on the audio thread.
 * **Recording** (`recorder.rs`): while active, the engine builds one extra mix per
   tick — every musician (not N−1), plus the sources selected with the R buttons
-  (sequence, sequence click, metronome) — and pushes its 64 mono or 128 stereo
+  (sequence, sequence click, drum machine, metronome) — and pushes its 64 mono or 128 stereo
   samples into a preallocated lock-free SPSC ring (4 s). A recorder thread pipes the
   raw float samples to an ffmpeg process (MP3 320 kbps or FLAC 24-bit, stereo or mono,
   chosen on the panel). No lock, allocation or I/O on the audio path; if
@@ -663,6 +663,35 @@ the metronome takes that tempo and bar, and while the sequence plays it renders 
 "follow" mode: a beat starts exactly at each sequence click position (binary search in
 the map, once per tick, no allocation), so it stays locked through tempo changes and
 never drifts. The beat display follows even with the server click switched off.
+
+**Drum machine** (`nmp_core::drums`, kits in `nmp-server/src/drumkits.rs`): rendered by the
+engine inside its tick, like the click and at its tempo, then added to the sequence music (so it
+goes through the master gain, and into the recording with its own R button). No added latency.
+
+* *Kits* are inside the executable: one mono FLAC per kit plus a text index (piece, velocity
+  layer, position, gain). A kit is decoded on a blocking thread the first time it is chosen
+  (`claxon`, pure Rust) and kept for the life of the process: the engine receives a
+  `&'static DrumKit` with `ControlCommand::SetDrums`, so there is nothing to free on the audio
+  thread and a ringing cymbal survives a change of kit.
+* *Patterns* (`drums/patterns.rs`, the styles in `drums/styles/`) are step grids: 4 steps
+  in a beat (sixteenths) or 3 (triplets, for shuffle and swing), fills replacing the end of a bar. A style has at least four named
+  grooves, each a two-bar phrase for the verse and one for the chorus (the second bar only lists
+  what changes); the panel gets its menus from `GET /api/drums`, so a new style or groove needs
+  no change there. A bar is composed when it starts, into a preallocated list: the chosen groove (or another one
+  every four bars), optional notes drawn at random, small errors of force and timing (± 4 ms at most), and
+  never the same take of a drum twice in a row. Beats themselves stay on the exact grid.
+* *Meters* (`Meter`): 4/4 for every style, 3/4, 6/8 and 12/8 where `Style::bars` has grooves
+  written for them (never a 4/4 groove with a beat cut off). In 6/8 and 12/8 a beat is a dotted
+  quarter note (2 or 4 in a bar, 3 or 6 steps each), and the BPM counts these beats: neither the
+  metronome nor the wire format needs to know about compound meters. A new meter starts with the
+  next bar, and the metronome takes the number of beats of the bar being played at each tick.
+* *One clock*: while the drums play, the metronome is in "follow" mode on their beats, and
+  `ClickInfo` describes their grid, so the click, the beat display and the local clicks agree
+  with them. A sequence with "Sync seq." keeps priority on the metronome: the
+  drums do not follow it.
+* *Everyone's*: `PUT /api/drums` is a partial update open to any logged-in user.
+* The drums are not played ahead of time by the clients (unlike the local click): each
+  musician plays along with what reaches them, as with a sequence.
 
 ## 10. Video wall and chat: strictly outside the audio path
 

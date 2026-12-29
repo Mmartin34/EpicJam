@@ -8,7 +8,7 @@
 //!   1. poll & dispatch datagrams until the tick deadline
 //!   2. apply pending control commands (non-blocking)
 //!   3. pull one frame per client from its jitter buffer
-//!   4. render metronome + sequence, build the bus, send each client its N-1 mix
+//!   4. render metronome + sequence + drum machine, build the bus, send each client its N-1 mix
 //!   5. if recording: build the recording mix, push it to the recorder ring (wait-free)
 //!   6. periodically: expire silent clients, publish a snapshot for the web UI
 //! ```
@@ -23,9 +23,10 @@
 
 use crate::config::EngineConfig;
 use crate::control::{
-    self, ControlCommand, ControlHandle, EngineControl, RecentDiagnosis, RecordSnapshot,
-    SequenceSnapshot, ServerSnapshot,
+    self, ControlCommand, ControlHandle, DrumSnapshot, DrumUpdate, EngineControl, RecentDiagnosis,
+    RecordSnapshot, SequenceSnapshot, ServerSnapshot,
 };
+use crate::drumkits::KitId;
 use crate::lanprobe::LanProbe;
 use crate::mixer::Mixer;
 use crate::recorder::RecordTap;
@@ -37,6 +38,7 @@ use nmp_core::audio::{
 };
 use nmp_core::auth::{self, NONCE_LEN};
 use nmp_core::diag::{LatencyReport, ServerDiag};
+use nmp_core::drums::{DrumKit, DrumMachine};
 use nmp_core::dsp::{peak, to_dbfs};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
 use nmp_core::protocol::{self, session_token, split_tag};
@@ -156,6 +158,7 @@ struct Recording {
 #[derive(Clone, Copy)]
 struct RecordSources {
     click: bool,
+    drums: bool,
     sequence: bool,
     sequence_click: bool,
 }
@@ -174,11 +177,18 @@ struct Engine {
     mixer: Mixer,
     metronome: Metronome,
     sequence: SequencePlayer,
+    drums: DrumMachine,
+    drum_kit: KitId,
     recording: Option<Recording>,
     record_sources: RecordSources,
     // Per-tick scratch buffers (preallocated).
     metro_buf: Vec<f32>,
     seq_music_buf: Vec<f32>,
+    drums_buf: Vec<f32>,
+    /// Sequence music + drum machine, as the musicians hear them.
+    music_buf: Vec<f32>,
+    /// The ones selected for the recording.
+    record_music_buf: Vec<f32>,
     seq_click_buf: Vec<f32>,
     monitor_click_buf: Vec<f32>,
     record_click_buf: Vec<f32>,
@@ -194,6 +204,7 @@ struct Engine {
     metro_sync: bool,
     master_peak: f32,
     click_peak: f32,
+    drums_peak: f32,
     started: Instant,
     recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
@@ -249,14 +260,20 @@ impl Engine {
             mixer: Mixer::new(FRAME_SIZE),
             metronome: Metronome::new(SAMPLE_RATE, MetronomeSettings::default()),
             sequence: SequencePlayer::default(),
+            drums: DrumMachine::new(unix_secs()),
+            drum_kit: KitId::default(),
             recording: None,
             record_sources: RecordSources {
                 click: false,
+                drums: true,
                 sequence: true,
                 sequence_click: false,
             },
             metro_buf: vec![0.0; FRAME_SIZE],
             seq_music_buf: vec![0.0; 2 * FRAME_SIZE],
+            drums_buf: vec![0.0; 2 * FRAME_SIZE],
+            music_buf: vec![0.0; 2 * FRAME_SIZE],
+            record_music_buf: vec![0.0; 2 * FRAME_SIZE],
             seq_click_buf: vec![0.0; FRAME_SIZE],
             monitor_click_buf: vec![0.0; FRAME_SIZE],
             record_click_buf: vec![0.0; FRAME_SIZE],
@@ -267,6 +284,7 @@ impl Engine {
             metro_sync: false,
             master_peak: 0.0,
             click_peak: 0.0,
+            drums_peak: 0.0,
             started: Instant::now(),
             recv_buf: vec![0; 2048],
             send_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -618,7 +636,10 @@ impl Engine {
     fn apply_commands(&mut self) {
         while let Some(cmd) = self.control.try_next() {
             match cmd {
-                ControlCommand::SetMetronome(settings) => {
+                ControlCommand::SetMetronome(mut settings) => {
+                    if self.drums.playing() {
+                        settings.beats_per_bar = self.drums.meter().beats();
+                    }
                     self.metronome.set_settings(settings);
                     self.apply_sync_tempo();
                 }
@@ -626,6 +647,7 @@ impl Engine {
                     self.metro_sync = on;
                     self.apply_sync_tempo();
                 }
+                ControlCommand::SetDrums { update, kit } => self.update_drums(update, kit),
                 ControlCommand::SetInputGain { id, track, db } => {
                     if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                         self.sessions[i].set_input_gain(track as usize, db);
@@ -711,10 +733,50 @@ impl Engine {
                 ControlCommand::RecordSources(u) => {
                     let r = &mut self.record_sources;
                     r.click = u.click.unwrap_or(r.click);
+                    r.drums = u.drums.unwrap_or(r.drums);
                     r.sequence = u.sequence.unwrap_or(r.sequence);
                     r.sequence_click = u.sequence_click.unwrap_or(r.sequence_click);
                 }
             }
+        }
+    }
+
+    fn update_drums(&mut self, u: DrumUpdate, kit: Option<(KitId, &'static DrumKit)>) {
+        // Play comes with the kit shown, for the first time only: a kit chosen meanwhile stays.
+        if let Some((id, kit)) = kit.filter(|_| u.kit.is_some() || !self.drums.has_kit()) {
+            self.drum_kit = id;
+            self.drums.set_kit(kit);
+        }
+        let mut s = self.drums.settings();
+        let before = (s.style, s.meter);
+        s.style = u.style.unwrap_or(s.style);
+        s.meter = u.meter.unwrap_or(s.meter);
+        // The meter stays with a new style that has it, else it is back to 4/4.
+        s = s.sanitized();
+        if (s.style, s.meter) != before {
+            // The number of a groove means nothing in another style or meter.
+            s.groove = 0;
+        }
+        s.groove = u.groove.unwrap_or(s.groove);
+        s.part = u.part.unwrap_or(s.part);
+        s.fill_every = u.fill_every.unwrap_or(s.fill_every);
+        s.gain = u.gain.filter(|g| g.is_finite()).unwrap_or(s.gain);
+        s.muted = u.muted.unwrap_or(s.muted);
+        self.drums.set_settings(s);
+        if let Some(play) = u.play {
+            self.drums.set_playing(play);
+        }
+        self.follow_drum_bar();
+    }
+
+    /// The metronome follows the drums: same bar, so its accent falls on theirs. Called
+    /// at each tick, as a new meter only starts with the next bar.
+    fn follow_drum_bar(&mut self) {
+        let mut settings = self.metronome.settings();
+        let beats = self.drums.meter().beats();
+        if self.drums.playing() && settings.beats_per_bar != beats {
+            settings.beats_per_bar = beats;
+            self.metronome.set_settings(settings);
         }
     }
 
@@ -734,7 +796,11 @@ impl Engine {
         let (bpm, beats_per_bar) = (t.bpm, t.beats_per_bar);
         let mut settings = self.metronome.settings();
         settings.bpm = bpm;
-        settings.beats_per_bar = beats_per_bar;
+        settings.beats_per_bar = if self.drums.playing() {
+            self.drums.meter().beats()
+        } else {
+            beats_per_bar
+        };
         self.metronome.set_settings(settings);
     }
 
@@ -743,9 +809,10 @@ impl Engine {
     }
 
     /// Renders this tick's metronome: locked on the sequence's clicks while it plays
-    /// with the sync on (a beat starts exactly on each sequence click), else on the
+    /// with the sync on (a beat starts exactly on each sequence click), else on the drum
+    /// machine while it plays (`drum_beat`: the beat it starts in this tick), else on the
     /// metronome's own grid.
-    fn render_metronome(&mut self) {
+    fn render_metronome(&mut self, drum_beat: Option<(usize, u8)>) {
         let follow = self.metro_sync && self.sequence.playing;
         let next = follow.then(|| self.sequence_tempo()).flatten().map(|t| {
             let pos = self.sequence.pos;
@@ -753,6 +820,7 @@ impl Engine {
                 .filter(|b| (b.at as usize) < pos + FRAME_SIZE)
                 .map(|b| (b.at as usize - pos, b.in_bar))
         });
+        let next = next.or_else(|| self.drums.playing().then_some(drum_beat));
         match next {
             Some(beat) => self.metronome.render_follow(&mut self.metro_buf, beat),
             None => self.metronome.render_add(&mut self.metro_buf),
@@ -771,9 +839,14 @@ impl Engine {
             }
         }
 
-        // Clicks and sequence for this tick, rendered into preallocated buffers.
+        // Drums, clicks and sequence for this tick, rendered into preallocated buffers.
+        self.drums_buf.fill(0.0);
+        let bpm = self.metronome.settings().bpm;
+        let drum_beat = self.drums.render_add(&mut self.drums_buf, bpm);
+        self.follow_drum_bar();
+        self.drums_peak = (self.drums_peak * PEAK_DECAY).max(peak(&self.drums_buf));
         self.metro_buf.fill(0.0);
-        self.render_metronome();
+        self.render_metronome(drum_beat);
         self.click_peak = (self.click_peak * PEAK_DECAY).max(peak(&self.metro_buf));
         self.sequence
             .render(&mut self.seq_music_buf, &mut self.seq_click_buf);
@@ -785,10 +858,18 @@ impl Engine {
         {
             *m = a + b;
         }
+        for ((m, &a), &b) in self
+            .music_buf
+            .iter_mut()
+            .zip(&self.seq_music_buf)
+            .zip(&self.drums_buf)
+        {
+            *m = a + b;
+        }
 
         self.mixer.begin(
             self.sessions.iter().map(|s| (s.frame(), s.mix_gains())),
-            &self.seq_music_buf,
+            &self.music_buf,
             &self.monitor_click_buf,
             &self.metro_buf,
         );
@@ -837,8 +918,16 @@ impl Engine {
             {
                 *r = if src.click { a } else { 0.0 } + if src.sequence_click { b } else { 0.0 };
             }
+            for ((r, &a), &b) in self
+                .record_music_buf
+                .iter_mut()
+                .zip(&self.seq_music_buf)
+                .zip(&self.drums_buf)
+            {
+                *r = if src.sequence { a } else { 0.0 } + if src.drums { b } else { 0.0 };
+            }
             let mix = self.mixer.record_mix(
-                src.sequence,
+                &self.record_music_buf,
                 &self.record_click_buf,
                 self.master_gain,
                 rec.stereo,
@@ -999,6 +1088,7 @@ impl Engine {
             .flatten()
             .and_then(|t| t.next_beat(self.sequence.pos))
             .map(|b| ((b.at as usize - self.sequence.pos) as f64, b.in_bar))
+            .or_else(|| self.drums.playing().then(|| self.drums.next_beat(st.bpm)))
             .unwrap_or_else(|| self.metronome.next_beat());
         let sample_us = 1e6 / SAMPLE_RATE as f64;
         let beat_server_us = self.next_tick_us as f64 + (FRAME_SIZE as f64 + next.0) * sample_us;
@@ -1040,6 +1130,17 @@ impl Engine {
             master_level_dbfs: to_dbfs(self.master_peak),
             click_level_dbfs: to_dbfs(self.click_peak),
             late_ticks: self.late_ticks,
+            drums: DrumSnapshot {
+                playing: self.drums.playing(),
+                kit: self.drum_kit,
+                settings: self.drums.settings(),
+                bar: self.drums.bar(),
+                playing_meter: self.drums.meter(),
+                playing_groove: self.drums.groove(),
+                chorus: self.drums.in_chorus(),
+                filling: self.drums.playing() && self.drums.filling(),
+                level_dbfs: to_dbfs(self.drums_peak),
+            },
             sequence: seq.sequence.as_ref().map(|s| SequenceSnapshot {
                 name: s.name.clone(),
                 duration_s: s.duration_s(),
@@ -1066,6 +1167,7 @@ impl Engine {
                 dropped_samples: self.recording.as_ref().map_or(0, |r| r.dropped),
                 stereo: self.recording.as_ref().is_some_and(|r| r.stereo),
                 include_click: src.click,
+                include_drums: src.drums,
                 include_sequence: src.sequence,
                 include_sequence_click: src.sequence_click,
             },

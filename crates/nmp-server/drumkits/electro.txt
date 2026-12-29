@@ -1,0 +1,31 @@
+# mix <piece> <level> <pan>   |   hit <piece> <velocity layer> <start> <length> <gain>
+mix kick 0.415 0
+hit kick 0 0 36000 1.0495
+hit kick 1 36000 36000 1.0526
+mix snare 0.327 0
+hit snare 0 72000 16800 0.8946
+hit snare 0 88800 16800 0.8775
+hit snare 1 105600 16800 1.0526
+hit snare 1 122400 16798 1.0017
+hit snare 1 139198 16798 0.9716
+mix side 0.175 -0.05
+hit side 0 155996 2412 1.0526
+mix hat 0.105 0.25
+hit hat 0 158408 6105 1.3111
+hit hat 1 164513 9467 1.0526
+mix pedal 0.070 0.25
+hit pedal 0 173980 3795 1.0526
+mix open 0.113 0.25
+hit open 0 177775 38399 1.0526
+mix ride 0.096 -0.3
+hit ride 0 216174 48000 1.0526
+mix bell 0.140 -0.3
+hit bell 0 264174 24000 1.0526
+mix crash 0.175 0.2
+hit crash 0 288174 96000 1.0526
+mix tomhigh 0.306 0.2
+hit tomhigh 0 384174 28800 1.0526
+mix tommid 0.306 -0.05
+hit tommid 0 412974 28800 1.0526
+mix tomlow 0.306 -0.3
+hit tomlow 0 441774 28800 1.0526
