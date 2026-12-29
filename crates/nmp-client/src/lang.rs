@@ -271,8 +271,10 @@ mod tests {
         let mut all = String::new();
         sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
         // This file reads its own keys.
-        let own = include_str!("lang.rs");
-        all.push_str(own.split("#[cfg(test)]\nmod tests").next().unwrap_or(own));
+        // Git may have written it with Windows line endings.
+        let own = include_str!("lang.rs").replace("\r\n", "\n");
+        let (code, _tests) = own.split_once("#[cfg(test)]\nmod tests").unwrap();
+        all.push_str(code);
         let mut used = BTreeMap::new();
         for (start, call) in all.match_indices("t!(") {
             let Some((key, rest)) = all[start + call.len()..]
