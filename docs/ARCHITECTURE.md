@@ -71,21 +71,21 @@ flowchart LR
 
 | Crate        | Responsibility                                                         | I/O |
 |--------------|-------------------------------------------------------------------------|-----|
-| `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, soundcheck loudness, click-track tempo detection, DSP, stats estimators | none (pure, unit-tested) |
+| `nmp-core`   | Wire protocol, codecs, adaptive link, jitter buffer, latency report model, metronome, personal mix format, soundcheck loudness, click-track tempo detection, DSP, stats estimators, sentences with named places (`text`) | none (pure, unit-tested) |
 | `nmp-icon` | Icons drawn in code: client window, and Windows executables of the client (violet) and the server (green), embedded by their build scripts | none |
 | `nmp-netprobe` | First-hop (local link) RTT probe used by the latency diagnosis on both sides | ICMP |
 | `nmp-support` | Troubleshooting on both sides: rotating log files written by a non-blocking writer thread, crash notes (panic backtrace, fatal signal, native exception, Linux `SIGXCPU` guard), system description, ZIP report assembly (`nmp_core::archive`) | files |
-| `nmp-server` | Real-time engine (sessions, N−1 mixer), control plane, web panel        | UDP, HTTP |
+| `nmp-server` | Real-time engine (sessions, personal N−1 mixes, recording mix), control plane, web panel        | UDP, HTTP |
 | `nmp-client` | Audio devices (cpal: ASIO/WASAPI, PipeWire/ALSA, CoreAudio), networking threads, desktop GUI (egui), latency probe and diagnosis | audio, UDP |
 
 `nmp-core` has no I/O so the hard parts (jitter buffer, protocol parsing, click
 generation) are deterministic and tested without sockets or sound cards.
 
 On the client, `session.rs` owns one live connection (cpal streams + network
-threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`; its
-levels, Mixer and Effects views in `gui/levels.rs`, `gui/mixer_view.rs` and `gui/effects.rs`,
-with the level and tuner of the chosen input in `gui/input_panel.rs`)
-never touches samples: live settings (gains, test tone) and meters go through
+threads) and is shared by the CLI `run` command and the GUI. The GUI (`gui.rs`) has four
+views: Setup, **You send** (what the whole band hears: `gui/effects.rs`, with the inputs in
+`gui/input_panel.rs`, or in `gui/mixer_view.rs` with the input mixer), **You hear** (what changes
+for this musician only: `gui/hear_view.rs`) and Diagnostics. It never touches samples: live settings (gains, test tone) and meters go through
 `AudioControls` atomics read once per audio callback; the blocking handshake runs on
 a helper thread so the window stays responsive. The cards of its Setup and Diagnostics views follow a user layout
 (`gui/layout.rs`: two top columns and a full-width list, folded cards; saved with the
@@ -93,6 +93,14 @@ settings). `launcher.rs` registers the client as the handler of `epicjam://` lin
 (Windows registry under HKCU, Linux `.desktop` + `xdg-mime`, on a helper thread) so
 that the control room can open it with the server and user filled in; a link never
 carries a password nor connects by itself.
+
+The texts of the window are in `crates/nmp-client/lang`, one JSON file per language with the same keys.
+`build.rs` embeds every file it finds there, so a new language is a new file; the code only holds the
+keys (`t!("header.connect")`, see `lang.rs`), whole sentences with named places, never pieces put end to
+end. A missing text is shown in English. Tests compare the keys of the code and of the files, and check
+that every view fits the window in every language. The command line and the logs stay in English, except
+for the errors also shown in the window. `nmp_core::diag` gives a key and values with each finding, and
+its English sentence.
 
 ## 4. Two planes: real-time audio vs control
 
@@ -149,7 +157,7 @@ endian, zero-copy decoding, datagrams kept under 1400 bytes (no IP fragmentation
 
 Protocol version 8 (64-sample frames, silence frames). Sequence diagrams: [joining](SEQUENCES.md#1-joining-a-session-stateless-authenticated-handshake),
 [one audio frame](SEQUENCES.md#2-one-audio-frame-mouth-to-ear-no-added-latency),
-[pings, link adaptation and GAIN](SEQUENCES.md#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick).
+[pings, link adaptation, soundcheck and personal mix](SEQUENCES.md#3-control-on-the-same-link-pings-link-adaptation-soundcheck-personal-mix-kick).
 
 | Kind    | Direction | Purpose                                              |
 |---------|-----------|------------------------------------------------------|
@@ -163,7 +171,9 @@ Protocol version 8 (64-sample frames, silence frames). Sequence diagrams: [joini
 | Ping    | C -> S    | RTT probe + last RTT (displayed in the web panel) + downlink mode wanted + flags (local click, mono mix) + input gain of each track + GainSet acknowledgement + instrument of each track (optional trailing bytes, see below) + tag |
 | Pong    | S -> C    | ping echo + server clock + uplink mode wanted        |
 | ClickInfo | S -> C  | metronome beat grid on the server clock, only to clients asking for a local click (§9) |
-| GainSet | S -> C    | new input gain of each track (console GAIN knob, soundcheck), resent until acknowledged + tag |
+| GainSet | S -> C    | new input gain of each track (soundcheck), resent until acknowledged + tag |
+| Hear    | C -> S    | personal mix: volume of each source of the server, volume and pan of each musician not heard at 0 dB, "hear myself" flag (§8) + tag |
+| Band    | S -> C    | who plays, for the "You hear" view: name, instruments, level of each track, muted or not, level of each source (§8), only to clients that sent a `Hear` + tag |
 | Soundcheck | S -> C | soundcheck progress, then each track's gain change and findings + tag |
 | Closed  | S -> C    | the server ended the session: kicked, account blocked or deleted, same user joined elsewhere, server stopped, timed out + tag |
 | Bye     | C -> S    | graceful leave + tag                                 |
@@ -176,13 +186,16 @@ default, so an optional field appended at the end of a packet needs no version b
 the `Ping`'s two instrument bytes (`nmp_core::instrument`, shown as a picture on the
 console strips) read as "not set" from 0.5 clients, and 0.5 servers ignore them.
 
-Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest` and `DiagResult` ends
+`Hear` and `Band` are new kinds, which older versions ignore: an older client hears everyone
+at 0 dB, and on an older server a newer client says that the volumes cannot be set there.
+
+Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest`, `DiagResult` and `Hear` ends
 with an 8-byte **tag**:
 `HMAC(session_key, packet)` truncated, where `session_key = HMAC(key, "session" ||
 nonce)` is known only to the client (from the password) and the server. The token
 only routes packets; the tag proves the sender (cost: 0.4 µs per packet, 8 bytes).
-The server's `GainSet` and `Soundcheck` carry the same tag the other way: they change
-what a musician sends, so the client rejects a spoofed one. So does `Closed` (sent
+The server's `GainSet`, `Soundcheck` and `Band` carry the same tag the other way: they change
+what a musician sends, or say that an admin muted them, so the client rejects a spoofed one. So does `Closed` (sent
 twice), so nobody can end a musician's session by spoofing it; a 0.5 client ignores
 this unknown kind. The client also ends a session after 10 s without any mix (the
 server dropped it after 5 s): an older server, a crash or a network cut.
@@ -258,7 +271,8 @@ buffering, for no gain with a native client and a public server.
 
 On demand from the client (GUI "Diagnose latency" button, or `nmp-client diagnose`),
 a ~5 s measurement while the session keeps playing splits the mouth-to-ear latency
-into stages, both directions, with plain-language findings (`nmp_core::diag`):
+into stages, both directions, with plain-language findings (`nmp_core::diag`), each one in
+English and as a key with its values, for the language files:
 
 | Stage | Measured by |
 |-------|-------------|
@@ -402,6 +416,31 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
 
 * The server sends each musician an **N−1 mix** (everyone but themself), computed in
   O(N): sum the bus once, subtract each listener's own contribution.
+* **Personal mix** (`nmp_core::hear`, "You hear" in the client). Each listener has their own
+  volume and pan for each musician's track, and their own volume for the drum machine, the
+  sequence, its click and the metronome. It changes nothing for the others, nor for the
+  recording. The bus is still summed once, with everybody at 0 dB; for each listener the engine
+  adds only what differs (`mixer::difference`: their own signal out, and the musicians they
+  moved). The mix is thus as cheap as before while nobody moves anything, and costs one more
+  multiply-add pass per musician moved. No buffer, no packet on the audio path: **no added
+  latency**.
+  * The client keeps the volumes **by musician name** in its settings (`hear.rs`), so they are
+    found again at the next rehearsal, whatever the ids. It sends them in `Hear` from the pinger
+    thread, at once after a change, then with every ping: the packet always carries the whole
+    choice and a counter, so a lost one is repaired by the next and a late one cannot undo it.
+    No acknowledgement. At most 32 musicians; the list is stored in place, nothing is allocated.
+  * The server answers with `Band` every ~110 ms (musicians take turns, so that one round never
+    signs a packet for all), at once to the first `Hear`, and at once to everyone when someone
+    joins: volumes are kept by name but sent by id, which the client learns there. A musician
+    muted by one listener who reconnects is thus heard at 0 dB for about one round trip at most,
+    generally over before their sound card has started.
+  * Pans are ignored in a mono return mix: the fold-down of a track on one side would be 6 dB
+    lower, and the client hides the pans in mono.
+  * The metronome's volume also applies to the local click (§9), the headphones volume to
+    everything.
+* **Muted for everyone** (`PUT /api/clients/{id}/mute`, admins): out of every mix and of the
+  recording, e.g. a howling microphone. The musician is told in `Band`, and shown so in every
+  view of their client. Kept by name until the server restarts: reconnecting does not undo it.
 * The bus is **stereo**: sessions store interleaved stereo frames (a mono uplink is
   duplicated), placed with a balance pan law (centre = unity on both sides, so the
   mono fold-down is unchanged); sequences are stereo; clicks are centred. Each
@@ -414,8 +453,9 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
 * **Two separate tracks** (`FLAG_SPLIT_TRACKS` in `Hello`/`Auth`, `--split-tracks`,
   "2 tracks" in the GUI): a musician singing and playing sends both inputs in the
   stereo uplink, left = track 1, right = track 2, and the server mixes each as its
-  own mono source (fader, pan, mute, meter: the snapshot has the received level, to which
-  the console applies fader and mute, and `clipping`, held 2 s). No new codec, packet or buffer: the
+  own mono source (volume, pan and meter in each personal mix and in the recording: the
+  snapshot has the received level, to which the console applies its fader, and `clipping`,
+  held 2 s). No new codec, packet or buffer: the
   bandwidth and latency of a stereo uplink. Each source is mixed through a 2x2 gain
   matrix (`mixer::Gains`) instead of one gain per side, so a split source places its
   tracks anywhere (4 multiply-adds per sample instead of 2), and the N−1 subtraction
@@ -425,16 +465,17 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   off with more inputs than channels sent: a band member with several mics, a drum
   kit), the client mixes up to its first 8 inputs (one strip each) before sending: the input callback reads each strip's input
   and accumulates it into the two sent channels with per-strip coefficients
-  (`audio::mixer_coefficients`: fader, mute, then the server's balance pan law in
+  (`audio::mixer_coefficients`: gain knob, which the compressor before it takes into account, fader, mute, then the server's balance pan law in
   stereo, or a track choice in "2 tracks" mode). The coefficients are atomics
   written by the UI and read once per callback; the sum goes through the input gain
   (master) and a memoryless limiter (`dsp::soft_clip_from`, knee at -0.45 dBFS), as a
   sum of inputs can exceed full scale: below the knee the mix is sent bit-exact, as
   without the mixer, and the Sent meters read before the limiter so that a mix too hot
-  still shows above 0 dBFS. A strip's meter shows its level after the effects, with the
-  fader and mute applied by the UI; its CLIP light watches the raw input. The raw level is
+  still shows above 0 dBFS. The knob (−40..+24 dB) raises a single quiet microphone, which the
+  fader (+6 dB at most) could not; a soundcheck only sets the gain of the sum. A strip's meter
+  shows its level after the effects, with the knob, fader and mute applied by the UI; its CLIP light watches the raw input. The raw level is
   measured without the mixer too (one `max` per sample and input, an atomic per callback), for the
-  In meter of the Effects view (`gui/input_panel.rs`). Sample by sample, no buffer: no added latency, and the
+  In meter of You send (`gui/input_panel.rs`). Sample by sample, no buffer: no added latency, and the
   protocol, the upload and the server are unchanged. The band hears the musician's
   mix as one source (two in "2 tracks" mode). Each strip's instrument (picture as on
   the console, `instrument_pictures.rs`) is a label for the musician: the server
@@ -444,7 +485,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   separate settings for each). Each one goes through its own `nmp_core::effects::InputChain` as
   soon as it is read, at 48 kHz (see "Device sample rate"), sample by sample: noise gate, low cut (40-240
   Hz, 12 dB/octave), octaver, auto-wah, compressor (soft knee, 5 ms attack, 120 ms release, **no lookahead**;
-  its detector hears the input with the track's GAIN), gain, drive, cabinet, three-band EQ,
+  its detector hears the input with the track's gain), gain, drive, cabinet, three-band EQ,
   chorus and delay. The amp has two saturating stages: lows are cut and upper mids pushed
   before them, the lows come back after. They run at 8 times the rate against aliasing,
   without the usual delay of oversampling: the extra points are interpolated between the
@@ -469,7 +510,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   under 1 ms down to 82 Hz (tested too). The octaver flips the polarity of the lowest
   partial one cycle out of two, like the first octave pedals, instead of shifting the pitch,
   which would need to hear some cycles first; the auto-wah is a resonant filter (up to 5 ms
-  at its resonance, that is its sound), and part of the bass goes around it. GAIN comes after the
+  at its resonance, that is its sound), and part of the bass goes around it. The input gain comes after the
   amp: it changes its loudness, not its sound. Every output sample comes
   from the current input sample and past ones, so no added latency. The two sides of a
   stereo source share what follows the level of the notes (gate, compressor, auto-wah,
@@ -571,21 +612,22 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   serves one user at a time): Connect is disabled until practice stops, and the other way round.
   Practice has its own volume and always plays everything, whatever the local monitor of the
   sessions, which is often at 0 or on the tails alone.
-* **GAIN knob = the client's input gain.** Level differences between musicians come
+* **Input gain, in the client.** Level differences between musicians come
   from upstream of the software (instrument output, interface preamp, input gain),
   so the fix is the input gain, applied by the **client** before sending: its meters
   and local monitor follow, and it is saved with the client's settings. The client
-  reports its gains in every ping (tenths of dB); the console's knob sends a sealed
-  `GainSet` with a sequence number, resent every ~210 ms until the client
-  acknowledges it in a ping, and applied once per number (a repeat cannot undo a
-  change the musician made meanwhile). Admin only. Range −40..+24 dB.
+  reports its gains in every ping (tenths of dB). Only a soundcheck sets them from the
+  server, with a sealed `GainSet` with a sequence number, resent every ~210 ms until the
+  client acknowledges it in a ping, and applied once per number (a repeat cannot undo a
+  change the musician made meanwhile). Range −40..+24 dB. The control room has no gain knob:
+  it would change what the band hears, and everything there but the mute is for the recording.
 * **Soundcheck** (`nmp_core::loudness`, admin button): for 8 s every return mix is
   replaced by silence (nobody hears the band while everybody plays at once) and each
   track is measured inside the tick: ITU-R BS.1770 K-weighting (two biquads, the LUFS
   filter), frames under -55 dB gated out, mean of the rest, and the peak (taken on
   the frames as received: concealment and declicking ramps in the jitter buffer can
   overshoot the sent signal and would read as clipping after a late tick). Then each
-  track's GAIN is set to `current + (-20 dB - loudness)` and sent with `GainSet`;
+  track's input gain is set to `current + (-20 dB - loudness)` and sent with `GainSet`;
   the results (change, and `WARN_CLIP` / `WARN_LOW` above +18 dB / `WARN_NO_SIGNAL`
   under 1.5 s of playing) go to the console and to the client (`Soundcheck`). One shot
   ("learn then freeze"): nothing moves while the band plays, unlike an automatic
@@ -594,7 +636,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
 * Musicians hear themselves **locally**: ideally with their audio interface's direct
   monitoring (zero latency), or with the client's software monitor
   (`--local-monitor`, lock-free ring between input and output callbacks).
-* `self_monitor` (Hello flag or web toggle) puts a musician back in their own mix:
+* `self_monitor` (Hello flag, then "Hear myself" in `Hear`) puts a musician back in their own mix:
   used by the latency probe, or to hear what the band hears.
 * A soft clipper protects against overload when many loud signals sum up.
 * **Sequences** (backing tracks with their own click, e.g. 5.0 AC3 files: music on
@@ -602,12 +644,14 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   (`aresample` with a 64-tap filter and triangular dither), into a stereo music track
   and a mono click track, 48 kHz i16, in memory (~70 MB for 4 min). The engine reads them
   inside its tick like the metronome: no disk, no decoder, no added latency. Music
-  joins the bus (through the master gain), the sequence click joins the monitor click.
+  and click are added to each mix at the volume chosen by its listener.
   Replaced sequences are freed by a "garbage" thread, never on the audio thread.
-* **Recording** (`recorder.rs`): while active, the engine builds one extra mix per
-  tick — every musician (not N−1), plus the sources selected with the R buttons
-  (sequence, sequence click, metronome) — and pushes its 64 mono or 128 stereo
-  samples into a preallocated lock-free SPSC ring (4 s). A recorder thread pipes the
+* **Recording** (`recorder.rs`): the engine builds one extra mix per tick, once the live ones
+  are sent: every musician and source selected with the R buttons, at the volumes of the
+  **control room's faders**. These faders, pans and the master are for the recording only:
+  nobody hears them move, and no personal volume is recorded. The mix is made even while nothing
+  is recorded, so that the faders can be set beforehand, watching the master's meter. While
+  recording, its 64 mono or 128 stereo samples go into a preallocated lock-free SPSC ring (4 s). A recorder thread pipes the
   raw float samples to an ffmpeg process (MP3 320 kbps or FLAC 24-bit, stereo or mono,
   chosen on the panel). No lock, allocation or I/O on the audio path; if
   the recorder falls behind, samples are dropped and counted instead of blocking.
@@ -615,7 +659,7 @@ out in its own frame (measured end to end in `loopback.rs`). Disabled with
   `recording_tap_receives_the_mix_without_touching_live_audio` guards it.
 * **Playback of a take**: a recording can be loaded in place of the sequence
   (decoded by ffmpeg, off-thread) so the whole band listens to it through the SEQ
-  strip (level, mute, transport, R). No engine code: it is just a sequence without
+  strip, each at their own volume. No engine code: it is just a sequence without
   a click.
 
 ## 9. Metronome
@@ -663,6 +707,40 @@ the metronome takes that tempo and bar, and while the sequence plays it renders 
 "follow" mode: a beat starts exactly at each sequence click position (binary search in
 the map, once per tick, no allocation), so it stays locked through tempo changes and
 never drifts. The beat display follows even with the server click switched off.
+
+**Drum machine** (`nmp_core::drums`, kits in `nmp-server/src/drumkits.rs`): rendered by the
+engine inside its tick, like the click and at its tempo, then added to each mix at the volume its
+listener chose in "You hear" (and into the recording with its own fader and R button). No added
+latency.
+
+* *Kits* are inside the executable: one mono FLAC per kit plus a text index (piece, velocity
+  layer, position, gain). A kit is decoded on a blocking thread the first time it is chosen
+  (`claxon`, pure Rust) and kept for the life of the process: the engine receives a
+  `&'static DrumKit` with `ControlCommand::SetDrums`, so there is nothing to free on the audio
+  thread and a ringing cymbal survives a change of kit.
+* *Patterns* (`drums/patterns.rs`, the styles in `drums/styles/`) are step grids: 4 steps
+  in a beat (sixteenths) or 3 (triplets, for shuffle and swing), fills replacing the end of a bar. A style has at least four named
+  grooves, each a two-bar phrase for the verse and one for the chorus (the second bar only lists
+  what changes); the panel gets its menus from `GET /api/drums`, so a new style or groove needs
+  no change there. A bar is composed when it starts, into a preallocated list: the chosen groove (or another one
+  every four bars), optional notes drawn at random, small errors of force and timing (± 4 ms at most), and
+  never the same take of a drum twice in a row. Beats themselves stay on the exact grid.
+* *Meters* (`Meter`): 4/4 for every style, 3/4, 6/8 and 12/8 where `Style::bars` has grooves
+  written for them (never a 4/4 groove with a beat cut off). In 6/8 and 12/8 a beat is a dotted
+  quarter note (2 or 4 in a bar, 3 or 6 steps each), and the BPM counts these beats: neither the
+  metronome nor the wire format needs to know about compound meters. A new meter starts with the
+  next bar, and the metronome takes the number of beats of the bar being played at each tick. It
+  gets its own bar back when the drums stop, and takes the sequence's while it is locked on it
+  (`Engine::lead_bar`). `PUT /api/metronome` is a partial update for this reason too: the panel shows
+  the bar of the drums, and must not send it back as the metronome's own with a new tempo.
+* *One clock*: while the drums play, the metronome is in "follow" mode on their beats, and
+  `ClickInfo` describes their grid, so the click, the beat display and the local clicks agree
+  with them. A sequence with "Sync seq." keeps priority on the metronome: the
+  drums do not follow it.
+* *Everyone's*: `PUT /api/drums` is a partial update open to any logged-in user. The requests
+  take their turn: a Stop never overtakes the Play before it, still decoding its kit.
+* The drums are not played ahead of time by the clients (unlike the local click): each
+  musician plays along with what reaches them, as with a sequence.
 
 ## 10. Video wall and chat: strictly outside the audio path
 
@@ -802,7 +880,7 @@ it is for visual cues, not for sync.
    ✅ statistical jitter buffers (Jamulus-like), latency trimming and clock drift
    compensation on both sides.
 3. **Audio quality** — ✅ adaptive resampling for drift (no frame skips), Opus codec,
-   ✅ stereo (return mix and uplink), per-listener personal mixes (each musician sets
+   ✅ stereo (return mix and uplink), ✅ per-listener personal mixes (each musician sets
    their own balance). ✅ 64-sample frames (1.33 ms) at 48 kHz.
    (Lowering the sample rate would not help: buffers are sized in samples, devices
    run at 44.1/48 kHz, and quality would suffer.)

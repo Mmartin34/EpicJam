@@ -19,11 +19,11 @@
 <p align="center"><i>How it works: each musician's client streams audio to the EpicJam server, which mixes it and sends everyone their own mix back in real time.</i></p>
 
 <p align="center">
-  <img src="docs/images/server-panel.png" alt="EpicJam web control room: the video wall sidebar on the left with one camera and four audio-only musicians, the mixing console with a GAIN knob on each musician strip (one musician playing two separate tracks), the Soundcheck button, a backing sequence with its detected click tempo, the metronome synced to it and master while recording, and the band chat sidebar on the right" width="100%">
+  <img src="docs/images/server-panel.png" alt="EpicJam web control room: the video wall sidebar on the left with one camera and four audio-only musicians, the mixing console with a strip for each musician (one of them playing two separate tracks), the Soundcheck button, a backing sequence with its detected click tempo, the metronome synced to it and master while recording, and the band chat sidebar on the right" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/images/client.png" alt="EpicJam desktop client, Mixer view: eight strips (instrument picture, mute, tuner, pan, fader, meter, name) above the master gain and the level sent to the band, with the round trip, jitter buffer, device block and dropouts in the status bar" width="100%">
+  <img src="docs/images/client.png" alt="EpicJam desktop client, input mixer: eight strips (instrument picture, mute, tuner, pan, fader, meter, name) above the master gain and the level sent to the band, with the round trip, jitter buffer, device block and dropouts in the status bar" width="100%">
 </p>
 
 <p align="center"><i>Top: the web control room: video wall (left), mixer, chat (right). Bottom: the musician's client and its input mixer.</i></p>
@@ -43,10 +43,11 @@ goal: **add as little as possible on top of the network itself**.
   DSCP "expedited forwarding" packet marking. Measured on the server: **~2.6 ms**
   from a musician's packet to the others' mix (localhost, median).
 * **One central mix**: each musician receives a personal **N−1** mix (everyone but
-  themself, who they hear locally without delay), in **stereo**, with pan, mute and
-  levels set from a mixing console in the browser.
+  themself, who they hear locally without delay), in **stereo**, at the volumes they chose
+  for each of the others: turning the guitar down in your headphones changes nothing for
+  the rest of the band.
 * **Made for rehearsals**: server **metronome** inside the mix (sample-aligned for
-  everybody), **backing sequences** with their own click (e.g. 5.0 AC3 files),
+  everybody), **drum machine** (14 styles, from rock to bossa nova), **backing sequences** with their own click (e.g. 5.0 AC3 files),
   **recording** in MP3 320 or FLAC 24-bit, and instant **playback of a take** to the
   whole band.
 * **Works through home routers**: only the server needs an open port; musicians
@@ -83,12 +84,13 @@ a server exposed to the internet and handling live audio needs.
 * Stereo return mix, or its mono fold-down to halve the download (each musician's
   choice, in the client); inputs
   sent as **mono**, as a **stereo** pair (any two channels: keyboards, stereo effects),
-  or as **two separate tracks** (e.g. voice + guitar), each with its own fader, pan
-  and mute on the server, for the bandwidth of a stereo uplink.
-* **GAIN knob and soundcheck**: each strip's GAIN is the musician's input gain, set
-  from the console or the client (both stay in sync, saved by the client). One click
-  on **Soundcheck** measures every track for 8 s (return mixes muted) and sets every
-  GAIN so all musicians arrive at the same level, flagging clipping and too-quiet
+  or as **two separate tracks** (e.g. voice + guitar), each with its own volume and pan
+  for everyone who listens, for the bandwidth of a stereo uplink.
+* **Personal mix**: in the client, each musician sets how loud **they** hear every other
+  musician, the drum machine, the sequence and the clicks. Remembered for each musician
+  from one rehearsal to the next. No added latency.
+* **Soundcheck**: one click measures every track for 8 s (return mixes muted) and sets every
+  musician's **input gain** (saved by their client) so all musicians arrive at the same level, flagging clipping and too-quiet
   inputs. Gain only: no added latency.
 * **Instrument** per track, chosen in the client (voice, guitars, bass, drums or
   one piece of the kit, keys, brass, strings...): shown with a picture on the musician's strip in the console.
@@ -103,6 +105,9 @@ a server exposed to the internet and handling live audio needs.
   **follow a sequence's click track** (tempo, bar and beats detected at load time),
   or be played by each client **ahead of time** (latency-compensated local click), so
   every musician lands on the beat at the server whatever their distance.
+* Drum machine played by the server for the whole band: 14 styles with several grooves
+  each, in 4/4, 3/4, 6/8 or 12/8, 4 drum sounds, its own fills and variations, at the
+  metronome's tempo, driven by anyone from the control room.
 * Backing sequences: music in stereo plus their own click track (any ffmpeg-readable
   file; AC3 5.0 layout by default), decoded once, played sample-accurately; several
   files can be uploaded at once.
@@ -111,10 +116,11 @@ a server exposed to the internet and handling live audio needs.
   bulk deletion of takes.
 
 **Control room (web)**
-* Console-style mixer: one strip per musician (fader, peak meter, mute, pan, stereo,
-  self-monitor, jitter buffer), sequence, click and master strips. Each meter holds its
+* Console-style mixer **of the recording**: one strip per musician (fader, peak meter, pan,
+  **R** to record them or not), drums, sequence, click and master strips. It changes nothing
+  in the musicians' headphones. Each meter holds its
 peak for a moment, then lets it fall; the held value is shown above the fader (orange
-above -12 dBFS, red near 0; click to reset). Meters follow the fader and mute; a red
+above -12 dBFS, red near 0; click to reset). Meters follow the fader; a red
 **CLIP** says that a musician arrives too loud, whatever the fader.
 * Live state pushed over a WebSocket, link quality per musician (RTT, jitter, loss,
   link mode of each direction) and the musicians' latency diagnoses.
@@ -123,7 +129,7 @@ above -12 dBFS, red near 0; click to reset). Meters follow the fader and mute; a
   microphone, optional chat microphone (off by default), video paused automatically
   while your audio link is degraded (unless "Keep camera on"), camera reopened by
   itself if the system stops it.
-* Accounts with admin role (disconnect or temporarily block a user), HTTPS, client
+* Accounts with admin role (mute a musician for everyone, disconnect or temporarily block a user), HTTPS, client
   downloads with build fingerprints; the EpicJam version is shown in both UIs.
 
 **Client**
@@ -323,12 +329,12 @@ killed) is reported at the next start.
 ### Using the control room
 
 **Accounts.** Admins manage accounts on the **Users** page and are the only ones who
-can kick musicians, upload or delete sequences and delete recordings. On the Users
+can mute a musician for everyone, kick musicians, start a soundcheck, upload or delete sequences and delete recordings. On the Users
 page they can also **Disconnect** someone (ends their audio session and logs them out
 of the control room; they may come back) or **Block** them for 15 min, 1 hour, 1 day,
 7 days or until unblocked (no audio, no control room meanwhile; kept across restarts).
 Every logged-in
-user can drive the mixer, transport, metronome and recording, and change their own
+user can drive the mixer, transport, metronome, drum machine and recording, and change their own
 password (which logs out their other browsers). Musicians use the same name and
 password in the client.
 
@@ -337,30 +343,35 @@ password in the client.
   <img src="docs/images/users.png" alt="EpicJam Users page: four musicians (one blocked for a while) and the admin, with Make admin, Set password, Disconnect, Block / Unblock and Delete buttons, a New user form, and a Server card to stop the server" width="66%">
 </p>
 
-**Mixer.** One strip per musician: **GAIN** knob (their input gain, see below), dB
+**Recording mix.** The console's faders are for the **recording only**: moving them changes
+nothing in anybody's headphones. Each musician sets what they hear in their own client
+(**You hear**, below). One strip per musician: dB
 fader (double-click = 0 dB, click then wheel = fine: an unclicked control never takes the
 wheel, so scrolling the page cannot change a level), peak
-meter with hold, **M** mute, **S** hear yourself from the server, pan (double-click =
-centre), jitter buffer, kick. A musician sending **two
-tracks** gets a second strip (`#id · 2`: its own GAIN, fader, mute and pan): each track
-is placed with its own pan. Then **SEQ**, **SEQ
-CLICK**, **CLICK** (metronome) and **MASTER**. The **R** buttons choose what goes into
-the recording besides the musicians. Whether a musician receives a stereo or mono
+meter with hold, pan (double-click = centre) and **R**: in the recording or not. A musician
+sending **two tracks** gets a second strip (`#id · 2`), with its own fader, pan and R. Then
+**SEQ**, **SEQ CLICK**, **DRUMS** (drum machine), **CLICK** (metronome) and **MASTER**. The
+meters move even when nothing is recorded: set your levels beforehand.
+
+**Musicians.** The list of who is connected, with two buttons for admins. **Mute for
+everyone** takes a musician out of all the mixes and of the recording, for example when a
+microphone howls: their client tells them. It holds until an admin unmutes them, even if they
+reconnect, or until the server restarts. **✕** disconnects them. The size of the server's
+buffer for each musician is in Link quality, whatever the mixer. Whether a musician receives a stereo or mono
 return mix is their choice in the client, shown in the **Mix** column of Link quality.
 
-**GAIN and soundcheck.** The GAIN knob is the musician's **input gain**, like the trim
-of a mixing desk: their client applies it before sending (their meters and local
-monitor follow) and saves it, so their setup stays calibrated from one session to the
-next. Admins turn it from the console (drag, click then wheel, double-click = 0 dB; −40..+24 dB)
-and the client's slider follows; a change made in the client moves the knob. The
+**Input gain and soundcheck.** The **input gain** is like the trim
+of a mixing desk: it changes how loud a musician arrives, for the whole band. It belongs to the
+musician, in **You send** of their client, which applies it before sending and saves it, so
+their setup stays calibrated from one session to the next (−40..+24 dB). The
 **Soundcheck** button (admins) evens out the levels, which differ with every
 instrument, interface and setting: everyone plays normally for 8 s with the return
 mixes muted (nobody gets blasted), each track's loudness is measured (K-weighted like
-LUFS meters, silences ignored) and its GAIN set so every track arrives at about
+LUFS meters, silences ignored) and its input gain set so every track arrives at about
 −20 dB RMS. One shot, nothing moves afterwards. Each strip and each client show the
 result and what a gain cannot fix: **clipped** (lower the interface's gain if it still
 distorts), **very quiet** (raise the interface's gain: digital gain also raises the
-noise), **no signal**. The faders then do the artistic balance. No added latency.
+noise), **no signal**. Everyone then sets their own balance in **You hear**. No added latency.
 
 **Sequences.** Upload one or several backing tracks (`.ac3`, or wav/flac/mp3/ogg/m4a),
 Load, Play.
@@ -374,14 +385,32 @@ sequence's clicks: same tempo and bar, each beat starting exactly on a sequence 
 (tempo changes included). The server click itself can stay off: the beat display
 then follows the sequence.
 
+**Drum machine.** On the right of the mixer. Choose a **style** (rock, punk, metal, pop,
+ballad, disco, funk, soul, hip-hop, blues, jazz, country, reggae, bossa nova), then Play:
+the whole band hears it, and any logged-in user can change it while it plays. **Groove**
+chooses what the drummer plays in that style (at least four ways in 4/4, two or three in
+the others), or **Varied** to go through them, a new one every four bars. **Drum sound** is
+the instrument it is played on: rock, studio, brushes or electro, whatever the style.
+**Time signature** offers 4/4 and, where the style is really played so, 3/4 (rock, ballad,
+blues, jazz, country), 6/8 (rock, pop, ballad, soul, blues) and 12/8 (ballad, soul, blues).
+The tempo is the metronome's, whose beats and bar follow the drums. In 6/8 and 12/8 it
+counts the big beats, of three eighth notes each: a slow blues in 12/8 is at 60 BPM, not
+180. A new style, time signature, groove or part is heard from the next bar. It does not
+loop: some notes are left to chance, each drum has several takes and the playing is
+slightly human. **Part** chooses the verse, the chorus or both in turn (Auto), and **Fill
+every** ends every 4, 8 or 16 bars with a fill. Each musician sets how loud
+they hear it in their client (**You hear**); the **DRUMS** strip is its level in the recording. It is rendered inside the audio tick: **no added latency**. As with a
+sequence, everyone plays along with what reaches them. It does not follow a sequence's
+click.
+
 **Recording.** **REC** in the header records the mix to `recordings/` in **MP3 320
 kbps** or **FLAC 24-bit**, stereo or mono (Recordings card). Encoding runs in a
 separate ffmpeg process fed through a lock-free ring: it never delays the band. The
-**▶** button next to a take plays it to everyone through the SEQ strip (level, mute,
-transport). Admins can tick several takes (or **All**) and **Delete selected**.
+**▶** button next to a take plays it to everyone in place of the sequence (with its transport; each musician's
+volume is **Sequence** in You hear). Admins can tick several takes (or **All**) and **Delete selected**.
 
-**Help.** The **Help** button (header) opens a page explaining inputs, mixer, GAIN
-and soundcheck, the clicks and the local click, sequences, video, latency and
+**Help.** The **Help** button (header) opens a page explaining what you send and
+hear, the recording mix, soundcheck, the clicks and the local click, sequences, video, latency and
 administration.
 
 **Join the jam.** Shows the server address to enter in the client and the client
@@ -461,17 +490,21 @@ the desktop window; the server offers it for download (**Join the jam**).
 | **Linux** | **PipeWire** (low-latency quantum, real-time threads), else ALSA | Ubuntu 26.04 LTS or newer desktop: `libpipewire-0.3`, `libasound2` (installed by default); `chmod +x` after download |
 | **macOS** | CoreAudio | `nmp-client-macos-aarch64` (Apple Silicon) or `nmp-client-macos-x86_64` (Intel) from the release page or the server; unsigned: `chmod +x nmp-client-macos-* && xattr -d com.apple.quarantine nmp-client-macos-*`. Allow microphone access for your terminal on first run |
 
-The window has four views. **Setup** holds the session, the audio interface, and what
-you send and hear. **Mixer** can be opened when **Mixer** is chosen under Channels: the
-faders of your inputs. **Effects** holds the effects of your voice, guitars and bass. **Diagnostics** shows where the latency comes from. **Connect** is
+The window has four views. **Setup** holds the server, the sound card and the quality of the
+connection. **You send** is your sound, as the whole band hears it: input gain, effects,
+input mixer. **You hear** is what reaches your headphones: a volume for each musician, which
+changes nothing for the others. **Diagnostics** shows where the latency comes from. **Connect** is
 at the top right, in every view. The bar at the bottom always shows the round trip,
 jitter buffer, device block and dropouts; a click on it opens Diagnostics.
+
+The window is in **English or French**: the language of the computer at first, then the one chosen at
+the bottom of Setup, on that computer only. The change is immediate, even while playing.
 
 **Practice**, next to Connect, plays your inputs with their effects to you alone: no server, no
 password, nothing is sent. Choose your sounds, set your mixer or tune, then **Stop practice** and
 **Connect**: your settings stay. Practice and a session cannot use the sound card together, so each
 one waits for the end of the other. In practice the bar at the bottom shows its own **Practice
-volume** (how loud you hear yourself, on headphones or speakers: neither your **Local monitor** nor
+volume** (how loud you hear yourself, on headphones or speakers: neither your monitor in **You hear** nor
 what the band will hear changes), the level you hear and the delay with which you hear
 yourself (your sound card's, and the short wait between its input and its output). Switch your interface's direct monitoring off, or the plain sound covers the
 effects, and use headphones: a microphone near speakers howls. The metronome comes from the server:
@@ -482,63 +515,78 @@ dotted grip left of its title: into either of the two top columns or the full-wi
 below); the arrangement is saved with the client's settings on that computer, and
 **Reset layout** (under the cards, once changed) puts it back.
 
-**Setup**, *Session*: the server, your user name and password (never saved; the eye
+**Setup**, *Server*: the address, your user name and password (never saved; the eye
 button shows it while typing). Started from **Open EpicJam** in the control room's Join
-the jam, the window opens with the server and user filled in. **Hear myself through the
-server** (at connection; the S button of your strip switches it live) makes the server
-add your own signal to your mix, after the whole round trip: a test of what the band
-hears, not a monitor to play with (use **Local monitor** or your interface's direct
-monitoring). Once connected, the card shows the data sent and received (MB) and the
+the jam, the window opens with the server and user filled in. Once connected, the card shows the data sent and received (MB) and the
 current rates.
 
-*Audio interface* (fixed while connected): driver, input, buffer, and **channels**: Mono,
+*Sound card* (fixed while connected): driver, input, buffer, and **channels**: Mono,
 Stereo (any two channels as left and right), **2 tracks** (two channels sent as separate
 tracks, each with its own strip on the server, e.g. voice + guitar) or **Mixer** (offered
 whatever the number of inputs: mixes up to the first 8 inputs in the client and sends the
 result in mono, stereo or 2 tracks, its **sent as** choice; no added latency, no extra
 upload).
 
-*You send*: **Instrument** (one per track in "2 tracks" mode, shown with a picture on your
-strip in the console; with the mixer it follows from the instruments of its strips: pieces
-of a drum kit show as Drums, a guitar and a voice as Guitar + voice, other mixes as
-Other), **Input gain** (one per track in "2 tracks" mode; it is also your
-strip's GAIN knob in the console, which an admin or a soundcheck may set: the slider
-follows), the level sent, and a test tone. An instrument that has
-effects (for now **Voice**, **Electric guitar**, **Acoustic guitar** and **Bass**) shows an **Effects** button next to it, with the ones that are on.
+*Connection quality* (rest the mouse on a setting: a tip says what it does and what it costs): the **jitter buffer**, with **Auto** mode (it then shows the size it
+chose; off: a fixed size of your choice), the **return mix** (stereo, or mono for half the
+download) and **Hear myself**: the server adds your own signal to your mix, after the whole
+round trip. It is a test of what the band hears, not a monitor to play with (use **You** in
+*You hear*, or your interface's direct monitoring).
 
-*You hear*: local monitor (prefer your interface's direct monitoring). While an input has its
-reverb or delay on, a menu chooses what the local monitor plays: **Everything** (direct monitoring
-off, or you hear yourself twice) or **Reverb, delay** only (direct monitoring on: your interface
-already gives you your sound, without delay; it stays so when you switch the effects off), **Output**
-(headphones level), **Return mix** (stereo, or mono for half the download), jitter buffer
-with **Auto** mode (it then shows the size it chose; off: a fixed size of your choice) and
-the local click. **Local click** (ahead of time, on by default) plays the
-server's metronome here, early by your latency (sound card, network, server buffer),
-so that what you play reaches the band exactly on the beat; the server then stops
-sending you its click, and the client shows how far ahead it plays (fine tuning in
-ms, usually 0). No added latency. During a soundcheck the top of the window tells you to
-play and then shows the result. **Tune** (once connected; shown for each track, or
-input of the mixer, whose **Instrument** is a guitar or a bass: in *You send*, with the
-input's number, and on its strip, as a tuning fork when narrow) opens a tuner on
-that input, with the head of that instrument: it lights the string you play and says
+**You send**: what the whole band hears, as the badge at the top reminds you (or "Only you, in
+practice"). On the left, your inputs; on the right, the effects of the chosen one. Each input has
+its **Instrument** (shown with a picture on your strip in the others' clients and in the control
+room), its **Input gain** (a soundcheck may set it: the slider follows), its level as it comes
+**In** from your interface and as it is **Sent**, after the effects and the gain. **CLIP** lights
+up when the input is too loud for your interface, which no gain repairs. The gain comes after the
+amp: it changes how loud you are, not how much the amp distorts.
+
+*Input mixer* (**Mixer** under Channels, in Setup): one large strip per input, up to 8:
+instrument, mute, tuner, **FX** (effects of a voice, a guitar or a bass), pan (stereo) or
+**T1** / **T2** (which track it goes to, in 2 tracks), a **Gain** knob (−40..+24 dB, to raise a
+quiet microphone), fader and meter. A click on **FX** or on the name of a strip opens its
+effects, with the strip on the left; **All inputs** goes back. At the bottom, the gain of what
+is sent (one per track in 2 tracks: the one that a soundcheck sets) and its level. The three add up: a strip at
++6 dB of Gain and −2 dB of fader, in a track at +3 dB, is sent at +7 dB. A
+taller window gives longer faders. The instrument shown to the others follows from those of the
+strips: pieces of a drum kit show as Drums, a guitar and a voice as Guitar + voice, other mixes
+as Other.
+
+*Tune* (once connected or in practice, for a guitar or a bass; a tuning fork on a narrow strip)
+opens a tuner on that input, with the head of that instrument: it lights the string you play and says
 which way to turn the peg. **Auto** finds the string; click a note to tune that string
 only. **Half step down** is for E flat tuning, **Chromatic** takes any note, and a bass
 has **4** or **5 strings**. The band does not hear that input until you close the tuner;
 your other inputs are still sent.
 
-**Mixer**: one strip per input — instrument picture, mute, tuner, **FX** (effects of a voice, a
-guitar or a bass), pan or track, fader and meter (after the effects, fader and mute; **CLIP**
-lights up when the input is too loud for your interface, which no fader repairs) — then the master gain (the input gain of *You
-send*) and the level sent. A
-taller window gives longer faders. The mix goes on whatever the view shown.
+**You hear**: one strip per musician (two for one who sends two tracks) and one for each of
+the drum machine, the sequence, its click and the metronome, with a volume, **M** and, for the
+musicians, a pan. **Only you hear these changes**: neither the others nor the recording are touched. They
+are kept for the next rehearsals, for each musician by name; **Reset** puts the strips on screen back to
+0 dB. A musician muted by an admin is marked **Muted**. The last strip, **You**, is your local
+monitor: your own sound, straight from this computer (prefer your interface's direct
+monitoring, and leave it at 0). It needs a server and a client that both know personal volumes: with an
+older server, the view says so.
 
-**Effects**: your inputs on the left, the effects of the chosen one on the right, each with
-its switch and knobs (drag up or down, double-click for the default), and **All effects** to
-compare with the plain sound. Under the list, the level and the tuner of the chosen input, the
-same as in *You send* and Mixer: **Input gain** (with the mixer, the **Fader** of its strip), its
-level as it comes **In** from your interface and as it goes **Out** after the effects and that
-gain, and **Tune**. The gain comes after the amp: it changes how loud you are, not how much the amp
-distorts. Each input has its own effects, in the order the sound goes through
+Below, for everything you hear:
+
+- **Headphones**: the volume of the whole, and its level.
+- **Your monitor**, while an input has its reverb or delay on: **Everything** (direct monitoring
+  off, or you hear yourself twice) or **Reverb, delay** only (direct monitoring on: your interface
+  already gives you your sound, without delay; it stays so when you switch the effects off).
+- **Local click** (ahead of time, on by default) plays the
+  server's metronome here, early by your latency (sound card, network, server buffer),
+  so that what you play reaches the band exactly on the beat; the server then stops
+  sending you its click, and the client shows how far ahead it plays (fine tuning in
+  ms, usually 0). No added latency.
+
+The drum machine, the sequence and the metronome are started and stopped in the control room.
+During a soundcheck, the top of the window tells you to play and then shows the result; it also
+says so when an admin muted you.
+
+*Effects*, in You send: each has
+its switch and knobs (drag up or down, double-click for the default), and **All effects** is there to
+compare with the plain sound. Each input has its own effects, in the order the sound goes through
 them. For a voice:
 
 - **Low cut**: removes pops, rumble and stand noise.
@@ -614,7 +662,8 @@ which adds the delay of your audio buffer: keep that one small.
 **Diagnostics**: tiles show round trip (with the link mode of each direction),
 jitter buffer, device block and **dropouts of the last 20 s** with a per-second curve
 of the last 2 minutes (a transient problem shows as a burst, not as a total that
-never goes down). **Diagnose latency** measures for ~5 s,
+never goes down). **Test tone** sends 440 Hz in place of your inputs, to check the link without
+playing; the bar at the bottom reminds you of it in every view. **Diagnose latency** measures for ~5 s,
 while you keep playing, and shows how many milliseconds each stage adds (sound card,
 your Ethernet/Wi-Fi link, internet, server link and buffers, both directions) and
 what to fix; the result also appears on the server's web panel. The troubleshooting
@@ -725,6 +774,13 @@ packaging/      Linux systemd unit, settings and installer; Windows setup (Inno 
 scripts/        client and server packaging (bash)
 ```
 
+**Adding a language to the client** takes one file: copy `crates/nmp-client/lang/en.json` as `es.json`
+(or `de.json`, `pt-BR.json`…), translate the texts on the right, and rebuild. The keys on the left and the
+names between braces (`{name}`) stay as they are; `language.name` is the name shown in the menu, and
+`language.one` the numbers that take the singular. No code to change: the language appears in the menu.
+`cargo test -p nmp-client` lists the texts still missing (shown in English meanwhile) and says where a
+word is too long for the window.
+
 Contributions are welcome: read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [.github/copilot-instructions.md](.github/copilot-instructions.md) (real-time rules
 and conventions) first. Latency is the primary constraint: any change that adds
@@ -732,7 +788,9 @@ buffering, copying or a hop on the audio path must justify it.
 
 ## License
 
-[MIT](LICENSE). The two captured amps included in the client
+[MIT](LICENSE). The acoustic drum kits of the server are public domain recordings (CC0) by
+Karoryfer Samples and Versilian Studios
+([crates/nmp-server/drumkits](crates/nmp-server/drumkits/CREDITS.txt)). The two captured amps included in the client
 ([crates/nmp-client/amps](crates/nmp-client/amps/CREDITS.txt)) are those of RiffSmith, also under
 MIT. The ones it can download are under the GNU GPL v3: they are neither in this repository nor in
 the packages, and each musician gets them from their original site. The client shows these

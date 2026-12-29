@@ -12,6 +12,7 @@
 //! - [`jitter`]: sequence-indexed jitter buffer: statistical depth, loss concealment,
 //!   clock drift compensation.
 //! - [`metronome`]: sample-accurate click generator.
+//! - [`drums`]: drum machine: styles, fills and recorded kits, rendered into the mix.
 //! - [`dsp`]: small real-time-safe helpers (soft clipping, peak metering).
 //! - [`resample`]: low-latency sample-rate conversion (devices not running at 48 kHz).
 //! - [`reverb`]: reverb of the client's voice inputs (tail only: no delay on the voice).
@@ -38,9 +39,11 @@ pub mod auth;
 pub mod cabinet;
 pub mod codec;
 pub mod diag;
+pub mod drums;
 pub mod dsp;
 pub mod effects;
 pub mod fingerprint;
+pub mod hear;
 pub mod instrument;
 pub mod jitter;
 pub mod link;
@@ -51,6 +54,7 @@ pub mod resample;
 pub mod reverb;
 pub mod stats;
 pub mod tempo;
+pub mod text;
 pub mod tuner;
 
 /// Global audio parameters shared by every participant of a session.

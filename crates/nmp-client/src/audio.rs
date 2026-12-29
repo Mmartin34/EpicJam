@@ -90,6 +90,9 @@ impl InputMode {
 pub const MIXER_STRIPS: usize = 8;
 /// Top of a mixer strip's fader (linear gain, +6 dB), like the server console's.
 pub const MIXER_MAX_GAIN: f32 = 2.0;
+/// Loudest an input can get in the mix: its Gain knob (`MAX_GAIN_DB`, a factor of 15.9)
+/// and its fader both at the top.
+const MAX_COEFFICIENT: f32 = 32.0;
 
 /// Reverb of one input.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -124,6 +127,9 @@ impl ReverbSend {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MixerStrip {
+    /// Gain knob (dB), to bring a quiet input up to the others: it adds to the fader, which
+    /// then only balances. A soundcheck never changes it.
+    pub gain_db: f32,
     /// Fader, linear gain 0 (silence) ..= [`MIXER_MAX_GAIN`].
     pub gain: f32,
     /// -1 = left .. +1 = right (stereo mode).
@@ -153,19 +159,35 @@ pub struct MixerStrip {
 pub type StripPeak = [f32; 2];
 
 impl MixerStrip {
-    /// Gain from the effects to the mix: the fader, unless muted.
+    /// Gain from the effects to the mix: the knob and the fader, unless muted. The settings
+    /// file may hold anything.
     pub fn level(&self) -> f32 {
         if self.mute {
-            0.0
-        } else {
-            self.gain
+            return 0.0;
         }
+        let fader = if self.gain.is_finite() {
+            self.gain.clamp(0.0, MIXER_MAX_GAIN)
+        } else {
+            1.0
+        };
+        fader * self.knob()
+    }
+
+    /// The gain knob alone, linear.
+    pub fn knob(&self) -> f32 {
+        let db = if self.gain_db.is_finite() {
+            self.gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+        } else {
+            0.0
+        };
+        10f32.powf(db / 20.0)
     }
 }
 
 impl Default for MixerStrip {
     fn default() -> Self {
         Self {
+            gain_db: 0.0,
             gain: 1.0,
             pan: 0.0,
             track: 0,
@@ -208,11 +230,7 @@ pub fn mixer_coefficients(
         if s.mute {
             continue;
         }
-        let g = if s.gain.is_finite() {
-            s.gain.clamp(0.0, MIXER_MAX_GAIN)
-        } else {
-            1.0
-        };
+        let g = s.level();
         let [l, r] = match mode {
             InputMode::Mono => [g, g],
             InputMode::Stereo => {
@@ -305,18 +323,14 @@ impl StreamInfo {
             return None;
         }
         let (min, max) = self.buffer_range?;
-        let accepted = if min == max {
-            format!("only {min} samples")
-        } else {
-            format!("{min} to {max} samples")
-        };
         let used = self
             .buffer_requested
-            .map_or("its default".to_owned(), |b| format!("{b}"));
-        Some(format!(
-            "The driver accepts {accepted} right now, so {used} is used. Its own \
-             control panel, or another audio application using it, sets that."
-        ))
+            .map_or(t!("audio.its_default").to_owned(), |b| b.to_string());
+        Some(if min == max {
+            t!("audio.accepts_one", samples = min, used = used)
+        } else {
+            t!("audio.accepts", least = min, most = max, used = used)
+        })
     }
 }
 
@@ -342,7 +356,7 @@ struct AmpSlot {
 /// Lock-free settings and meters shared between the audio callbacks and the UI.
 #[derive(Debug)]
 pub struct AudioControls {
-    /// Input gain of each track (linear): the console's GAIN knobs. Track 2 is only
+    /// Input gain of each track (linear). Track 2 is only
     /// used by the "2 tracks" mode; mono and stereo use track 1 for both sides.
     input_gain: [AtomicU32; 2],
     monitor_gain: AtomicU32,
@@ -359,6 +373,9 @@ pub struct AudioControls {
     /// Coefficients of each input ([`mixer_coefficients`], [`reverb_coefficients`]), and
     /// the levels of each input ([`StripPeak`]).
     input_mix: [[AtomicU32; 4]; MIXER_STRIPS],
+    /// Gain knob of each strip (linear, 1 without the mixer): already in `input_mix`, but its
+    /// compressor, before it, must know how loud the input ends up.
+    strip_gain: [AtomicU32; MIXER_STRIPS],
     mixer_peak: [[AtomicU32; 2]; MIXER_STRIPS],
     /// Effects of each input ([`InputEffects::to_params`]).
     input_effects: [[AtomicU32; InputEffects::PARAMS]; MIXER_STRIPS],
@@ -397,6 +414,7 @@ impl AudioControls {
             output_peak: AtomicU32::new(0),
             monitor_reverb_only: AtomicBool::new(false),
             input_mix: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            strip_gain: std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             mixer_peak: Default::default(),
             input_effects: std::array::from_fn(|_| {
                 let off = InputEffects::default().to_params();
@@ -420,8 +438,8 @@ impl AudioControls {
     }
 
     /// Input gain of `track` (0 or 1) in dB, clamped to the soundcheck range
-    /// (`nmp_core::loudness`, -40..+24 dB). Set by the user, the console's GAIN knob
-    /// or a soundcheck.
+    /// (`nmp_core::loudness`, -40..+24 dB). Set by the user or a
+    /// soundcheck.
     pub fn set_input_gain_db(&self, track: usize, db: f32) {
         if let Some(a) = self.input_gain.get(track) {
             let db = if db.is_finite() {
@@ -489,8 +507,15 @@ impl AudioControls {
     pub fn set_input_mix(&self, mix: &InputMix) {
         for (a, m) in self.input_mix.iter().zip(mix) {
             for (a, &v) in a.iter().zip(m) {
-                store_f32(a, sanitize(v, MIXER_MAX_GAIN));
+                store_f32(a, sanitize(v, MAX_COEFFICIENT));
             }
+        }
+    }
+
+    /// Gain knobs ([`MixerStrip::knob`]) of the strips, none without the input mixer.
+    pub fn set_strip_gains(&self, strips: &[MixerStrip]) {
+        for (i, a) in self.strip_gain.iter().enumerate() {
+            store_f32(a, strips.get(i).map_or(1.0, MixerStrip::knob));
         }
     }
 
@@ -604,15 +629,21 @@ impl AudioControls {
         *self.stream_error.lock().unwrap() = Some(why.to_owned());
     }
 
-    fn report_stream_error(&self, direction: &str, e: &cpal::Error) {
+    fn report_stream_error(&self, input: bool, e: &cpal::Error) {
         // Xruns (driver overload) are recoverable: the stream keeps running.
         if matches!(e.kind(), cpal::ErrorKind::Xrun) {
             return;
         }
-        tracing::error!("{direction} stream error: {e}");
+        tracing::error!(input, "stream error: {e}");
         // try_lock: cpal may call this from a driver thread; never wait there.
         if let Ok(mut slot) = self.stream_error.try_lock() {
-            slot.get_or_insert_with(|| format!("audio driver error ({direction}): {e}"));
+            slot.get_or_insert_with(|| {
+                if input {
+                    t!("error.driver_input", error = e)
+                } else {
+                    t!("error.driver_output", error = e)
+                }
+            });
         }
     }
 
@@ -871,10 +902,11 @@ fn open_host(name: Option<&str>) -> Result<cpal::Host> {
         .into_iter()
         .find(|id| id.name().eq_ignore_ascii_case(&name))
         .ok_or_else(|| {
-            anyhow!(
-                "audio host '{name}' is not available (available: {})",
-                host_names().join(", ")
-            )
+            anyhow!(t!(
+                "error.no_host",
+                name = name,
+                others = host_names().join(", ")
+            ))
         })?;
     Ok(cpal::host_from_id(id)?)
 }
@@ -890,7 +922,7 @@ pub fn list_for_window(host: Option<&str>) -> Result<Listing> {
     let has_asio = host_names().iter().any(|h| is_single_driver_host(h));
     let asio = has_asio.then(|| {
         enumerate_devices(Some(ASIO)).unwrap_or_else(|e| DeviceList {
-            problem: Some(format!("No ASIO driver could be listed: {e:#}")),
+            problem: Some(t!("asio.cannot_list", error = format_args!("{e:#}"))),
             ..DeviceList::default()
         })
     });
@@ -959,12 +991,12 @@ fn pick_asio(list: &DeviceList, wanted: Option<&str>) -> Result<String> {
         return names()
             .next()
             .cloned()
-            .ok_or_else(|| anyhow!("no ASIO device was found.{problem}"));
+            .ok_or_else(|| anyhow!("{}{problem}", t!("asio.none")));
     };
     if names().any(|n| n == wanted) {
         // The walk stops at this driver: what failed is itself, when it was closed.
         if !problem.is_empty() {
-            bail!("{wanted} cannot be used.{problem}");
+            bail!("{}{problem}", t!("asio.unusable", name = wanted));
         }
         return Ok(wanted.to_owned());
     }
@@ -976,10 +1008,7 @@ fn pick_asio(list: &DeviceList, wanted: Option<&str>) -> Result<String> {
 
 /// What to do when the chosen device is not there.
 pub fn not_found(device: &str) -> String {
-    format!(
-        "{device} was not found: switch it on (or plug it in) and try again, or choose \
-         another device."
-    )
+    t!("devices.not_found", name = device)
 }
 
 /// Enumerates devices of a host (`None` = [`preferred_host`]). Those of ASIO in another
@@ -1109,10 +1138,11 @@ pub fn start(
         .max()
         .unwrap_or_else(|| opts.input_channel.max(second));
     if last_channel >= in_channels {
-        bail!(
-            "input channel {} out of range (device has {in_channels})",
-            last_channel + 1
-        );
+        bail!(t!(
+            "error.channel",
+            channel = last_channel + 1,
+            channels = in_channels
+        ));
     }
     let asio = is_single_driver_host(host_name);
     let in_rate = pick_rate(&input, &in_supported, true);
@@ -1241,7 +1271,6 @@ fn is_capture_device(pipewire: bool, direction: cpal::DeviceDirection) -> bool {
 }
 
 fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpal::Device> {
-    let kind = if input { "input" } else { "output" };
     if let (Some(name), true) = (name, is_single_driver_host(host.id().name())) {
         // No further than the wanted driver: each one on the way is loaded, and the next
         // ones may crash (`check_driver` tried this very walk).
@@ -1256,7 +1285,13 @@ fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpa
         } else {
             host.default_output_device()
         }
-        .ok_or_else(|| anyhow!("no default {kind} device"));
+        .ok_or_else(|| {
+            anyhow!(if input {
+                t!("error.no_input")
+            } else {
+                t!("error.no_output")
+            })
+        });
     };
     let devices: Vec<cpal::Device> = if input {
         capture_devices(host)?.collect()
@@ -1268,7 +1303,13 @@ fn find_device(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpa
         .iter()
         .position(|d| d.to_string() == name)
         .or_else(|| devices.iter().position(|d| d.to_string().contains(name)))
-        .ok_or_else(|| anyhow!("no {kind} device matching '{name}' (see `nmp-client devices`)"))?;
+        .ok_or_else(|| {
+            anyhow!(if input {
+                t!("error.no_such_input", name = name)
+            } else {
+                t!("error.no_such_output", name = name)
+            })
+        })?;
     Ok(devices.into_iter().nth(pos).expect("index from position"))
 }
 
@@ -1353,7 +1394,7 @@ macro_rules! dispatch_format {
             SampleFormat::I24 => $f::<cpal::I24>($($args),*),
             SampleFormat::I32 => $f::<i32>($($args),*),
             SampleFormat::U16 => $f::<u16>($($args),*),
-            other => bail!("unsupported sample format {other:?}"),
+            other => bail!(t!("error.sample_format", format = format_args!("{other:?}"))),
         }
     };
 }
@@ -1376,7 +1417,7 @@ fn build_input(
         capture,
         mid
     )
-    .with_context(|| format!("cannot open input '{device}' at {rate} Hz, buffer {buffer:?}"))
+    .with_context(|| t!("error.open_input", device = device, rate = rate))
 }
 
 fn build_output(
@@ -1395,7 +1436,7 @@ fn build_output(
         cfg,
         playout
     )
-    .with_context(|| format!("cannot open output '{device}' at {rate} Hz, buffer {buffer:?}"))
+    .with_context(|| t!("error.open_output", device = device, rate = rate))
 }
 
 fn input_stream<T>(
@@ -1444,7 +1485,7 @@ where
             // At the end: an ASIO driver calls the output right after, in the same tick.
             c.monitor_fed_us.store(now_us(), Ordering::Relaxed);
         },
-        move |e| errors.report_stream_error("input", &e),
+        move |e| errors.report_stream_error(true, &e),
         None,
     )?;
     Ok(stream)
@@ -1503,7 +1544,7 @@ where
                 .output_block
                 .store(frames, Ordering::Relaxed);
         },
-        move |e| errors.report_stream_error("output", &e),
+        move |e| errors.report_stream_error(false, &e),
         None,
     )?;
     Ok(stream)
@@ -1515,7 +1556,8 @@ struct BlockSettings {
     gain: [f32; 2],
     /// Level of each input (without the mixer, only its reverb part is used).
     mix: InputMix,
-    /// GAIN that each input gets later on, for its compressor.
+    /// Gains that each input gets later on, for its compressor: the knob of its strip and the
+    /// gain of its track. Not the fader, which only balances.
     effect_gain: [f32; MIXER_STRIPS],
     /// Limit the sent channels above [`MIXER_LIMIT_KNEE`] (`limit_mix`): the input mixer
     /// and the effects can exceed full scale, a plain input cannot.
@@ -1893,7 +1935,7 @@ impl Capture {
             } else {
                 i == 1
             };
-            gain[usize::from(second)]
+            gain[usize::from(second)] * load_f32(&self.controls.strip_gain[i])
         });
         let tuned_channel = self
             .controls
@@ -2261,7 +2303,7 @@ impl ClickPlayer {
             period_us: info.period_ns as f64 / 1000.0,
             anchor_in_bar: info.beat_in_bar,
             beats_per_bar: info.beats_per_bar,
-            volume: info.volume as f32 / 255.0,
+            volume: info.volume as f32 / 255.0 * self.stats.click_gain.get(),
         });
         let up_us = self.stats.rtt_us.load(Ordering::Relaxed) as f64 / 2.0;
         self.stats
@@ -2407,6 +2449,24 @@ mod tests {
             track,
             ..MixerStrip::default()
         }
+    }
+
+    #[test]
+    fn the_gain_knob_adds_to_the_fader() {
+        let at = |gain_db, gain| {
+            let s = MixerStrip {
+                gain_db,
+                ..strip(gain, 0.0, 0)
+            };
+            mixer_coefficients(&[s], &[], InputMode::Mono)[0][0]
+        };
+        assert_eq!(at(0.0, 1.0), 1.0);
+        assert!((at(20.0, 0.5) - 5.0).abs() < 1e-4);
+        assert_eq!(at(24.0, 0.0), 0.0, "fader down: silence");
+        assert!(at(f32::NAN, 1.0) == 1.0 && at(900.0, 9.0) < MAX_COEFFICIENT);
+        // Settings saved before the knob: nothing changes.
+        let old: MixerStrip = serde_json::from_str(r#"{"gain":0.5}"#).unwrap();
+        assert_eq!(old.level(), 0.5);
     }
 
     #[test]
@@ -3240,16 +3300,38 @@ mod tests {
         assert_eq!(c.tuned_input(), None);
     }
 
+    /// A quiet microphone brought up by its knob is compressed as if it were loud.
+    #[test]
+    fn the_compressor_knows_the_gain_knob_of_the_strip() {
+        let controls = Arc::new(AudioControls::new([6.0, 0.0], 0.0, false));
+        let (mut capture, ..) = capture_for_tests(controls.clone(), SAMPLE_RATE, None);
+        let track = 10f32.powf(6.0 / 20.0);
+        assert_eq!(capture.begin_block().effect_gain[0], track);
+        let quiet = MixerStrip {
+            gain_db: 24.0,
+            gain: 0.5,
+            ..MixerStrip::default()
+        };
+        controls.set_strip_gains(&[quiet]);
+        let got = capture.begin_block().effect_gain;
+        assert!(
+            (got[0] / track - 10f32.powf(24.0 / 20.0)).abs() < 1e-3,
+            "{got:?}"
+        );
+        controls.set_strip_gains(&[]);
+        assert_eq!(capture.begin_block().effect_gain[0], track, "mixer closed");
+    }
+
     #[test]
     fn mixer_levels_round_trip_through_the_controls() {
         let c = AudioControls::new([0.0; 2], 0.0, false);
         let mut mix = [[0.0; 4]; MIXER_STRIPS];
         mix[0] = [0.5, 1.0, 0.25, 0.0];
-        mix[7] = [f32::NAN, 9.0, 0.0, -1.0];
+        mix[7] = [f32::NAN, 99.0, 0.0, -1.0];
         c.set_input_mix(&mix);
         let got = c.input_mix();
         assert_eq!(got[0], [0.5, 1.0, 0.25, 0.0]);
-        assert_eq!(got[7], [0.0, MIXER_MAX_GAIN, 0.0, 0.0]);
+        assert_eq!(got[7], [0.0, MAX_COEFFICIENT, 0.0, 0.0]);
         publish_peak(&c.mixer_peak[2][0], 0.3);
         publish_peak(&c.mixer_peak[2][1], 0.6);
         assert_eq!(c.take_mixer_peak(2), [0.3, 0.6]);

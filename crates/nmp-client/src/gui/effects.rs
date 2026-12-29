@@ -1,16 +1,17 @@
-//! The Effects view: on the left the inputs, and the level and tuner of the chosen one
-//! (`input_panel`); on the right its effects, one card per effect (switch and knobs), in the
-//! order the sound goes through them.
+//! The page of an input in "You send": on the left the inputs with their level (`input_panel`),
+//! or the strip of the chosen one with the input mixer; on the right its effects, one card per
+//! effect (switch and knobs), in the order the sound goes through them.
 //!
 //! Which effects an input has depends on its instrument ([`effects_for`]). To add one: a
 //! variant of [`Effect`], its settings and sound in `nmp_core::effects`, and its card in
 //! `effect_card`. An effect must not delay the sound: no lookahead, no waiting for a block.
 
+use super::mixer_strip::{self, instrument_menu, tune_button};
 use super::palette::*;
-use super::widgets::{card, title, EDGE, TITLE_H};
-use super::{amp_block, amps, cabinets, input_panel, toggle, ClientApp, State, View, GAP};
+use super::widgets::{card, text_width, EDGE};
+use super::{amp_block, amps, cabinets, toggle, tuner_panel, ClientApp, State, View, GAP};
 use crate::audio::{InputMode, ReverbSend, MIXER_STRIPS};
-use crate::instrument_pictures as pictures;
+use crate::lang;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Stroke, Ui,
 };
@@ -21,12 +22,14 @@ use nmp_core::effects::{
 use nmp_core::instrument::Instrument;
 
 /// Width of the list of inputs; it goes above the effects in a narrower window.
-const LIST_W: f32 = 200.0;
+const LIST_W: f32 = 220.0;
 const SIDE_BY_SIDE_WIDTH: f32 = 560.0;
-const INPUT_H: f32 = 44.0;
-/// In a low window with many inputs: their names alone.
-const LOW_INPUT_H: f32 = 28.0;
-const HEAD_H: f32 = 38.0;
+/// Line above the effects: which input, then its sounds and tuner; two lines when they do not
+/// fit in one.
+const HEAD_LINE_H: f32 = 28.0;
+/// Without the words that depend on the language ([`ClientApp::head_width`]).
+const HEAD_W: f32 = 398.0;
+const MIXER_HEAD_W: f32 = 414.0;
 /// Card of an effect: at least this wide, room for three knobs.
 const EFFECT_MIN_W: f32 = 142.0;
 const EFFECT_H: f32 = 150.0;
@@ -58,18 +61,18 @@ pub(super) enum Effect {
 impl Effect {
     fn name(self) -> &'static str {
         match self {
-            Self::Gate => "Noise gate",
-            Self::LowCut => "Low cut",
-            Self::Octaver => "Octaver",
-            Self::AutoWah => "Auto-wah",
-            Self::Compressor => "Compressor",
-            Self::Gain => "Gain",
-            Self::Drive => "Amp",
-            Self::Cabinet => "Cabinet",
-            Self::Eq => "EQ",
-            Self::Chorus => "Chorus",
-            Self::Delay => "Delay",
-            Self::Reverb => "Reverb",
+            Self::Gate => t!("effect.gate"),
+            Self::LowCut => t!("effect.low_cut"),
+            Self::Octaver => t!("effect.octaver"),
+            Self::AutoWah => t!("effect.wah"),
+            Self::Compressor => t!("effect.compressor"),
+            Self::Gain => t!("effect.boost"),
+            Self::Drive => t!("effect.amp"),
+            Self::Cabinet => t!("effect.cabinet"),
+            Self::Eq => t!("effect.eq"),
+            Self::Chorus => t!("effect.chorus"),
+            Self::Delay => t!("effect.delay"),
+            Self::Reverb => t!("effect.reverb"),
         }
     }
 }
@@ -241,7 +244,7 @@ impl ClientApp {
             if let Some(input) = input {
                 self.cabinet_errors[input] = read.as_ref().err().map(|e| {
                     tracing::warn!("cabinet file: {e}");
-                    let text = format!("Built-in cabinet used instead. {e}.");
+                    let text = t!("cabinet.failed", error = e);
                     (self.source(input), text)
                 });
             }
@@ -314,6 +317,8 @@ impl ClientApp {
         self.send_cabinets();
         self.controls.set_amps(amps);
         self.controls.set_input_mix(&self.input_mix());
+        let strips = &self.settings.mixer_strips[..self.mixer_strip_count()];
+        self.controls.set_strip_gains(strips);
         self.controls.set_input_effects(&self.input_effects());
     }
 
@@ -368,63 +373,78 @@ impl ClientApp {
         (!effects.is_empty()).then(|| names.join(", "))
     }
 
+    /// Shows the page of an input: its effects.
     pub(super) fn open_effects(&mut self, input: usize) {
         self.effects_input = input;
-        self.view = View::Effects;
+        self.input_open = true;
+        self.view = View::Send;
         self.close_gallery();
     }
 
+    /// "You send": with the input mixer its strips, until an input is opened; else the inputs
+    /// and the effects of the chosen one.
+    pub(super) fn send_view(&mut self, ui: &mut Ui, height: f32) {
+        if self.mixer_strip_count() > 0 && !self.input_open {
+            self.mixer_view(ui, height);
+        } else {
+            self.effects_view(ui, height);
+        }
+    }
+
     /// `height`: what the window offers; both columns take all of it.
-    pub(super) fn effects_view(&mut self, ui: &mut Ui, height: f32) {
-        let count = self.effect_inputs();
+    fn effects_view(&mut self, ui: &mut Ui, height: f32) {
         // An input can go away: another interface, or other channels.
-        self.effects_input = self.effects_input.min(count - 1);
+        self.effects_input = self.effects_input.min(self.effect_inputs() - 1);
         self.take_dropped_files(ui);
         let width = ui.available_width();
-        let list = |row: f32| 2.0 * EDGE + TITLE_H + count as f32 * row;
+        let mixer = self.mixer_strip_count() > 0;
+        let (left, needs) = if mixer {
+            let strip = mixer_strip::min_height(self.settings.input_mode);
+            (mixer_strip::SCALE_WIDTH + mixer_strip::MAX_WIDTH, strip)
+        } else {
+            (LIST_W, self.input_list_height())
+        };
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-        if width >= SIDE_BY_SIDE_WIDTH {
-            let room = width - LIST_W - GAP;
-            let panel = input_panel::HEIGHT;
-            let height = height
-                .max(list(LOW_INPUT_H) + GAP + panel)
-                .max(self.effects_height(room));
+        let side_by_side = width >= SIDE_BY_SIDE_WIDTH;
+        let room = if side_by_side {
+            width - left - GAP
+        } else {
+            width
+        };
+        if side_by_side {
+            let height = height.max(needs).max(self.effects_height(ui, room));
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    let room = height - GAP - panel;
-                    let row = if room >= list(INPUT_H) {
-                        INPUT_H
-                    } else {
-                        LOW_INPUT_H
-                    };
-                    card(ui, vec2(LIST_W, room), |ui| self.input_list(ui, count, row));
-                    // After the list: it is for the input just chosen there.
-                    card(ui, vec2(LIST_W, panel), |ui| {
-                        self.input_panel(ui, self.effects_input)
-                    });
-                });
+                self.chosen_input(ui, vec2(left, height));
+                // After the inputs: it is for the one just chosen there.
                 card(ui, vec2(room, height), |ui| self.effect_cards(ui));
             });
         } else {
-            let list = list(INPUT_H);
-            card(ui, vec2(width, list), |ui| {
-                self.input_list(ui, count, INPUT_H)
-            });
-            let panel = input_panel::HEIGHT;
-            card(ui, vec2(width, panel), |ui| {
-                self.input_panel(ui, self.effects_input)
-            });
-            let height = (height - list - panel - 2.0 * GAP).max(self.effects_height(width));
-            card(ui, vec2(width, height), |ui| self.effect_cards(ui));
+            self.chosen_input(ui, vec2(width, needs));
+            let height = (height - needs - GAP).max(self.effects_height(ui, room));
+            card(ui, vec2(room, height), |ui| self.effect_cards(ui));
+        }
+    }
+
+    /// Beside the effects: the strip of their input, or the inputs without the mixer.
+    fn chosen_input(&mut self, ui: &mut Ui, size: egui::Vec2) {
+        if self.mixer_strip_count() > 0 {
+            let input = self.effects_input;
+            ui.allocate_ui(size, |ui| self.strip_alone(ui, input, size.y));
+        } else {
+            card(ui, size, |ui| self.input_list(ui));
         }
     }
 
     /// Height the effects of the chosen input need in a card of this width.
-    fn effects_height(&self, width: f32) -> f32 {
+    fn effects_height(&self, ui: &Ui, width: f32) -> f32 {
         let cards = cards_for(self.input_instrument(self.effects_input)).len();
         let width = width - 2.0 * EDGE;
         let rows = cards.div_ceil(columns(width)) as f32;
-        2.0 * EDGE + HEAD_H + self.amp_height(width) + rows * (EFFECT_H + GAP) + TIP_H
+        2.0 * EDGE
+            + self.head_height(ui, width)
+            + self.amp_height(width)
+            + rows * (EFFECT_H + GAP)
+            + TIP_H
     }
 
     /// Height of the amp of the chosen input above the cards, gap included.
@@ -436,104 +456,38 @@ impl ClientApp {
         }
     }
 
-    /// `row`: height of an input, [`INPUT_H`] or [`LOW_INPUT_H`].
-    fn input_list(&mut self, ui: &mut Ui, count: usize, row: f32) {
-        title(ui, "Inputs", "");
-        for input in 0..count {
-            let size = vec2(ui.available_width(), row);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            let shown = input == self.effects_input;
-            let fill = if shown {
-                CARD_2
-            } else if response.hovered() {
-                HOVER
-            } else {
-                CARD
-            };
-            let line = if shown { ACCENT } else { fill };
-            let frame = rect.shrink2(vec2(0.0, 2.0));
-            ui.painter().rect(
-                frame,
-                CornerRadius::same(9),
-                fill,
-                Stroke::new(1.0, line),
-                egui::StrokeKind::Inside,
-            );
-            let instrument = self.input_instrument(input);
-            let names = match self.effects_on(input) {
-                None => "no effects".to_owned(),
-                Some(on) if on.is_empty() => "none on".to_owned(),
-                Some(on) => on,
-            };
-            let builder = egui::UiBuilder::new()
-                .max_rect(frame.shrink2(vec2(8.0, if row < INPUT_H { 2.0 } else { 4.0 })))
-                .layout(Layout::left_to_right(Align::Center));
-            let mut ui = ui.new_child(builder);
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            ui.add(egui::WidgetAtom::new(pictures::atom(instrument, 16.0)));
-            ui.vertical(|ui| {
-                let name = format!("{} {}", input + 1, instrument.label());
-                let lines = [(name, 13.0, FG), (names, 11.0, DIM)];
-                let shown = if row < INPUT_H { 1 } else { 2 };
-                for (text, size, color) in lines.into_iter().take(shown) {
-                    let text = RichText::new(text).size(size).color(color);
-                    // Not selectable: the text must not take the clicks of its line.
-                    ui.add(egui::Label::new(text).selectable(false).truncate());
-                }
-            });
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.effects_input = input;
-            }
+    fn head_height(&self, ui: &Ui, width: f32) -> f32 {
+        if width >= self.head_width(ui) {
+            HEAD_LINE_H + GAP
+        } else {
+            2.0 * HEAD_LINE_H + 4.0 + GAP
+        }
+    }
+
+    /// Width the head needs on one line.
+    fn head_width(&self, ui: &Ui) -> f32 {
+        let switch = all_effects_width(ui);
+        if self.mixer_strip_count() > 0 {
+            MIXER_HEAD_W + switch + back_width(ui)
+        } else {
+            HEAD_W + switch
         }
     }
 
     fn effect_cards(&mut self, ui: &mut Ui) {
-        let input = self.effects_input;
-        if self.gallery_open(input) {
-            self.amp_gallery(ui, input);
+        if self.gallery_open(self.effects_input) {
+            self.amp_gallery(ui, self.effects_input);
             return;
         }
-        let instrument = self.input_instrument(input);
-        let kind = if self.mixer_strip_count() > 0 {
-            "Input"
-        } else {
-            "Track"
-        };
         let area = ui.available_rect_before_wrap();
-        let head = area.with_max_y(area.top() + HEAD_H - GAP);
-        let mut head_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(head)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        head_ui.add(egui::WidgetAtom::new(pictures::atom(instrument, 18.0)));
-        let name = format!("{kind} {} · {}", input + 1, instrument.label());
+        self.effects_head(ui, area);
+        // The one just chosen in the head.
+        let input = self.effects_input;
+        let instrument = self.input_instrument(input);
         let effects = cards_for(instrument);
-        if !effects.is_empty() {
-            head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut all = !self.effects_mut(input).0.bypass;
-                let switch = toggle(ui, &mut all, "All effects");
-                if switch.changed() {
-                    self.effects_mut(input).0.bypass = !all;
-                }
-                switch.on_hover_text(
-                    "Off: the plain sound, to compare. The effects keep their settings.",
-                );
-                self.sounds_menu(ui, input);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(name).size(15.0).color(FG)).truncate());
-                });
-            });
-        } else {
-            head_ui.add(egui::Label::new(RichText::new(name).size(15.0).color(FG)).truncate());
-        }
-
+        let head = self.head_height(ui, area.width());
         if effects.is_empty() {
-            let text = "No effects for this instrument yet.\n\
-                        Voice, guitars and Bass have some.";
+            let text = t!("effects.none");
             ui.painter().text(
                 area.center(),
                 Align2::CENTER_CENTER,
@@ -546,10 +500,10 @@ impl ClientApp {
         let columns = columns(area.width());
         let width = (area.width() - GAP * (columns - 1) as f32) / columns as f32;
         let amp_height = self.amp_height(area.width());
-        let top = HEAD_H + amp_height;
+        let top = head + amp_height;
         if amp_height > 0.0 {
             let rect = area
-                .with_min_y(area.top() + HEAD_H)
+                .with_min_y(area.top() + head)
                 .with_max_y(area.top() + top - GAP);
             self.amp_block(ui, rect, input);
         }
@@ -569,6 +523,126 @@ impl ClientApp {
         tip_ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
     }
 
+    /// Which input this is, its sounds, its tuner, and the switch of all its effects.
+    fn effects_head(&mut self, ui: &mut Ui, area: Rect) {
+        let line = |n: f32| {
+            let top = area.top() + n * (HEAD_LINE_H + 4.0);
+            let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), HEAD_LINE_H));
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center))
+        };
+        let one_line = area.width() >= self.head_width(ui);
+        let mut left = ui.new_child(line(0.0));
+        if self.mixer_strip_count() > 0 {
+            self.input_numbers(&mut left);
+        } else {
+            self.track_menu(&mut left);
+        }
+        let mut second;
+        let right = if one_line {
+            &mut left
+        } else {
+            second = ui.new_child(line(1.0));
+            &mut second
+        };
+        let input = self.effects_input;
+        let instrument = self.input_instrument(input);
+        right.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if tuner_panel::is_tunable(instrument) {
+                let on = self.tuner.as_ref().is_some_and(|t| t.input == input);
+                if tune_button(ui, 56.0, t!("effects.tune"), on, self.playing()).clicked() {
+                    self.toggle_tuner(input, self.tuner_name(input));
+                }
+            }
+            if effects_for(instrument).is_empty() {
+                return;
+            }
+            self.sounds_menu(ui, input);
+            let mut all = !self.effects_mut(input).0.bypass;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Its text comes after it, also from the right.
+            let switch = ui
+                .allocate_ui_with_layout(
+                    vec2(all_effects_width(ui), HEAD_LINE_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| toggle(ui, &mut all, t!("effects.all")),
+                )
+                .inner;
+            if switch.changed() {
+                self.effects_mut(input).0.bypass = !all;
+            }
+            switch.on_hover_text(t!("effects.all_tip"));
+        });
+        #[cfg(test)]
+        super::fit_tests::note_overflow(area, left.min_rect());
+    }
+
+    /// Without the mixer: which track, and its instrument.
+    fn track_menu(&mut self, ui: &mut Ui) {
+        let track = self.effects_input;
+        if self.settings.input_mode == InputMode::Split {
+            let name = RichText::new(t!("input.track", number = track + 1)).size(15.0);
+            ui.label(name.color(FG));
+        }
+        ui.spacing_mut().button_padding.y = 2.0;
+        // Live: sent with the next ping.
+        instrument_menu(
+            ui,
+            ("instrument", track),
+            &mut self.settings.instruments[track],
+            150.0,
+            false,
+            t!("effects.instrument_tip"),
+        );
+    }
+
+    /// With the mixer: back to all the strips, or to another input.
+    fn input_numbers(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+        let size = vec2(back_width(ui), HEAD_LINE_H - 4.0);
+        let back = ui
+            .add(egui::Button::new("").min_size(size))
+            .on_hover_text(t!("effects.all_inputs_tip"));
+        ui.painter().text(
+            pos2(back.rect.left() + CHEVRON_W, back.rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            t!("effects.all_inputs"),
+            egui::FontId::proportional(12.5),
+            FG,
+        );
+        // The chevron is painted: egui's bundled fonts have no such glyph.
+        let c = pos2(back.rect.left() + 11.0, back.rect.center().y);
+        let chevron = [vec2(2.0, -4.5), vec2(-2.5, 0.0), vec2(2.0, 4.5)].map(|v| c + v);
+        let line = egui::Shape::line(chevron.to_vec(), Stroke::new(1.6, FG));
+        ui.painter().add(line);
+        if back.clicked() {
+            self.input_open = false;
+            self.close_gallery();
+        }
+        ui.add_space(6.0);
+        for i in 0..self.mixer_strip_count() {
+            let shown = i == self.effects_input;
+            let text = RichText::new((i + 1).to_string()).size(12.5).strong();
+            let button = egui::Button::new(text.color(if shown { BG } else { FG }))
+                .fill(if shown { ACCENT } else { CARD_2 })
+                .min_size(vec2(23.0, HEAD_LINE_H - 4.0));
+            let name = lang::instrument(self.input_instrument(i));
+            if ui
+                .add(button)
+                .on_hover_text(t!(
+                    "strip.input_instrument",
+                    number = i + 1,
+                    instrument = name
+                ))
+                .clicked()
+            {
+                self.open_effects(i);
+            }
+        }
+    }
+
     fn effect_card(&mut self, ui: &mut Ui, rect: Rect, effect: Effect, input: usize) {
         let beat = self.beat_ms();
         let source = self.source(input);
@@ -581,18 +655,17 @@ impl ClientApp {
         match effect {
             Effect::Gate => {
                 let gate = &mut settings.gate;
-                let hint = "Silence between the notes.";
+                let hint = t!("gate.about");
                 effect_frame(ui, rect, name, live, &mut gate.on, note(hint), |ui, row| {
-                    let about = "Under this level the input is silenced. Raise it until the \
-                                 noise stops when you do not play.";
+                    let about = t!("gate.threshold_tip");
                     let default = Gate::default().threshold_db;
-                    let k = Knob::new("Threshold", fx::GATE_DB, default, decibels, about);
+                    let k = Knob::new(t!("gate.threshold"), fx::GATE_DB, default, decibels, about);
                     row.knobs(ui, id, [(k, &mut gate.threshold_db)]);
                 });
             }
             Effect::Gain => {
                 let boost = &mut settings.boost;
-                let hint = "In front of the amp.";
+                let hint = t!("boost.about");
                 effect_frame(
                     ui,
                     rect,
@@ -602,13 +675,12 @@ impl ClientApp {
                     note(hint),
                     |ui, row| {
                         let default = Boost::default();
-                        let about = "Pushes the amp harder: for a quiet guitar, or for a solo.";
+                        let about = t!("boost.gain_tip");
                         let range = (0.0, fx::MAX_BOOST_DB);
-                        let gain = Knob::new("Gain", range, default.db, decibels, about);
-                        let about = "Evens out the notes and makes them last. For clean sounds: a \
-                                 distorted amp already does it, and noise comes up with it.";
+                        let gain = Knob::new(t!("boost.gain"), range, default.db, decibels, about);
+                        let about = t!("boost.compress_tip");
                         let compress =
-                            Knob::new("Compress", UNIT, default.compress, percent, about);
+                            Knob::new(t!("boost.compress"), UNIT, default.compress, percent, about);
                         let values = [(gain, &mut boost.db), (compress, &mut boost.compress)];
                         row.knobs(ui, id, values);
                     },
@@ -621,16 +693,15 @@ impl ClientApp {
                 let (file, chosen) = (&mut cabinet_file, &mut cabinet_chosen);
                 let menu = |ui: &mut Ui| *chosen = cabinet_menu(ui, id, source, file);
                 effect_frame(ui, rect, name, live, &mut cabinet.on, menu, |ui, row| {
-                    let about = "Dark to bright. Keep the cabinet on with the amp, which buzzes \
-                                 without it, and off if your own amp or pedalboard has one.";
+                    let about = t!("cabinet.bright_tip");
                     let default = Cabinet::default().bright;
-                    let k = Knob::new("Bright", UNIT, default, percent, about);
+                    let k = Knob::new(t!("cabinet.bright"), UNIT, default, percent, about);
                     row.knobs(ui, id, [(k, &mut cabinet.bright)]);
                 });
             }
             Effect::Chorus => {
                 let chorus = &mut settings.chorus;
-                let hint = "Wider, slightly moving.";
+                let hint = t!("chorus.about");
                 effect_frame(
                     ui,
                     rect,
@@ -640,11 +711,17 @@ impl ClientApp {
                     note(hint),
                     |ui, row| {
                         let default = Chorus::default();
-                        let about = "How fast it moves.";
-                        let rate =
-                            Knob::new("Rate", fx::CHORUS_HZ, default.rate_hz, slow_hertz, about);
-                        let about = "How much the second guitar is heard, and out of tune.";
-                        let depth = Knob::new("Depth", UNIT, default.depth, percent, about);
+                        let about = t!("chorus.rate_tip");
+                        let rate = Knob::new(
+                            t!("chorus.rate"),
+                            fx::CHORUS_HZ,
+                            default.rate_hz,
+                            slow_hertz,
+                            about,
+                        );
+                        let about = t!("chorus.depth_tip");
+                        let depth =
+                            Knob::new(t!("chorus.depth"), UNIT, default.depth, percent, about);
                         let values = [(rate, &mut chorus.rate_hz), (depth, &mut chorus.depth)];
                         row.knobs(ui, id, values);
                     },
@@ -652,18 +729,23 @@ impl ClientApp {
             }
             Effect::LowCut => {
                 let cut = &mut settings.low_cut;
-                let hint = "Removes pops and rumble.";
+                let hint = t!("low_cut.about");
                 effect_frame(ui, rect, name, live, &mut cut.on, note(hint), |ui, row| {
-                    let about = "Everything below this is removed. Raise it until the sound \
-                                 gets thin, then come back a little.";
+                    let about = t!("low_cut.frequency_tip");
                     let range = fx::LOW_CUT_HZ;
-                    let k = Knob::new("Frequency", range, LowCut::default().hz, hertz, about);
+                    let k = Knob::new(
+                        t!("low_cut.frequency"),
+                        range,
+                        LowCut::default().hz,
+                        hertz,
+                        about,
+                    );
                     row.knobs(ui, id, [(k, &mut cut.hz)]);
                 });
             }
             Effect::Octaver => {
                 let octave = &mut settings.octave;
-                let hint = "One octave below. Single notes.";
+                let hint = t!("octaver.about");
                 effect_frame(
                     ui,
                     rect,
@@ -673,70 +755,78 @@ impl ClientApp {
                     note(hint),
                     |ui, row| {
                         let default = Octave::default();
-                        let about = "Loudness of the octave below. It follows one note at a \
-                                     time: chords make it growl.";
-                        let sub = Knob::new("Octave", UNIT, default.sub, percent, about);
-                        let about = "Loudness of the bass itself.";
-                        let dry = Knob::new("Bass", UNIT, default.dry, percent, about);
+                        let about = t!("octaver.octave_tip");
+                        let sub =
+                            Knob::new(t!("octaver.octave"), UNIT, default.sub, percent, about);
+                        let about = t!("octaver.dry_tip");
+                        let dry = Knob::new(t!("octaver.dry"), UNIT, default.dry, percent, about);
                         row.knobs(ui, id, [(sub, &mut octave.sub), (dry, &mut octave.dry)]);
                     },
                 );
             }
             Effect::AutoWah => {
                 let wah = &mut settings.wah;
-                let hint = "Opens with each note: funk.";
+                let hint = t!("wah.about");
                 effect_frame(ui, rect, name, live, &mut wah.on, note(hint), |ui, row| {
                     let default = Wah::default();
-                    let about = "How easily it opens. Set it so that only your hardest notes \
-                                 open it fully.";
-                    let sense = Knob::new("Sense", UNIT, default.sense, percent, about);
-                    let about = "How much it sings.";
-                    let peak = Knob::new("Peak", UNIT, default.peak, percent, about);
+                    let about = t!("wah.sense_tip");
+                    let sense = Knob::new(t!("wah.sense"), UNIT, default.sense, percent, about);
+                    let about = t!("wah.peak_tip");
+                    let peak = Knob::new(t!("wah.peak"), UNIT, default.peak, percent, about);
                     row.knobs(ui, id, [(sense, &mut wah.sense), (peak, &mut wah.peak)]);
                 });
             }
             Effect::Compressor => {
                 let comp = &mut settings.compressor;
-                let hint = "Evens out soft and loud notes.";
+                let hint = t!("compressor.about");
                 effect_frame(ui, rect, name, live, &mut comp.on, note(hint), |ui, row| {
                     let default = Compressor::default();
-                    let about = "How much loud notes are held back and soft ones brought up.";
-                    let amount = Knob::new("Amount", UNIT, default.amount, percent, about);
-                    let about = "Loudness after the compressor.";
-                    let level = Knob::new("Level", EQ_RANGE, default.level_db, decibels, about);
+                    let about = t!("compressor.amount_tip");
+                    let amount = Knob::new(
+                        t!("compressor.amount"),
+                        UNIT,
+                        default.amount,
+                        percent,
+                        about,
+                    );
+                    let about = t!("compressor.level_tip");
+                    let level = Knob::new(
+                        t!("compressor.level"),
+                        EQ_RANGE,
+                        default.level_db,
+                        decibels,
+                        about,
+                    );
                     let values = [(amount, &mut comp.amount), (level, &mut comp.level_db)];
                     row.knobs(ui, id, values);
                 });
             }
             Effect::Eq => {
                 let eq = &mut settings.eq;
-                let hint = "Low, mid and high tones.";
+                let hint = t!("eq.about");
                 effect_frame(ui, rect, name, live, &mut eq.on, note(hint), |ui, row| {
                     let band = |name, about| Knob::new(name, EQ_RANGE, 0.0, decibels, about);
                     let [low, mid, high] = match source {
                         Source::Guitar => [
-                            "Below 160 Hz: weight, or mud next to the bass.",
-                            "Around 750 Hz: body; less of it for a scooped sound.",
-                            "Above 2.8 kHz: bite, or harshness.",
+                            t!("eq.guitar_low"),
+                            t!("eq.guitar_mid"),
+                            t!("eq.guitar_high"),
                         ],
-                        Source::Bass => [
-                            "Below 90 Hz: weight, or boom.",
-                            "Around 500 Hz: growl, what is heard on small speakers; less of \
-                             it for a scooped sound.",
-                            "Above 2.2 kHz: strings and pick.",
-                        ],
+                        Source::Bass => [t!("eq.bass_low"), t!("eq.bass_mid"), t!("eq.bass_high")],
                         Source::Acoustic => [
-                            "Below 150 Hz: boom of the body, or weight when alone.",
-                            "Around 700 Hz: less of it for a less boxy sound.",
-                            "Above 5 kHz: shine of the strings, or hiss.",
+                            t!("eq.acoustic_low"),
+                            t!("eq.acoustic_mid"),
+                            t!("eq.acoustic_high"),
                         ],
-                        Source::Voice => [
-                            "Below 200 Hz: warmth, or boom when singing very close.",
-                            "Around 1.2 kHz: presence, or a nasal sound.",
-                            "Above 6 kHz: air and clarity, or hiss.",
-                        ],
+                        Source::Voice => {
+                            [t!("eq.voice_low"), t!("eq.voice_mid"), t!("eq.voice_high")]
+                        }
                     };
-                    let (low, mid, high) = (band("Low", low), band("Mid", mid), band("High", high));
+                    let (low, mid, high) = (
+                        band(t!("eq.low"), low),
+                        band(t!("eq.mid"), mid),
+                        band(t!("eq.high"), high),
+                    );
                     let values = [
                         (low, &mut eq.low_db),
                         (mid, &mut eq.mid_db),
@@ -754,13 +844,15 @@ impl ClientApp {
                 let menu = |ui: &mut Ui| sync_menu(ui, id, sync, beat);
                 effect_frame(ui, rect, name, live, &mut delay.on, menu, |ui, row| {
                     let default = Delay::default();
-                    let about = "Time between two echoes. Turning it leaves the band's tempo.";
-                    let time = Knob::new("Time", DELAY_MS, default.time_ms, millis, about);
-                    let about = "How many times the echo comes back.";
+                    let about = t!("delay.time_tip");
+                    let time =
+                        Knob::new(t!("delay.time"), DELAY_MS, default.time_ms, millis, about);
+                    let about = t!("delay.repeat_tip");
                     let most = (0.0, fx::MAX_REPEAT);
-                    let repeat = Knob::new("Repeat", most, default.repeat, percent, about);
-                    let about = "Loudness of the echoes behind the sound.";
-                    let mix = Knob::new("Mix", UNIT, default.mix, percent, about);
+                    let repeat =
+                        Knob::new(t!("delay.repeat"), most, default.repeat, percent, about);
+                    let about = t!("delay.mix_tip");
+                    let mix = Knob::new(t!("delay.mix"), UNIT, default.mix, percent, about);
                     let (repeats, mixed) = (&mut delay.repeat, &mut delay.mix);
                     row.knobs(ui, id, [(time, &mut ms), (repeat, repeats), (mix, mixed)]);
                 });
@@ -770,7 +862,7 @@ impl ClientApp {
                 }
             }
             Effect::Reverb => {
-                let hint = "The sound of a room.";
+                let hint = t!("reverb.about");
                 effect_frame(
                     ui,
                     rect,
@@ -779,9 +871,9 @@ impl ClientApp {
                     &mut reverb.on,
                     note(hint),
                     |ui, row| {
-                        let about = "Loudness of the reverb behind the sound.";
+                        let about = t!("reverb.mix_tip");
                         let default = ReverbSend::default().amount;
-                        let mix = Knob::new("Mix", UNIT, default, percent, about);
+                        let mix = Knob::new(t!("reverb.mix"), UNIT, default, percent, about);
                         row.knobs(ui, id, [(mix, &mut reverb.amount)]);
                     },
                 );
@@ -806,68 +898,67 @@ impl ClientApp {
         let source = self.source(self.effects_input);
         let amp = self.has_cabinet(self.effects_input);
         if matches!(self.state, State::Idle) {
-            let text = "To hear your effects without a server, put your headphones on and click \
-                        Practice.";
+            let text = t!("effects_tip.idle");
             return (text, MUTED);
         }
         if self.practicing() {
             let text = if !amp {
-                "Only you hear this. Switch off your interface's direct monitoring, or you \
-                 hear yourself twice."
+                t!("effects_tip.practice")
             } else if source == Source::Bass {
-                "Only you hear this. Switch off your interface's direct monitoring, or the \
-                 plain bass covers your effects."
+                t!("effects_tip.practice_bass")
             } else {
-                "Only you hear this. Switch off your interface's direct monitoring, or the \
-                 plain guitar covers your effects."
+                t!("effects_tip.practice_guitar")
             };
             return (text, MUTED);
         }
-        if self.settings.monitor_gain <= 0.0 {
+        if self.settings.monitor_gain <= 0.0 || self.settings.monitor_mute {
             let text = if amp {
-                "The band hears your effects. To hear them too, raise Local monitor in Setup \
-                 and switch off your interface's direct monitoring."
+                t!("effects_tip.not_heard_amp")
             } else {
-                "The band hears your effects. To hear them too, raise Local monitor in Setup."
+                t!("effects_tip.not_heard")
             };
             (text, WARN)
         } else if self.settings.monitor_reverb_only {
             if amp {
                 // An amp that is not heard is not what a guitarist expects.
-                let text = "You only hear the reverb and delay from here. To hear the amp, \
-                            choose Everything next to Local monitor, in Setup, and switch off \
-                            your interface's direct monitoring.";
+                let text = t!("effects_tip.tail_amp");
                 return (text, WARN);
             }
             if !self.tails_in_use() {
-                let text = "You hear nothing of yourself from here: Local monitor, in Setup, \
-                            plays the reverb and delay alone, and none is on. Your interface's \
-                            direct monitoring gives you your sound.";
+                let text = t!("effects_tip.tail_none");
                 return (text, MUTED);
             }
-            let text = "You hear the reverb and delay alone from here, over your interface's \
-                        direct monitoring. The other effects are for the band.";
+            let text = t!("effects_tip.tail");
             (text, MUTED)
         } else if amp {
             let text = if source == Source::Bass {
-                "The band hears your effects, and so do you in your local monitor. Switch off \
-                 your interface's direct monitoring, or the plain bass covers them."
+                t!("effects_tip.heard_bass")
             } else {
-                "The band hears your effects, and so do you in your local monitor. Switch off \
-                 your interface's direct monitoring, or the plain guitar covers them."
+                t!("effects_tip.heard_guitar")
             };
             (text, MUTED)
         } else {
             let text = if source == Source::Acoustic {
-                "The band hears your effects, and so do you in your local monitor. Your guitar \
-                 is not delayed by them."
+                t!("effects_tip.heard_acoustic")
             } else {
-                "The band hears your effects, and so do you in your local monitor. Your voice \
-                 is not delayed by them."
+                t!("effects_tip.heard_voice")
             };
             (text, MUTED)
         }
     }
+}
+
+/// Room for the chevron of the button back to all the inputs, before its text.
+const CHEVRON_W: f32 = 20.0;
+
+fn back_width(ui: &Ui) -> f32 {
+    CHEVRON_W + text_width(ui, t!("effects.all_inputs"), 12.5) + 6.0
+}
+
+/// The switch, its text, and the space between them.
+fn all_effects_width(ui: &Ui) -> f32 {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    36.0 + 8.0 + text_width(ui, t!("effects.all"), size) + 4.0
 }
 
 /// Effect cards side by side in `width`: the size of a card does not depend on how many
@@ -906,9 +997,9 @@ fn card_menu(
 fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) -> bool {
     let mut chosen = false;
     let built_in = if source == Source::Bass {
-        "Built-in 8x10"
+        t!("cabinet.built_in_bass")
     } else {
-        "Built-in 4x12"
+        t!("cabinet.built_in_guitar")
     };
     let shown = if file.is_empty() {
         built_in
@@ -922,32 +1013,27 @@ fn cabinet_menu(ui: &mut Ui, id: egui::Id, source: Source, file: &mut String) ->
             chosen |= (ui.selectable_value(file, name.clone(), name)).clicked();
         }
         ui.separator();
-        if ui.button("Open the folder…").clicked() {
+        if ui.button(t!("files.open_folder")).clicked() {
             cabinets::SHELF.open();
         }
     })
-    .on_hover_text(
-        "The speaker. To use your own cabinet responses (IR, WAV files), drop them on \
-         this window or put them in the folder.",
-    );
+    .on_hover_text(t!("cabinet.menu_tip"));
     chosen
 }
 
 /// Whether the echoes follow the band's tempo (`beat`, if it is known).
 fn sync_menu(ui: &mut Ui, id: egui::Id, sync: &mut DelaySync, beat: Option<f32>) {
     let name = |s: DelaySync| match s {
-        DelaySync::Free => "Free time",
-        DelaySync::Quarter => "1/4 note",
-        DelaySync::DottedEighth => "Dotted 1/8 note",
-        DelaySync::Eighth => "1/8 note",
+        DelaySync::Free => t!("delay.free"),
+        DelaySync::Quarter => t!("delay.quarter"),
+        DelaySync::DottedEighth => t!("delay.dotted_eighth"),
+        DelaySync::Eighth => t!("delay.eighth"),
     };
     let waiting = *sync != DelaySync::Free && beat.is_none();
     let color = if waiting { WARN } else { FG };
     let tempo = match beat {
-        Some(ms) => format!("The band's tempo is {:.0} BPM.", 60_000.0 / ms),
-        None => "The band's tempo is not known yet: connect, with \"Local click\" on. The \
-                 free time is used until then."
-            .to_owned(),
+        Some(ms) => t!("delay.tempo", bpm = format_args!("{:.0}", 60_000.0 / ms)),
+        None => t!("delay.tempo_unknown").to_owned(),
     };
     let text = RichText::new(name(*sync)).color(color);
     card_menu(ui, id, text, |ui| {
@@ -955,7 +1041,7 @@ fn sync_menu(ui: &mut Ui, id: egui::Id, sync: &mut DelaySync, beat: Option<f32>)
             ui.selectable_value(sync, s, name(s));
         }
     })
-    .on_hover_text(format!("Echoes on the band's tempo, or free.\n{tempo}"));
+    .on_hover_text(t!("delay.sync_tip", tempo = tempo));
 }
 
 /// Card of an effect: name and switch, what it does (`about`), then its knobs. `live`: the
@@ -1095,17 +1181,43 @@ fn knob(
     let response = ui
         .interact(zone, id, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(format!(
-            "{}\nDrag up or down. Double-click: {}.",
-            spec.about,
-            (spec.show)(spec.default)
+        .on_hover_text(t!(
+            "knob.tip",
+            about = spec.about,
+            value = (spec.show)(spec.default)
         ));
     if response.double_clicked() {
         *value = spec.default;
     } else if response.dragged() && response.drag_delta().y != 0.0 {
         *value = (*value - response.drag_delta().y / TRAVEL * (max - min)).clamp(min, max);
     }
-    let turn = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    let p = ui.painter();
+    knob_dial(p, (center, radius), spec.range, *value, on);
+    let below = |y: f32| center + vec2(0.0, radius + y);
+    let texts = [
+        (4.0, (spec.show)(*value), FG),
+        (17.0, spec.name.to_owned(), MUTED),
+    ];
+    for (y, text, color) in texts {
+        p.text(
+            below(y),
+            Align2::CENTER_TOP,
+            text,
+            FontId::proportional(11.0),
+            color,
+        );
+    }
+}
+
+/// The knob itself. Dimmed unless `on`.
+pub(super) fn knob_dial(
+    p: &egui::Painter,
+    (center, radius): (Pos2, f32),
+    (min, max): (f32, f32),
+    value: f32,
+    on: bool,
+) {
+    let turn = ((value - min) / (max - min)).clamp(0.0, 1.0);
     // A setting that goes both ways is drawn from its middle.
     let from = if min < 0.0 && max > 0.0 {
         -min / (max - min)
@@ -1121,25 +1233,10 @@ fn knob(
         let point = |i| at(egui::lerp(from..=to, i as f32 / 32.0), radius);
         (0..=32).map(point).collect()
     };
-    let p = ui.painter();
     p.circle_filled(center, radius - 5.0, HOVER);
     p.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(3.0, LINE)));
     let color = if on { ACCENT } else { DIM };
     p.add(egui::Shape::line(arc(from, turn), Stroke::new(3.0, color)));
     let hand = [at(turn, 4.0), at(turn, radius - 6.0)];
     p.line_segment(hand, Stroke::new(2.0, if on { FG } else { MUTED }));
-    let below = |y: f32| center + vec2(0.0, radius + y);
-    let texts = [
-        (4.0, (spec.show)(*value), FG),
-        (17.0, spec.name.to_owned(), MUTED),
-    ];
-    for (y, text, color) in texts {
-        p.text(
-            below(y),
-            Align2::CENTER_TOP,
-            text,
-            FontId::proportional(11.0),
-            color,
-        );
-    }
 }

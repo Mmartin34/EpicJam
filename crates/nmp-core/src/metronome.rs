@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
-/// User-facing settings (also the JSON body of the web API).
+/// User-facing settings (also shown to the web panel).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetronomeSettings {
     pub enabled: bool,
@@ -20,13 +20,18 @@ pub struct MetronomeSettings {
     pub volume: f32,
 }
 
+impl MetronomeSettings {
+    /// A click that sits with the musicians: room to double it.
+    pub const DEFAULT_VOLUME: f32 = 0.5;
+}
+
 impl Default for MetronomeSettings {
     fn default() -> Self {
         Self {
             enabled: false,
             bpm: 120.0,
             beats_per_bar: 4,
-            volume: 0.5,
+            volume: Self::DEFAULT_VOLUME,
         }
     }
 }
@@ -45,7 +50,7 @@ impl MetronomeSettings {
             volume: if self.volume.is_finite() {
                 self.volume.clamp(0.0, 1.0)
             } else {
-                0.5
+                Self::DEFAULT_VOLUME
             },
         }
     }

@@ -32,13 +32,14 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   silence frames), `link` (adaptive link: `LinkAdapter` decision, `LinkEncoder`/`LinkDecoder`;
   `SilenceGate` turns quiet frames into silence frames at the same packet rate), `diag`
   (latency report wire format + `analyze` stages/findings), `jitter` (jitter buffer),
-  `metronome`, `dsp`, `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
+  `metronome`, `hear` (personal mixes: volumes a listener asks for, who plays with them), `drums` (drum machine: `patterns` step grid format and meters, `styles` the grooves of each style, `kit` recorded hits; rendered in the
+  server's tick, bars composed without allocation), `dsp`, `text` (sentences with named places), `resample` (low-latency device-rate <-> 48 kHz conversion), `stats`,
   `effects` (client's voice, guitar and bass inputs: gate, low cut, octaver, auto-wah,
   compressor, gain, amp, cabinet, EQ, chorus, delay; the sound is never delayed;
   `ReadyMade`: ready-made sounds),
   `cabinet` (guitar and bass cabinet responses read from WAV files),
   `reverb` (same inputs: returns the tail only),
-  `loudness` (K-weighted soundcheck measure and GAIN correction), `tempo` (click-track beat map),
+  `loudness` (K-weighted soundcheck measure and input gain correction), `tempo` (click-track beat map),
   `instrument` (per-track instrument, wire value + key shown by the panel), `tuner` (YIN
   pitch detection, target notes of the client's tuner). Global
   audio constants live in `nmp_core::audio` (48 kHz, 64-sample frames; uplink and return mix each mono or stereo;
@@ -56,8 +57,11 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `nmp_core::archive`). Server: `GET /api/admin/report`; client: report button and
   `nmp-client report`. Never log from audio callbacks.
 - `crates/nmp-server` — `engine` (real-time thread), `session` (per-client state),
-  `mixer` (N−1 + recording mix), `control` (commands + snapshots between web and engine),
-  `sequence` (ffmpeg decode + engine player), `recorder` (ring -> ffmpeg MP3/FLAC thread),
+  `mixer` (N−1 mix of each listener at the volumes they chose + recording mix, the only one that the
+  control room's faders change), `control` (commands + snapshots between web and engine),
+  `sequence` (ffmpeg decode + engine player), `drumkits` (kits of the drum machine embedded from
+  `drumkits/*.flac`, decoded off the engine and never freed: recordings only with a licence as free as
+  CC0, and a line in `drumkits/CREDITS.txt`), `recorder` (ring -> ffmpeg MP3/FLAC thread),
   `lanprobe` (server first-hop probe thread, atomics only toward the engine),
   `chat` (text chat + WebRTC signaling relay for the browsers' video wall; media is
   peer-to-peer and never reaches the server), `stun` (own STUN thread and port, never
@@ -72,7 +76,7 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
 - Auth: `nmp_core::auth` (Argon2id key + HMAC challenge, session keys, packet tags) is
   shared by the web login and the UDP handshake. Every route except `/login`,
   `/api/login`, `/healthz` and `/assets/*` sits behind `require_login`; admin-only
-  handlers (users, kick, sequence upload/delete, recording delete) call `require_admin`.
+  handlers (users, kick, mute for everyone, soundcheck, sequence upload/delete, recording delete) call `require_admin`.
 - Web security: no inline JavaScript or `on*=` attributes (the CSP forbids them: put
   code in `web/*.js` served under `/assets/`); insert user data with `textContent`;
   error responses must not leak paths or tool output (log details instead).
@@ -86,7 +90,8 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   `.nam` files played by `nam-rs` in place of the built-in amp: runs on the samples already
   delivered, never waits for a block; built and freed on the UI thread only),
   `forced_quantum` (Linux: chosen buffer in place of a larger block size the computer forces, during a session or practice), `session`
-  (one live connection, shared by CLI and GUI), `practice` (the same audio streams without a
+  (one live connection, shared by CLI and GUI), `hear` (volumes of "You hear", kept by musician name; never
+  change what the others hear nor the recording), `practice` (the same audio streams without a
   server: only the musician hears; never open together with a session), `gui` (egui/eframe window, default when
   launched without arguments), `instrument_pictures` (instrument pictures, same as
   `web/index.js` `INSTRUMENTS`: keep in sync), `probe` (headless latency measurement), `diag`
@@ -98,10 +103,15 @@ After such a change, report `nmp-client probe` / loopback latency before and aft
   volume in the status bar), `tuner` (pitch detection thread, fed by
   a lock-free copy of the tuned input; window in `gui/tuner_panel`,
   headstocks in `gui/tuner_head`), `main` (CLI).
-  The GUI has four views: Setup (cards of `gui.rs`, "You send" / "You hear" in `gui/levels`),
-  Mixer (`gui/mixer_view`, strips in `gui/mixer_strip`; only open while the input mixer is
-  chosen in Setup), Effects (`gui/effects`: effects of each input by instrument, never one that
-  delays the sound; `gui/input_panel`: gain or fader, meters and tuner of the chosen input, the same settings as in Setup and Mixer; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: only with a licence as free as MIT, and a line in `CREDITS.txt`, which `gui/credits` shows; GPL ones are never in the repository nor in the packages: `gui/online_amps` downloads them from their original site when the musician asks), both kept by `gui/files`; the amp has its own block with its picture, `gui/amp_block`: drawings in `gui/amp_drawings` (made for EpicJam, never a logo; one for each amp included or downloaded, tested), the musician's own pictures in `gui/amp_photos`, sounds saved by the musician in `gui/sounds`) and Diagnostics. Setup, Mixer and Effects must fit the default window without
+  Every text of the window is a key of `crates/nmp-client/lang/*.json` (one file per language, embedded by
+  `build.rs`), read with `t!("key", name = value)` of `lang`: never a literal in the GUI nor in an error it
+  shows. A new text goes in **every** file (French: neutral tone, no "tu" nor "vous"), as a whole sentence;
+  tests list what is missing or unused, and fit the views in every language. Sizes follow the text
+  (`widgets::text_width`), never a width measured on the English word.
+  The GUI has four views: Setup (cards of `gui.rs`), You send (all that the whole band hears: `gui/effects`:
+  effects of each input by instrument, never one that
+  delays the sound; `gui/input_panel`: inputs with their gain and meters; with the input mixer `gui/mixer_view`, strips
+  in `gui/mixer_strip`, a click on one opens its effects; cabinet files in `gui/cabinets`, captured amps in `gui/amps` (those of `crates/nmp-client/amps` are inside the executable, listed in `gui/included_amps`: only with a licence as free as MIT, and a line in `CREDITS.txt`, which `gui/credits` shows; GPL ones are never in the repository nor in the packages: `gui/online_amps` downloads them from their original site when the musician asks), both kept by `gui/files`; the amp has its own block with its picture, `gui/amp_block`: drawings in `gui/amp_drawings` (made for EpicJam, never a logo; one for each amp included or downloaded, tested), the musician's own pictures in `gui/amp_photos`, sounds saved by the musician in `gui/sounds`), You hear (`gui/hear_view`: all that changes for this musician only) and Diagnostics; rows shared by the views in `gui/levels`. Each setting is in one view only. Setup, You send and You hear must fit the default window without
   scrolling (`gui/fit_tests`).
   The GUI must never touch samples or block audio: only atomics / `Session` methods.
 - UI style is "dark bento" in both UIs with one shared palette (bg `#0b0d10`, card

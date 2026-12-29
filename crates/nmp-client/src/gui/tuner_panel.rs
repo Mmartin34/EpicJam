@@ -4,6 +4,7 @@
 use super::mixer_strip::{strip_button, STRIP_TRACK};
 use super::tuner_head::{Head, HeadKind, HeadState};
 use super::*;
+use crate::lang;
 use nmp_core::tuner::{note_name, read_pitch, TunerMode};
 
 /// Within this distance (cents) the string is in tune: smaller than what the ear hears.
@@ -153,9 +154,9 @@ impl ClientApp {
             }
         };
         let muted = if self.practicing() {
-            "Muted: you do not hear this input while you tune."
+            t!("tuner.muted_practice")
         } else {
-            "Muted: the band does not hear this input while you tune."
+            t!("tuner.muted_band")
         };
         let Some((input, instrument)) = self.tuner.as_ref().map(|t| (t.input, t.instrument)) else {
             return;
@@ -197,7 +198,7 @@ fn show_window(
     let mut done = escape_pressed(ctx, &mut tuner.escape_taken);
     let screen = ctx.content_rect();
     let head_height = (screen.height() - OTHER_HEIGHT).clamp(HEAD_HEIGHT.0, HEAD_HEIGHT.1);
-    egui::Window::new("Tuner")
+    egui::Window::new(t!("tuner.title"))
         .title_bar(false)
         .resizable(false)
         .pivot(egui::Align2::CENTER_CENTER)
@@ -236,15 +237,15 @@ fn panel(
     let mut done = false;
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("TUNER · {}", tuner.name.to_uppercase()))
+            RichText::new(t!("tuner.title_input", input = tuner.name.to_uppercase()))
                 .size(11.0)
                 .color(MUTED)
                 .extra_letter_spacing(1.2),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             done = ui
-                .button("Done")
-                .on_hover_text("Close the tuner: this input is heard again (Esc)")
+                .button(t!("tuner.done"))
+                .on_hover_text(t!("tuner.done_tip"))
                 .clicked();
         });
     });
@@ -265,12 +266,12 @@ fn panel(
             let c = color(r.cents);
             let mut advice = advice(r.cents);
             if r.harmonic {
-                advice += " · 12th fret harmonic";
+                advice += t!("tuner.harmonic");
             }
             (note_name(r.note, flats), advice, c, c)
         }
-        (None, Some(name)) => (*name, "Play this string".to_owned(), FG, MUTED),
-        (None, None) => ("-", "Play one string at a time".to_owned(), DIM, MUTED),
+        (None, Some(name)) => (*name, t!("tuner.play_this").to_owned(), FG, MUTED),
+        (None, None) => ("-", t!("tuner.play_one").to_owned(), DIM, MUTED),
     };
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -283,14 +284,11 @@ fn panel(
 
     if !tuner.chromatic {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tuner.instrument.label()).color(FG));
+            ui.label(RichText::new(lang::instrument(tuner.instrument)).color(FG));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut auto = tuner.string.is_none();
-                if toggle(ui, &mut auto, "Auto")
-                    .on_hover_text(
-                        "On: finds which string you play. Off, or a click on a note: tunes \
-                         that string only, useful when it is far from its note.",
-                    )
+                if toggle(ui, &mut auto, t!("tuner.auto"))
+                    .on_hover_text(t!("tuner.auto_tip"))
                     .changed()
                 {
                     let played = reading.and_then(|r| r.string).unwrap_or(0);
@@ -323,12 +321,11 @@ fn tuning_choices(ui: &mut Ui, tuner: &mut OpenTuner, saved: &mut Saved) {
         ui,
         &mut tuning,
         &[
-            (Tuning::Standard, "Standard"),
-            (Tuning::HalfStepDown, "Half step down"),
-            (Tuning::Chromatic, "Chromatic"),
+            (Tuning::Standard, t!("tuner.standard")),
+            (Tuning::HalfStepDown, t!("tuner.half_step")),
+            (Tuning::Chromatic, t!("tuner.chromatic")),
         ],
-        "Half step down: every string one semitone lower (E flat tuning). Chromatic: any \
-         note, for other tunings.",
+        t!("tuner.tuning_tip"),
     );
     if tuning != before {
         tuner.chromatic = tuning == Tuning::Chromatic;
@@ -342,8 +339,11 @@ fn tuning_choices(ui: &mut Ui, tuner: &mut OpenTuner, saved: &mut Saved) {
         choices(
             ui,
             saved.five_string_bass,
-            &[(false, "4 strings"), (true, "5 strings")],
-            "5 strings: with a low B.",
+            &[
+                (false, t!("tuner.four_strings")),
+                (true, t!("tuner.five_strings")),
+            ],
+            t!("tuner.five_strings_tip"),
         );
         if let Some(kind) = head_for(tuner.instrument, *saved.five_string_bass) {
             if kind != tuner.head.kind {
@@ -372,14 +372,18 @@ fn color(cents: f32) -> Color32 {
 /// What to do, with the distance.
 fn advice(cents: f32) -> String {
     if in_tune(cents) {
-        return "In tune".to_owned();
+        return t!("tuner.in_tune").to_owned();
     }
     let what = if cents < 0.0 {
-        "Too low: tighten"
+        t!("tuner.too_low")
     } else {
-        "Too high: loosen"
+        t!("tuner.too_high")
     };
-    format!("{what}  ({cents:+.0} cents)")
+    t!(
+        "tuner.off_by",
+        what = what,
+        cents = format_args!("{cents:+.0}")
+    )
 }
 
 /// Row of equal buttons, one of them chosen.

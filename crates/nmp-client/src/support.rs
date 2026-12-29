@@ -83,9 +83,11 @@ pub fn write_report(sections: &[(&str, String)], dir: Option<&Path>) -> Result<P
     r.logs(&log_target());
     let bytes = r.finish()?;
     let dir = dir.map_or_else(default_report_dir, Path::to_path_buf);
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| t!("report.cannot_create", folder = dir.display()))?;
     let path = dir.join(report::file_name("client"));
-    std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+    std::fs::write(&path, bytes)
+        .with_context(|| t!("report.cannot_write", file = path.display()))?;
     tracing::info!(path = %path.display(), "troubleshooting archive written");
     Ok(path)
 }

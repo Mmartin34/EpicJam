@@ -23,8 +23,8 @@
 //!   The password never travels. The nonce is a stateless server cookie, so the
 //!   server keeps no per-handshake state (nothing to flood), and `Hello` is padded to
 //!   [`HELLO_MIN_LEN`] so a spoofed one is never answered with more bytes than it has.
-//! - Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest` and `DiagResult`
-//!   ends with an [`auth::TAG_LEN`] byte tag ([`auth::packet_tag`] under the session
+//! - Every client -> server `Audio`, `Ping`, `Bye`, `DiagRequest`, `DiagResult` and
+//!   `Hear` ends with an [`auth::TAG_LEN`] byte tag ([`auth::packet_tag`] under the session
 //!   key): the token only routes, the tag proves the sender. Server -> client packets
 //!   carry no tag.
 //! - Link adaptation (see [`crate::link`]): the receiver of each direction picks the
@@ -40,6 +40,9 @@
 //! - Version notice (see [`VersionNotice`]): a `Hello` of another protocol version
 //!   gets a tiny reply in a format frozen across versions, so the musician is told to
 //!   change their client instead of getting no answer at all.
+//! - Personal mix (see [`crate::hear`]): a client that sends `Hear` (the volumes its
+//!   musician chose, sealed, repeated with the pings) gets `Band` (who plays, sealed) a few
+//!   times per second. Both are unknown to older peers, which ignore them: no version bump.
 //! - Fields may be appended at the end of a packet without a version bump when they
 //!   are optional (decoders ignore trailing bytes and default missing ones): e.g. the
 //!   instruments of `Ping`.
@@ -49,6 +52,7 @@
 
 use crate::auth::{self, Key, MAC_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
 use crate::diag::ServerDiag;
+use crate::hear::Source;
 use std::fmt;
 
 /// Magic bytes identifying our datagrams.
@@ -190,6 +194,8 @@ enum Kind {
     GainSet = 14,
     Soundcheck = 15,
     Closed = 16,
+    Hear = 17,
+    Band = 18,
 }
 
 impl Kind {
@@ -211,6 +217,8 @@ impl Kind {
             14 => Self::GainSet,
             15 => Self::Soundcheck,
             16 => Self::Closed,
+            17 => Self::Hear,
+            18 => Self::Band,
             _ => return None,
         })
     }
@@ -269,8 +277,8 @@ pub enum Packet<'a> {
         down_mode: u8,
         /// [`PING_LOCAL_CLICK`], [`PING_MONO_MIX`]: live client choices.
         flags: u8,
-        /// The client's input gain of each track (see [`gain_to_wire`]): what the
-        /// console's GAIN knobs show.
+        /// The client's input gain of each track (see [`gain_to_wire`]), from
+        /// which a soundcheck computes the new one.
         input_gains: [i16; 2],
         /// Sequence number of the last [`Packet::GainSet`] applied (acknowledgement).
         gain_ack: u8,
@@ -299,7 +307,7 @@ pub enum Packet<'a> {
     /// the metronome's beat grid on the server clock (see [`ClickInfo`]).
     ClickInfo(ClickInfo),
     /// Server -> client, sealed: set the input gain of each track ([`GAIN_UNCHANGED`]
-    /// = leave it), from the console's GAIN knob or a soundcheck. Resent until the
+    /// = leave it), after a soundcheck. Resent until the
     /// client acknowledges `seq` in its pings.
     GainSet { seq: u8, gains: [i16; 2] },
     /// Server -> client, sealed: soundcheck progress and results.
@@ -308,6 +316,28 @@ pub enum Packet<'a> {
     /// Sealed so nobody can end a musician's session by spoofing it. Unknown to 0.5
     /// clients, which ignore it (no version bump).
     Closed { reason: u8 },
+    /// Client -> server: how this musician wants to hear the others (see [`crate::hear`]).
+    Hear {
+        token: u32,
+        /// Increasing: one overtaken on the way must not undo the next.
+        seq: u32,
+        /// [`crate::hear::HEAR_MYSELF`].
+        flags: u8,
+        /// Volume of each [`Source`] (`crate::hear::gain_to_wire`).
+        sources: [u16; Source::COUNT],
+        /// Encoded [`crate::hear::HearMember`]s.
+        members: &'a [u8],
+    },
+    /// Server -> client, sealed, only to the clients that send `Hear`: who plays with this
+    /// musician, and how loud.
+    Band {
+        /// `crate::hear::BAND_*`.
+        flags: u8,
+        /// Meter of each [`Source`] (`crate::hear::level_to_wire`).
+        sources: [u8; Source::COUNT],
+        /// Encoded [`crate::hear::BandMember`]s, without this musician.
+        members: &'a [u8],
+    },
 }
 
 /// [`Packet::Closed`] reasons.
@@ -319,18 +349,6 @@ pub const CLOSED_REPLACED: u8 = 3;
 pub const CLOSED_SERVER_STOPPED: u8 = 4;
 /// Nothing received from the client for too long.
 pub const CLOSED_TIMEOUT: u8 = 5;
-
-/// Text shown to the musician for a [`Packet::Closed`] reason.
-pub fn closed_reason_text(reason: u8) -> &'static str {
-    match reason {
-        CLOSED_KICKED => "Disconnected by an admin",
-        CLOSED_ACCOUNT => "Your account was blocked or removed by an admin",
-        CLOSED_REPLACED => "You joined from another place with the same user",
-        CLOSED_SERVER_STOPPED => "The server was stopped",
-        CLOSED_TIMEOUT => "The server lost contact with this client",
-        _ => "The server closed the session",
-    }
-}
 
 /// Input gain on the wire: tenths of a dB.
 pub fn gain_to_wire(db: f32) -> i16 {
@@ -504,6 +522,32 @@ impl<'a> Packet<'a> {
                 out.push(Kind::Closed as u8);
                 out.push(*reason);
             }
+            Packet::Hear {
+                token,
+                seq,
+                flags,
+                sources,
+                members,
+            } => {
+                out.push(Kind::Hear as u8);
+                out.extend_from_slice(&token.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.push(*flags);
+                for g in sources {
+                    out.extend_from_slice(&g.to_le_bytes());
+                }
+                out.extend_from_slice(members);
+            }
+            Packet::Band {
+                flags,
+                sources,
+                members,
+            } => {
+                out.push(Kind::Band as u8);
+                out.push(*flags);
+                out.extend_from_slice(sources);
+                out.extend_from_slice(members);
+            }
             Packet::ClickInfo(c) => {
                 out.push(Kind::ClickInfo as u8);
                 out.push(u8::from(c.enabled));
@@ -665,6 +709,18 @@ impl<'a> Packet<'a> {
                 warnings: r.array()?,
             }),
             Kind::Closed => Packet::Closed { reason: r.u8()? },
+            Kind::Hear => Packet::Hear {
+                token: r.u32()?,
+                seq: r.u32()?,
+                flags: r.u8()?,
+                sources: [r.u16()?, r.u16()?, r.u16()?, r.u16()?],
+                members: r.rest(),
+            },
+            Kind::Band => Packet::Band {
+                flags: r.u8()?,
+                sources: r.array()?,
+                members: r.rest(),
+            },
             Kind::Challenge => Packet::Challenge {
                 salt: r.array()?,
                 nonce: r.array()?,
@@ -681,7 +737,7 @@ impl<'a> Packet<'a> {
 }
 
 /// True for the client packet kinds that carry a session tag (`Audio`, `Ping`, `Bye`,
-/// `DiagRequest`, `DiagResult`).
+/// `DiagRequest`, `DiagResult`, `Hear`).
 pub fn is_session_packet(datagram: &[u8]) -> bool {
     datagram.get(3).is_some_and(|&k| {
         [
@@ -690,17 +746,21 @@ pub fn is_session_packet(datagram: &[u8]) -> bool {
             Kind::Bye,
             Kind::DiagRequest,
             Kind::DiagResult,
+            Kind::Hear,
         ]
         .iter()
         .any(|kind| *kind as u8 == k)
     })
 }
 
-/// True for the server packet kinds that carry a session tag (`GainSet`, `Soundcheck`):
-/// they change what a musician sends, so a spoofed one must not be accepted.
+/// True for the server packet kinds that carry a session tag (`GainSet`, `Soundcheck`,
+/// `Closed`, `Band`): they change what a musician sends or is told, so a spoofed one must
+/// not be accepted.
 pub fn is_sealed_server_packet(datagram: &[u8]) -> bool {
     datagram.get(3).is_some_and(|&k| {
-        k == Kind::GainSet as u8 || k == Kind::Soundcheck as u8 || k == Kind::Closed as u8
+        [Kind::GainSet, Kind::Soundcheck, Kind::Closed, Kind::Band]
+            .iter()
+            .any(|kind| *kind as u8 == k)
     })
 }
 
@@ -711,7 +771,8 @@ pub fn session_token(packet: &Packet<'_>) -> Option<u32> {
         | Packet::Ping { token, .. }
         | Packet::Bye { token }
         | Packet::DiagRequest { token, .. }
-        | Packet::DiagResult { token, .. } => Some(token),
+        | Packet::DiagResult { token, .. }
+        | Packet::Hear { token, .. } => Some(token),
         _ => None,
     }
 }
@@ -734,7 +795,7 @@ pub fn split_tag(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Returns the longest prefix of `s` that fits in `max` bytes without splitting a char.
-fn truncate_utf8(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -746,13 +807,13 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 }
 
 /// Minimal bounds-checked little-endian cursor.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -763,14 +824,14 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
         Ok(self.bytes(N)?.try_into().expect("length checked"))
     }
 
-    fn u8(&mut self) -> Result<u8, ProtocolError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, ProtocolError> {
         Ok(self.bytes(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16, ProtocolError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, ProtocolError> {
         Ok(u16::from_le_bytes(self.array()?))
     }
     fn i16(&mut self) -> Result<i16, ProtocolError> {
@@ -783,7 +844,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
     /// Length-prefixed UTF-8 user name.
-    fn name(&mut self) -> Result<&'a str, ProtocolError> {
+    pub(crate) fn name(&mut self) -> Result<&'a str, ProtocolError> {
         let len = self.u8()? as usize;
         if len > MAX_NAME_LEN {
             return Err(ProtocolError::TooLarge);
@@ -864,6 +925,18 @@ mod tests {
             up_mode: 0,
         });
         roundtrip(Packet::Bye { token: 7 });
+        roundtrip(Packet::Hear {
+            token: 7,
+            seq: 12,
+            flags: crate::hear::HEAR_MYSELF,
+            sources: [16_384, 0, 1, 32_768],
+            members: &[1; 16],
+        });
+        roundtrip(Packet::Band {
+            flags: crate::hear::BAND_DRUMS_PLAYING,
+            sources: [0, 12, 255, 40],
+            members: &[],
+        });
         roundtrip(Packet::DiagRequest {
             token: 7,
             start: true,
@@ -1004,6 +1077,14 @@ mod tests {
         Packet::GainSet {
             seq: 1,
             gains: [0, 0],
+        }
+        .encode(&mut buf)
+        .unwrap();
+        assert!(is_sealed_server_packet(&buf) && !is_session_packet(&buf));
+        Packet::Band {
+            flags: 0,
+            sources: [255; 4],
+            members: &[],
         }
         .encode(&mut buf)
         .unwrap();

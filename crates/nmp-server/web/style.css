@@ -59,6 +59,24 @@ button.on { background: var(--accent); border-color: var(--accent); color: #0b0d
 .stepper button { padding: 2px 9px; border-radius: 8px; }
 .stepper b { color: var(--fg); min-width: 2ch; text-align: center; }
 
+/* Drum machine card, beside the mixer */
+.s9 { grid-column: span 9; }
+.drums { display: flex; flex-direction: column; gap: 12px; }
+.drums .group { display: flex; flex-direction: column; gap: 5px; }
+.drums select { width: 100%; min-width: 0; }
+.drums .seg, .bpm-edit { display: flex; gap: 4px; }
+.drums .seg button { flex: 1 1 auto; padding: 6px 4px; }
+.bpm-edit button { flex: 1 1 0; min-width: 0; padding: 6px 0; }
+.bpm-edit input { flex: 2 1 0; min-width: 0; width: 0; text-align: center; font-size: 16px; font-weight: 650;
+                  appearance: textfield; -moz-appearance: textfield; }
+.bpm-edit input::-webkit-inner-spin-button { appearance: none; }
+.drum-title { display: inline-flex; align-items: center; gap: 8px; flex: 1; }
+.drum-title svg { width: 28px; height: 28px; flex: none; }
+/* With both sidebars the grid is narrow: the drums need a third of it. */
+@media (max-width: 1750px) { .s9[data-card="mixer"] { grid-column: span 8; } [data-card="drums"] { grid-column: span 4; } }
+@media (max-width: 1300px) { .s9[data-card="mixer"] { grid-column: span 7; } [data-card="drums"] { grid-column: span 5; } }
+@media (max-width: 1100px) { .s9[data-card="mixer"], [data-card="drums"] { grid-column: span 12; } }
+
 /* Link quality card */
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -147,8 +165,6 @@ tr:last-child td { border-bottom: 0; }
 .strip.special { background: #1b1a2a; }
 .strip.master { background: #221c2e; border-color: #3a2f55; }
 .strip .top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); min-height: 22px; }
-.strip .kick { padding: 0 6px; border-radius: 6px; font-size: 12px; line-height: 18px; color: var(--muted); }
-.strip .kick:hover { color: var(--bad); border-color: var(--bad); }
 /* Picture row on every strip (instrument, or what the strip is): fixed height, so the
    console layout never shifts when a musician picks an instrument. */
 .strip .inst { display: flex; align-items: center; gap: 6px; height: 28px; font-size: 10.5px; color: var(--fg); }
@@ -157,14 +173,9 @@ tr:last-child td { border-bottom: 0; }
 .strip .inst .pic { font-size: 22px; line-height: 1; flex: none; }
 .strip .inst .pic svg { display: block; width: 1em; height: 1em; overflow: visible; }
 .strip .inst .lbl { min-width: 0; line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-.strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: calc(5 * 1.35em); white-space: pre-line; }
-.strip .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.strip .btns button { padding: 3px 0; font-size: 11px; font-weight: 700; border-radius: 6px; }
-.strip .btns button.mute.on { background: var(--bad); border-color: var(--bad); color: #fff; }
-.strip .btns button.self.on { background: var(--warn); border-color: var(--warn); color: #111; }
-.strip .jb { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
-.strip .jb button { padding: 0 6px; font-size: 11px; border-radius: 6px; }
-.strip .jb b { color: var(--fg); font-weight: 600; }
+.strip .info { font-size: 10.5px; color: var(--muted); line-height: 1.35; min-height: calc(4 * 1.35em); white-space: pre-line; }
+.strip .btns { display: flex; justify-content: center; }
+.strip .btns button { width: 46px; padding: 3px 0; font-size: 11px; font-weight: 700; border-radius: 6px; }
 
 /* margin-top:auto pins fader, readout and name to the strip bottom: strips share one height,
    so faders stay aligned whatever the number of info lines above them. */
@@ -178,17 +189,8 @@ tr:last-child td { border-bottom: 0; }
               background: linear-gradient(#5d6472, #3a404b 45%, #2a2f38 55%, #444b57); border: 1px solid #626a78;
               box-shadow: 0 2px 6px rgba(0,0,0,.6); }
 .fader .cap::after { content: ""; position: absolute; left: 3px; right: 3px; top: 16px; height: 2px; background: #e8eaed; }
-/* GAIN knob (trim): the musician's input gain. */
-.strip .trim { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--muted); }
-.strip .trim .knob { width: 26px; height: 26px; border-radius: 50%; position: relative; flex: none;
-                     background: radial-gradient(circle at 35% 30%, #3a404c, #1b1f26 70%); border: 1px solid var(--line);
-                     box-shadow: 0 0 0 2px #0c0e12; touch-action: none; }
-.strip .trim .knob i { position: absolute; left: 50%; top: 3px; width: 2px; height: 9px; margin-left: -1px;
-                       border-radius: 1px; background: var(--accent); }
-body.is-admin .strip .trim .knob { cursor: ns-resize; }
 /* Clicked: the mouse wheel now adjusts this control (see armWheel in index.js). */
 .strip .armed { outline: 1px solid var(--accent); outline-offset: 2px; }
-.strip .trim b { color: var(--fg); font-weight: 600; min-width: 34px; text-align: left; }
 .meter { position: relative; width: 10px; border-radius: 3px; background: #0c0e12; overflow: hidden;
          box-shadow: inset 0 0 0 1px #2a2f38; }
 .meter .lvl { position: absolute; left: 0; right: 0; bottom: 0; height: 0;
@@ -208,6 +210,17 @@ body.is-admin .strip .trim .knob { cursor: ns-resize; }
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .console .placeholder { color: var(--dim); align-self: center; padding: 0 20px; }
 .hint { color: var(--dim); font-size: 11px; }
+/* What a panel changes, and for whom (the client has the same marks). */
+.scope { display: inline-block; margin-left: 8px; padding: 2px 9px; border-radius: 999px; font-size: 11px; letter-spacing: 0;
+         text-transform: none; white-space: nowrap; }
+.scope.rec { background: #43191d; color: #ff9d9d; }
+.scope.all { background: #3d2c0d; color: #ffd485; }
+/* Not in the recording. */
+.strip.off .inst, .strip.off .name, .strip.off .fz { opacity: .45; }
+.people { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.person i { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.person button { padding: 3px 10px; font-size: 12px; }
+.person.muted { border-color: var(--warn); }
 
 /* Join card: server address + client downloads */
 .join { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
@@ -236,9 +249,7 @@ button.danger:hover { border-color: var(--bad); color: var(--bad); }
 button:disabled { opacity: .45; cursor: default; }
 
 /* ---------- Strip extras: record-include toggle ---------- */
-.strip .btns.three { grid-template-columns: 1fr 1fr 1fr; }
 .strip .btns button.recsel.on { background: var(--bad); border-color: var(--bad); color: #fff; }
-.strip .btns button.stereo.on { background: var(--ok); border-color: var(--ok); color: #111; }
 .strip .pan { display: flex; align-items: center; gap: 4px; font-size: 10px; color: var(--muted); }
 .strip .pan input { flex: 1; min-width: 0; height: 14px; accent-color: var(--accent); }
 .strip .pan b { width: 26px; text-align: right; color: var(--fg); font-weight: 600; }
@@ -280,8 +291,9 @@ input[type=text]:focus, input[type=password]:focus, select:focus { border-color:
 .tag.admin { color: var(--accent); border-color: var(--accent); }
 .center-page { min-height: 100vh; display: flex; align-items: center; justify-content: center; }/* The hidden attribute must win over component display rules (e.g. mixer strips). */
 [hidden] { display: none !important; }
-/* Keep strips aligned when a strip has no M/S/R buttons (master). */
-.strip .btns { min-height: 24px; }.rec-settings { display: flex; gap: 6px; margin-bottom: 8px; }
+/* Keep strips aligned when a strip has no R button (master). */
+.strip .btns { min-height: 24px; }
+.rec-settings { display: flex; gap: 6px; margin-bottom: 8px; }
 .rec-settings select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }
 body:not(.is-admin) .admin-only { display: none !important; }
 .rec-bulk { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;

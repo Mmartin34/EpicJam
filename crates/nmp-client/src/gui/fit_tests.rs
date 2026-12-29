@@ -5,10 +5,11 @@ use super::layout::{Card, Zone};
 use super::widgets::EDGE;
 use super::{mixer_strip, ClientApp, Settings, Start, State, View, MARGIN, MIN_WINDOW, WINDOW};
 use crate::audio::{DeviceInfo, InputMode, ReverbSend};
+use crate::lang;
 use crate::practice::Practice;
 use eframe::egui::{self, vec2, Rect, Vec2};
 use nmp_core::effects::InputEffects;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// Contents drawn past the rectangle meant for them.
@@ -22,7 +23,18 @@ pub(super) fn note_overflow(room: Rect, used: Rect) {
     }
 }
 
-fn app(view: View, inputs: u16, mode: InputMode, mixer: bool) -> ClientApp {
+/// What the window shows. "You send" is two pages with the input mixer: its strips, and an
+/// input with its effects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Setup,
+    Mixer,
+    Input,
+    Hear,
+    Diagnostics,
+}
+
+fn app(page: Page, inputs: u16, mode: InputMode, mixer: bool) -> ClientApp {
     let mut settings = Settings {
         input_mode: mode,
         mixer,
@@ -37,7 +49,13 @@ fn app(view: View, inputs: u16, mode: InputMode, mixer: bool) -> ClientApp {
             .to_owned();
     }
     let mut app = ClientApp::with_settings(settings, false);
-    app.view = view;
+    app.view = match page {
+        Page::Setup => View::Setup,
+        Page::Mixer | Page::Input => View::Send,
+        Page::Hear => View::Hear,
+        Page::Diagnostics => View::Diagnostics,
+    };
+    app.input_open = page == Page::Input;
     app.devices.inputs = vec![DeviceInfo {
         name: "test".into(),
         channels: inputs,
@@ -50,6 +68,14 @@ fn app(view: View, inputs: u16, mode: InputMode, mixer: bool) -> ClientApp {
 /// Draws a few frames in a window of `size`; returns the height the view used
 /// beyond what the window offers.
 fn excess_height(app: &mut ClientApp, size: Vec2) -> f32 {
+    draw_frames(app, size, |app, ui| app.page(ui))
+}
+
+fn draw_frames(
+    app: &mut ClientApp,
+    size: Vec2,
+    draw: impl Fn(&mut ClientApp, &mut egui::Ui) -> f32,
+) -> f32 {
     let ctx = egui::Context::default();
     super::apply_style(&ctx);
     crate::instrument_pictures::install(&ctx);
@@ -60,7 +86,7 @@ fn excess_height(app: &mut ClientApp, size: Vec2) -> f32 {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| excess = app.page(ui));
+        let mut output = ctx.run_ui(input, |ui| excess = draw(app, ui));
         output.textures_delta.clear();
     }
     excess
@@ -68,11 +94,17 @@ fn excess_height(app: &mut ClientApp, size: Vec2) -> f32 {
 
 const MODES: [InputMode; 3] = [InputMode::Mono, InputMode::Stereo, InputMode::Split];
 
+/// In every language: some say the same thing with longer words.
 fn assert_fits(app: &mut ClientApp, size: Vec2, case: &str) {
-    let excess = excess_height(app, size);
-    assert!(excess <= 0.5, "{case}: {excess} points too high");
-    let overflows = OVERFLOWS.take();
-    assert!(overflows.is_empty(), "{case}: {overflows:#?}");
+    for language in lang::all() {
+        lang::choose(language.code);
+        let code = language.code;
+        let excess = excess_height(app, size);
+        assert!(excess <= 0.5, "{code}, {case}: {excess} points too high");
+        let overflows = OVERFLOWS.take();
+        assert!(overflows.is_empty(), "{code}, {case}: {overflows:#?}");
+    }
+    lang::choose("en");
 }
 
 #[test]
@@ -80,10 +112,46 @@ fn setup_fits_the_default_window_without_scrolling() {
     for size in [WINDOW, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
         for (inputs, mixer) in [(1, false), (2, false), (2, true), (18, true)] {
             for mode in MODES {
-                let mut app = app(View::Setup, inputs, mode, mixer);
+                let mut app = app(Page::Setup, inputs, mode, mixer);
                 let case = format!("{inputs} inputs, mixer {mixer}, {mode:?}, {size:?}");
                 assert_fits(&mut app, size, &case);
             }
+        }
+    }
+}
+
+#[test]
+fn the_last_line_of_the_cards_is_at_the_bottom_of_the_window() {
+    let bottom = |page, size: Vec2| {
+        let mut app = app(page, 2, InputMode::Mono, false);
+        let ctx = egui::Context::default();
+        super::apply_style(&ctx);
+        let mut found = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.page(ui);
+            });
+            output.textures_delta.clear();
+            for s in &output.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if t.galley.text() == "Credits and licences" {
+                        found = t.visual_bounding_rect().bottom();
+                    }
+                }
+            }
+        }
+        size.y - found
+    };
+    let expected = bottom(Page::Setup, WINDOW);
+    // Under it: the margin and the status bar.
+    assert!(expected > 0.0 && expected < 60.0, "{expected}");
+    for size in [vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
+        for page in [Page::Setup, Page::Diagnostics] {
+            assert!((bottom(page, size) - expected).abs() < 1.0, "{page:?}");
         }
     }
 }
@@ -95,7 +163,7 @@ fn the_mixer_fits_the_window_without_scrolling() {
     for size in [WINDOW, low, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
         for inputs in [1, 2, 8, 18] {
             for mode in MODES {
-                let mut app = app(View::Mixer, inputs, mode, true);
+                let mut app = app(Page::Mixer, inputs, mode, true);
                 assert_fits(
                     &mut app,
                     size,
@@ -108,21 +176,115 @@ fn the_mixer_fits_the_window_without_scrolling() {
 
 #[test]
 fn a_narrow_window_stacks_the_setup_cards() {
-    let mut app = app(View::Setup, 8, InputMode::Split, false);
+    let mut app = app(Page::Setup, 8, InputMode::Split, false);
     let excess = excess_height(&mut app, MIN_WINDOW);
     assert!(excess > 0.0, "the view scrolls");
     let overflows = OVERFLOWS.take();
     assert!(overflows.is_empty(), "{overflows:#?}");
 }
 
+/// A band of `musicians`, the first one sending two tracks, the second one muted by an admin.
+fn band(musicians: usize) -> crate::net::Band {
+    let names = [
+        "alice",
+        "a musician with a long name",
+        "bob",
+        "chloé",
+        "dan",
+    ];
+    let members: Vec<_> = (0..musicians)
+        .map(|i| (i as u16 + 1, names[i % names.len()], i == 0, i == 1))
+        .collect();
+    // Every instrument, in the biggest one.
+    let all = nmp_core::instrument::Instrument::ALL;
+    super::hear_view::tests::band_playing(&members, |id| all[usize::from(id) % all.len()])
+}
+
 #[test]
-fn the_mixer_view_closes_with_the_mixer() {
-    let mut app = app(View::Mixer, 8, InputMode::Stereo, true);
-    excess_height(&mut app, WINDOW);
-    assert_eq!(app.view, View::Mixer);
-    app.settings.mixer = false;
-    excess_height(&mut app, WINDOW);
-    assert_eq!(app.view, View::Setup);
+fn the_personal_mix_fits_the_window_without_scrolling() {
+    let low = vec2(WINDOW.x, 520.0);
+    for size in [WINDOW, low, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
+        for stereo in [true, false] {
+            // Not connected.
+            let mut app = app(Page::Hear, 2, InputMode::Mono, false);
+            app.settings.stereo_mix = stereo;
+            assert_fits(&mut app, size, &format!("offline, {size:?}"));
+            app.state = practicing(&app);
+            assert_fits(&mut app, size, &format!("practice, {size:?}"));
+            // The strips, in the room the view gives them; and with an older server.
+            let bands = [0, 1, 3, 20].map(|n| Some(band(n)));
+            let languages = lang::all().iter().map(|l| l.code);
+            let cases = languages.flat_map(|l| bands.iter().chain([&None]).map(move |b| (l, b)));
+            for (language, band) in cases {
+                lang::choose(language);
+                let strips = |app: &mut ClientApp, ui: &mut egui::Ui| {
+                    let room = vec2(size.x - 24.0, size.y - 170.0);
+                    super::widgets::card(ui, room, |ui| {
+                        app.mix_strips(ui, band.as_ref(), band.is_none());
+                    });
+                    0.0
+                };
+                draw_frames(&mut app, size, strips);
+                let overflows = OVERFLOWS.take();
+                assert!(overflows.is_empty(), "{language}, {size:?}: {overflows:#?}");
+            }
+            lang::choose("en");
+        }
+    }
+    // Narrow: the headphones take four rows, and the view may scroll.
+    let mut app = app(Page::Hear, 2, InputMode::Mono, false);
+    excess_height(&mut app, MIN_WINDOW);
+    let overflows = OVERFLOWS.take();
+    assert!(overflows.is_empty(), "{overflows:#?}");
+}
+
+#[test]
+fn ten_strips_of_the_personal_mix_fit_the_default_window() {
+    // Five musicians, the four sources and oneself.
+    let room = WINDOW.x - 2.0 * (MARGIN + EDGE) - mixer_strip::SCALE_WIDTH;
+    let strip = mixer_strip::strip_width(room, 10);
+    assert!(10.0 * strip + 9.0 * mixer_strip::GAP <= room + 0.1);
+}
+
+#[test]
+fn an_input_of_the_mixer_opens_on_its_effects_and_closes() {
+    let mut app = app(Page::Mixer, 8, InputMode::Split, true);
+    app.open_effects(3);
+    assert!(app.input_open && app.view == View::Send);
+    assert_eq!(app.effects_input, 3);
+    assert_fits(&mut app, WINDOW, "input 4");
+    // The musician goes back to all the strips.
+    let ctx = egui::Context::default();
+    super::apply_style(&ctx);
+    crate::instrument_pictures::install(&ctx);
+    super::sounds::tests::draw(&mut app, &ctx, Some("All inputs"));
+    assert!(!app.input_open);
+    assert_fits(&mut app, WINDOW, "all the strips");
+}
+
+/// Forgotten, it is sent to the whole band: it is said in every view.
+#[test]
+fn the_test_tone_is_said_everywhere() {
+    for page in [
+        Page::Setup,
+        Page::Mixer,
+        Page::Input,
+        Page::Hear,
+        Page::Diagnostics,
+    ] {
+        for practice in [false, true] {
+            let mut app = app(page, 8, InputMode::Split, true);
+            app.test_tone = true;
+            if practice {
+                app.state = practicing(&app);
+            }
+            let ctx = egui::Context::default();
+            super::apply_style(&ctx);
+            crate::instrument_pictures::install(&ctx);
+            super::sounds::tests::draw(&mut app, &ctx, Some("Test tone on"));
+            assert_eq!(app.view, View::Diagnostics, "{page:?}");
+        }
+    }
 }
 
 #[test]
@@ -135,7 +297,7 @@ fn eight_strips_fit_the_default_window() {
 
 #[test]
 fn a_card_dragged_by_its_grip_lands_where_it_is_dropped() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     let ctx = egui::Context::default();
     super::apply_style(&ctx);
     crate::instrument_pictures::install(&ctx);
@@ -164,35 +326,69 @@ fn a_card_dragged_by_its_grip_lands_where_it_is_dropped() {
         slot.expect("card drawn").rect
     };
     // Cards of Diagnostics are not landing places of Setup.
-    assert_eq!(app.drop_slots.len(), 4);
-    let grip = place(&app, Card::Hear).min + vec2(EDGE + 5.0, EDGE + 13.0);
+    assert_eq!(app.drop_slots.len(), 3);
+    let grip = place(&app, Card::Audio).min + vec2(EDGE + 5.0, EDGE + 13.0);
     let target = place(&app, Card::Session).center_top() + vec2(0.0, 20.0);
     frame(&mut app, vec![egui::Event::PointerMoved(grip)]);
     frame(&mut app, vec![button(grip, true)]);
     frame(&mut app, vec![egui::Event::PointerMoved(target)]);
-    assert_eq!(app.drag, Some(Card::Hear));
+    assert_eq!(app.drag, Some(Card::Audio));
     frame(&mut app, vec![egui::Event::PointerMoved(target)]);
     frame(&mut app, vec![button(target, false)]);
     assert_eq!(app.drag, None);
     let left = app.settings.layout.cards(Zone::Left);
-    assert_eq!(left, [Card::Hear, Card::Session, Card::Audio]);
+    assert_eq!(left, [Card::Audio, Card::Session]);
+}
+
+/// Name, switch and words alike: no need to find the right spot. The switch still works.
+#[test]
+fn the_connection_settings_explain_themselves_under_the_mouse() {
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
+    let mut mouse = Mouse::new(0.0);
+    mouse.frame(&mut app, 0.0, None);
+    mouse.frame(&mut app, 0.1, None);
+    let slot = app
+        .drop_slots
+        .iter()
+        .find(|s| s.card == Some(Card::Quality));
+    let card = slot.expect("card drawn").rect;
+    let column = (card.width() - 2.0 * EDGE) / 3.0;
+    let (name, control) = (card.bottom() - EDGE - 39.0, card.bottom() - EDGE - 13.0);
+    let mut time = 1.0;
+    for (i, tip) in ["ready to be played", "half the download", "round trip"]
+        .into_iter()
+        .enumerate()
+    {
+        let left = card.left() + EDGE + i as f32 * column + 12.0;
+        for at in [(left, name), (left + 4.0, control), (left + 45.0, control)] {
+            mouse.pos = at.into();
+            // The tip only comes once the mouse rests.
+            for _ in 0..8 {
+                time += 0.5;
+                mouse.frame(&mut app, time, None);
+            }
+            assert!(mouse.shown.borrow().contains(tip), "no tip at {at:?}");
+        }
+    }
+    let before = app.settings.self_monitor;
+    mouse.pos.x = card.left() + EDGE + 2.0 * column + 20.0;
+    mouse.click(&mut app, time + 1.0);
+    assert_ne!(app.settings.self_monitor, before);
 }
 
 #[test]
 fn cards_side_by_side_line_up_in_every_mode() {
     for mixer in [false, true] {
         for mode in MODES {
-            let mut app = app(View::Setup, 8, mode, mixer);
+            let mut app = app(Page::Setup, 8, mode, mixer);
             excess_height(&mut app, WINDOW);
             let place = |card| {
                 let slot = app.drop_slots.iter().find(|s| s.card == Some(card));
                 slot.expect("card drawn").rect.y_range()
             };
-            for (left, right) in [(Card::Session, Card::Send), (Card::Audio, Card::Hear)] {
-                let (l, r) = (place(left), place(right));
-                let off = (l.min - r.min).abs().max((l.max - r.max).abs());
-                assert!(off < 0.5, "{mode:?}, mixer {mixer}: {l:?} {r:?}");
-            }
+            let (l, r) = (place(Card::Session), place(Card::Audio));
+            let off = (l.min - r.min).abs().max((l.max - r.max).abs());
+            assert!(off < 0.5, "{mode:?}, mixer {mixer}: {l:?} {r:?}");
         }
     }
 }
@@ -201,6 +397,10 @@ fn cards_side_by_side_line_up_in_every_mode() {
 struct Mouse {
     ctx: egui::Context,
     pos: egui::Pos2,
+    /// Where it was: a tip only comes when nothing says that it moves.
+    was: Cell<Option<egui::Pos2>>,
+    /// Every text of the last frame.
+    shown: RefCell<String>,
 }
 
 impl Mouse {
@@ -210,11 +410,20 @@ impl Mouse {
         super::apply_style(&ctx);
         crate::instrument_pictures::install(&ctx);
         let pos = egui::pos2(WINDOW.x - from_right, 26.0);
-        Self { ctx, pos }
+        let shown = RefCell::default();
+        let was = Cell::default();
+        Self {
+            ctx,
+            pos,
+            was,
+            shown,
+        }
     }
 
     fn frame(&self, app: &mut ClientApp, time: f64, pressed: Option<bool>) {
-        let mut events = vec![egui::Event::PointerMoved(self.pos)];
+        let moved = self.was.replace(Some(self.pos)) != Some(self.pos);
+        let mut events = Vec::new();
+        events.extend(moved.then_some(egui::Event::PointerMoved(self.pos)));
         events.extend(pressed.map(|pressed| egui::Event::PointerButton {
             pos: self.pos,
             button: egui::PointerButton::Primary,
@@ -231,6 +440,11 @@ impl Mouse {
             app.page(ui);
         });
         output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        });
+        *self.shown.borrow_mut() = texts.collect::<Vec<_>>().join("\n");
     }
 
     fn click(&self, app: &mut ClientApp, time: f64) {
@@ -245,7 +459,7 @@ const PRACTICE: f32 = 172.0;
 
 #[test]
 fn a_double_click_on_connect_does_not_cancel_the_connection() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     let mouse = Mouse::new(CONNECT);
     mouse.frame(&mut app, 1.0, None);
     // As the first click on Connect leaves it (no network in this test).
@@ -267,7 +481,7 @@ fn practicing(app: &ClientApp) -> State {
 fn connect_waits_for_the_end_of_practice() {
     let (connect, practice) = (Mouse::new(CONNECT), Mouse::new(PRACTICE));
     // The driver is looked for: a click is only noted, no sound card is opened here.
-    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    let mut app = app(Page::Input, 2, InputMode::Mono, false);
     let (_devices, rx) = std::sync::mpsc::channel();
     app.await_listing(rx, false);
     for (mouse, asked) in [(&connect, Start::Session), (&practice, Start::Practice)] {
@@ -297,7 +511,7 @@ fn connect_waits_for_the_end_of_practice() {
 /// the devices are there, the session must not end for practice.
 #[test]
 fn a_click_that_waited_does_not_end_a_session() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     let (_server, answer) = std::sync::mpsc::channel();
     for (state, starts) in [
         (State::Idle, Some(Start::Practice)),
@@ -316,7 +530,7 @@ fn a_click_that_waited_does_not_end_a_session() {
 /// Practice is heard whatever the local monitor, whose settings come back after it.
 #[test]
 fn practice_has_its_own_volume() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     app.settings.monitor_gain = 0.0;
     app.settings.monitor_reverb_only = true;
     let heard = |app: &mut ClientApp| {
@@ -337,7 +551,7 @@ fn practice_has_its_own_volume() {
 
 #[test]
 fn a_driver_error_ends_practice() {
-    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    let mut app = app(Page::Input, 2, InputMode::Mono, false);
     app.state = practicing(&app);
     app.poll_practice();
     assert!(app.playing() && app.error.is_none());
@@ -359,13 +573,19 @@ fn a_driver_error_ends_practice() {
 
 #[test]
 fn the_views_fit_in_practice() {
-    for view in [View::Setup, View::Mixer, View::Effects, View::Diagnostics] {
+    for view in [
+        Page::Setup,
+        Page::Mixer,
+        Page::Input,
+        Page::Hear,
+        Page::Diagnostics,
+    ] {
         for key in ["voice", "electric-guitar", "bass"] {
             let mut app = app(view, 8, InputMode::Split, true);
             app.settings.strip_instruments.fill(key.into());
             app.state = practicing(&app);
             let case = format!("{view:?}, {key}");
-            if view == View::Diagnostics {
+            if view == Page::Diagnostics {
                 excess_height(&mut app, WINDOW);
             } else {
                 assert_fits(&mut app, WINDOW, &case);
@@ -378,29 +598,9 @@ fn the_views_fit_in_practice() {
 }
 
 #[test]
-fn the_tuner_row_fits_with_the_mixer() {
-    // From no guitar at all to one on every strip.
-    for guitars in [0, 1, 2, 3, 4, 5, 8] {
-        for width in [WINDOW.x, MIN_WINDOW.x] {
-            let mut app = app(View::Setup, 8, InputMode::Stereo, true);
-            for (i, key) in app.settings.strip_instruments.iter_mut().enumerate() {
-                let guitar = i < guitars;
-                *key = if guitar { "electric-guitar" } else { "voice" }.to_owned();
-            }
-            excess_height(&mut app, vec2(width, WINDOW.y));
-            let overflows = OVERFLOWS.take();
-            assert!(
-                overflows.is_empty(),
-                "{guitars} guitars, {width}: {overflows:#?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn the_reverb_follows_the_instrument() {
     let sends = |app: &ClientApp| app.input_mix().map(|c| [c[2], c[3]]);
-    let mut app = app(View::Setup, 3, InputMode::Split, false);
+    let mut app = app(Page::Setup, 3, InputMode::Split, false);
     app.settings.instruments = ["voice".into(), "bass".into()];
     assert_eq!(sends(&app)[..2], [[0.0; 2]; 2], "off by default");
     app.settings.track_reverbs = [ReverbSend {
@@ -445,7 +645,7 @@ fn the_reverb_follows_the_instrument() {
 fn the_effects_view_follows_the_inputs() {
     // Inputs with and without effects.
     for (inputs, mixer) in [(2, false), (18, true)] {
-        let mut app = app(View::Effects, inputs, InputMode::Split, mixer);
+        let mut app = app(Page::Input, inputs, InputMode::Split, mixer);
         for input in 0..app.effect_inputs() {
             app.effects_input = input;
             assert_fits(&mut app, WINDOW, &format!("input {input}"));
@@ -458,19 +658,19 @@ fn the_effects_view_follows_the_inputs() {
         }
     }
     // The input shown goes away with the mixer.
-    let mut app = app(View::Effects, 8, InputMode::Mono, true);
+    let mut app = app(Page::Input, 8, InputMode::Mono, true);
     app.open_effects(7);
     excess_height(&mut app, WINDOW);
-    assert_eq!((app.view, app.effects_input), (View::Effects, 7));
+    assert_eq!((app.view, app.effects_input), (View::Send, 7));
     app.settings.mixer = false;
     excess_height(&mut app, WINDOW);
-    assert_eq!((app.view, app.effects_input), (View::Effects, 0));
+    assert_eq!((app.view, app.effects_input), (View::Send, 0));
 }
 
 #[test]
 fn only_some_instruments_have_an_effects_button() {
     use nmp_core::instrument::Instrument;
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     for i in Instrument::ALL {
         app.settings.instruments[0] = i.key().to_owned();
         let reverbs = |app: &mut ClientApp, on| {
@@ -493,7 +693,7 @@ fn only_some_instruments_have_an_effects_button() {
 
 #[test]
 fn the_effects_of_each_voice_reach_the_audio() {
-    let mut app = app(View::Effects, 8, InputMode::Mono, false);
+    let mut app = app(Page::Input, 8, InputMode::Mono, false);
     app.settings.instruments = ["voice".into(), "voice".into()];
     let on = |app: &ClientApp| app.input_effects().map(|e| e.compressor.on);
     app.settings.track_effects[0].compressor.on = true;
@@ -524,7 +724,7 @@ fn the_effects_of_each_voice_reach_the_audio() {
 fn each_instrument_keeps_its_own_effects() {
     use nmp_core::effects::Source;
     for mixer in [false, true] {
-        let mut app = app(View::Effects, 8, InputMode::Mono, mixer);
+        let mut app = app(Page::Input, 8, InputMode::Mono, mixer);
         let instrument = |app: &mut ClientApp, key: &str| {
             app.settings.instruments[0] = key.to_owned();
             app.settings.strip_instruments[0] = key.to_owned();
@@ -573,7 +773,7 @@ fn each_instrument_keeps_its_own_effects() {
 
 #[test]
 fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
-    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    let mut app = app(Page::Input, 2, InputMode::Mono, false);
     app.settings.track_cabinets[0] = "no such file.wav".into();
     app.settings.instruments[0] = "voice".into();
     app.send_cabinets();
@@ -602,7 +802,7 @@ fn a_cabinet_file_that_is_gone_gives_the_built_in_one() {
 
 #[test]
 fn a_cabinet_error_is_only_shown_for_its_input() {
-    let mut app = app(View::Effects, 2, InputMode::Split, false);
+    let mut app = app(Page::Input, 2, InputMode::Split, false);
     app.settings.instruments = ["electric-guitar".into(), "bass".into()];
     app.settings.track_cabinets[0] = "gone.wav".into();
     app.choose_amp(1, "Gone.nam".into());
@@ -626,7 +826,7 @@ fn a_cabinet_error_is_only_shown_for_its_input() {
 /// effects are switched off to compare, nor when the last reverb is.
 #[test]
 fn the_monitor_keeps_playing_the_tails_alone() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     app.settings.instruments[0] = "electric-guitar".into();
     app.settings.track_guitar_reverbs[0].on = true;
     app.settings.monitor_reverb_only = true;
@@ -649,7 +849,7 @@ fn the_amps_fit_with_the_offer_of_real_ones() {
         ("bass", true),
     ] {
         for size in [WINDOW, vec2(1280.0, 720.0), vec2(2560.0, 1300.0)] {
-            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            let mut app = app(Page::Input, 2, InputMode::Mono, false);
             app.settings.instruments[0] = key.into();
             assert!(app.offers_download());
             if gallery {
@@ -660,7 +860,7 @@ fn the_amps_fit_with_the_offer_of_real_ones() {
         }
         // Low or narrow: the view scrolls, but nothing is cut.
         for size in [vec2(WINDOW.x, 520.0), MIN_WINDOW] {
-            let mut app = app(View::Effects, 2, InputMode::Mono, false);
+            let mut app = app(Page::Input, 2, InputMode::Mono, false);
             app.settings.instruments[0] = key.into();
             if gallery {
                 app.open_gallery(0);
@@ -674,7 +874,7 @@ fn the_amps_fit_with_the_offer_of_real_ones() {
 
 #[test]
 fn the_longest_message_about_an_amp_fits() {
-    let mut app = app(View::Effects, 2, InputMode::Mono, false);
+    let mut app = app(Page::Input, 2, InputMode::Mono, false);
     app.settings.instruments[0] = "electric-guitar".into();
     let text = "Built-in amp used instead: this one was captured at 44.1 kHz and EpicJam \
                 plays every capture at 48 kHz. Then choose this sound again.";
@@ -691,7 +891,7 @@ fn the_longest_message_about_an_amp_fits() {
 #[test]
 fn a_guitar_and_a_bass_have_their_own_cabinet_file() {
     for mixer in [false, true] {
-        let mut app = app(View::Effects, 2, InputMode::Mono, mixer);
+        let mut app = app(Page::Input, 2, InputMode::Mono, mixer);
         for (key, file) in [("electric-guitar", "guitar.wav"), ("bass", "bass.wav")] {
             app.settings.instruments[0] = key.into();
             app.settings.strip_instruments[0] = key.into();
@@ -707,7 +907,7 @@ fn a_guitar_and_a_bass_have_their_own_cabinet_file() {
 
 #[test]
 fn showing_the_effects_changes_none_of_them() {
-    let mut app = app(View::Effects, 1, InputMode::Mono, false);
+    let mut app = app(Page::Input, 1, InputMode::Mono, false);
     app.settings.instruments[0] = "voice".into();
     let before = app.settings.track_effects[0];
     excess_height(&mut app, WINDOW);
@@ -741,11 +941,12 @@ fn the_effects_fit_in_every_view() {
     }
     effects.delay.sync = nmp_core::effects::DelaySync::DottedEighth;
     for (view, mixer) in [
-        (View::Setup, false),
-        (View::Setup, true),
-        (View::Mixer, true),
-        (View::Effects, false),
-        (View::Effects, true),
+        (Page::Setup, false),
+        (Page::Setup, true),
+        (Page::Mixer, true),
+        (Page::Input, false),
+        (Page::Input, true),
+        (Page::Hear, false),
     ] {
         for (key, mode) in ["voice", "electric-guitar", "bass", "acoustic-guitar"]
             .into_iter()
@@ -800,7 +1001,7 @@ fn the_effects_fit_in_every_view() {
 #[test]
 fn the_band_sees_the_instruments_chosen_on_the_strips() {
     use nmp_core::instrument::Instrument;
-    let mut app = app(View::Setup, 3, InputMode::Stereo, true);
+    let mut app = app(Page::Setup, 3, InputMode::Stereo, true);
     // Strip 4 has no input on this interface: its old choice must not count.
     let keys = ["kick-drum", "snare-drum", "voice", "bass"];
     for (key, k) in app.settings.strip_instruments.iter_mut().zip(keys) {
@@ -838,7 +1039,7 @@ fn listing(names: &[&str], problem: Option<&str>) -> crate::audio::Listing {
 fn a_refresh_does_not_undo_a_change_of_host() {
     // The second search succeeds, then fails.
     for fails in [false, true] {
-        let mut app = app(View::Setup, 2, InputMode::Mono, false);
+        let mut app = app(Page::Setup, 2, InputMode::Mono, false);
         app.settings.input_device = Some("Interface".into());
         let (_first, rx) = std::sync::mpsc::channel();
         app.await_listing(rx, true);
@@ -862,7 +1063,7 @@ fn a_refresh_does_not_undo_a_change_of_host() {
 
 #[test]
 fn a_switched_off_interface_keeps_its_settings() {
-    let mut app = app(View::Setup, 20, InputMode::Split, false);
+    let mut app = app(Page::Setup, 20, InputMode::Split, false);
     app.settings.input_device = Some("Interface".into());
     app.settings.input_channel = 6;
     app.settings.input_channel_2 = 7;
@@ -890,7 +1091,7 @@ fn a_switched_off_interface_keeps_its_settings() {
 
 #[test]
 fn a_forgotten_input_is_told() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     app.settings.input_device = Some("Monitor".into());
     // Looking again changes nothing: the default input is still not the one chosen.
     for _ in 0..2 {
@@ -924,7 +1125,7 @@ fn look_again(app: &mut ClientApp, names: &[&str]) -> Option<Start> {
 
 #[test]
 fn a_forgotten_input_that_is_back_is_selected_again() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     app.settings.input_device = Some("Interface".into());
     look_again(&mut app, &["Other"]);
     assert_eq!(app.settings.input_device, None);
@@ -943,7 +1144,7 @@ fn a_forgotten_input_that_is_back_is_selected_again() {
 /// Connect clicked while the devices are looked for, and the chosen input is gone.
 #[test]
 fn nobody_joins_with_another_input_without_being_told() {
-    let mut app = app(View::Setup, 2, InputMode::Mono, false);
+    let mut app = app(Page::Setup, 2, InputMode::Mono, false);
     app.settings.input_device = Some("Interface".into());
     for start in [Start::Session, Start::Practice] {
         app.start_when_listed = Some(start);

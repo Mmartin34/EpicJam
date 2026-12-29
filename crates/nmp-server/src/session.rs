@@ -2,12 +2,15 @@
 
 use crate::config::EngineConfig;
 use crate::control::{ClientSnapshot, ClientUpdate, DiagSnapshot};
-use crate::mixer::{pan_gains, split_gains, stereo_gains, Gains};
+use crate::mixer::{pan_gains, split_gains, stereo_gains, Gains, SourceGains, MUTED};
 use nmp_core::audio::{FRAMES_PER_SECOND, FRAME_DURATION_US, FRAME_SIZE};
 use nmp_core::auth::Key;
 use nmp_core::codec::{CodecError, CodecId};
 use nmp_core::diag::{ppm_to_wire, LatencyReport, ServerDiag, NA};
 use nmp_core::dsp::{peak, to_dbfs};
+use nmp_core::hear::{
+    self, BandMember, HearMember, Level, Source, HEAR_MYSELF, MAX_GAIN, MAX_MEMBERS,
+};
 use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
@@ -47,27 +50,36 @@ pub struct ClientSession {
     pub addr: SocketAddr,
     pub name: String,
     pub last_seen: Instant,
+    /// In the recording: fader, position (-1 left .. +1 right) and whether it is there.
+    /// Of track 1 when the uplink is split.
     pub gain: f32,
-    pub muted: bool,
+    pub pan: f32,
+    pub recorded: bool,
+    /// Nobody hears this musician, nor does the recording (an admin's choice).
+    pub muted_for_all: bool,
     /// Include the client's own signal in its return mix (latency tests, or no local monitoring).
     pub self_monitor: bool,
+    /// How this musician hears the others, where it is not at 0 dB in the middle.
+    hear: Vec<HearMember>,
+    /// How they hear the drums, the sequence and the clicks.
+    hear_sources: SourceGains,
+    /// Last `Hear` applied; `None`: a client without personal volumes.
+    hear_seq: Option<u32>,
     /// Authenticates this client's packets (see `nmp_core::auth::session_key`).
     session_key: Key,
-    /// Position in the stereo mix (-1 left .. +1 right).
-    pub pan: f32,
     /// Receives the stereo mix (2x downlink bandwidth) rather than the mono fold-down:
     /// the client's choice (`FLAG_MONO_MIX` at join, then `PING_MONO_MIX`).
     pub stereo: bool,
     /// The uplink carries two independent mono tracks (left and right inputs).
     split: bool,
-    /// Track 2 of a split uplink (track 1 uses `gain`, `muted`, `pan`).
+    /// The same for track 2 of a split uplink.
     pub gain_2: f32,
-    pub muted_2: bool,
     pub pan_2: f32,
-    /// Input gain of each track as reported by the client (dB): the console's GAIN
-    /// knobs. The client applies it before sending, so it is not applied here.
+    pub recorded_2: bool,
+    /// Input gain of each track as reported by the client (dB). It applies it before
+    /// sending, so it is not applied here: only a soundcheck needs to know it.
     pub input_gain_db: [f32; 2],
-    /// GAIN change waiting for the client's acknowledgement: (seq, wire gains).
+    /// Input gain change waiting for the client's acknowledgement: (seq, wire gains).
     gain_cmd: Option<(u8, [i16; 2])>,
     gain_seq: u8,
     /// Soundcheck: loudness of each track while it runs, then its results.
@@ -132,15 +144,19 @@ impl ClientSession {
             name: name.to_owned(),
             last_seen: Instant::now(),
             gain: 1.0,
-            muted: false,
-            self_monitor: flags & FLAG_SELF_MONITOR != 0,
-            session_key,
             pan: 0.0,
+            recorded: true,
+            muted_for_all: false,
+            self_monitor: flags & FLAG_SELF_MONITOR != 0,
+            hear: Vec::with_capacity(MAX_MEMBERS),
+            hear_sources: [1.0; Source::COUNT],
+            hear_seq: None,
+            session_key,
             stereo: flags & FLAG_MONO_MIX == 0,
             split: flags & FLAG_SPLIT_TRACKS != 0,
             gain_2: 1.0,
-            muted_2: false,
             pan_2: 0.0,
+            recorded_2: true,
             input_gain_db: [0.0; 2],
             gain_cmd: None,
             gain_seq: 0,
@@ -291,30 +307,20 @@ impl ClientSession {
         info
     }
 
-    /// GAIN knob of the console: new input gain (dB) of `track` (0 or 1).
-    pub fn set_input_gain(&mut self, track: usize, db: f32) {
-        if track > 1 || !db.is_finite() {
-            return;
-        }
-        let mut gains = self.gain_cmd.map_or([GAIN_UNCHANGED; 2], |(_, g)| g);
-        gains[track] = gain_to_wire(db.clamp(loudness::MIN_GAIN_DB, loudness::MAX_GAIN_DB));
-        self.queue_gains(gains);
-    }
-
     fn queue_gains(&mut self, gains: [i16; 2]) {
         // 0 is "nothing applied yet" in the client's acknowledgements.
         self.gain_seq = self.gain_seq.wrapping_add(1).max(1);
         self.gain_cmd = Some((self.gain_seq, gains));
     }
 
-    /// The GAIN change to (re)send until the client acknowledges it.
+    /// The input gain change to (re)send until the client acknowledges it.
     pub fn pending_gain(&self) -> Option<Packet<'static>> {
         self.gain_cmd
             .map(|(seq, gains)| Packet::GainSet { seq, gains })
     }
 
     /// Handles a ping: records the client's choices (local click, return mix,
-    /// instruments) and input gains, the acknowledgement of a GAIN change, the
+    /// instruments) and input gains, the acknowledgement of a gain change, the
     /// downlink mode it wants and, at most once per report interval, updates the
     /// uplink decision. Returns the uplink mode to request in the pong.
     pub fn on_ping(&mut self, ping: PingFields, now: Instant) -> LinkMode {
@@ -405,22 +411,99 @@ impl ClientSession {
         &self.frame
     }
 
-    /// Gains actually applied in the mix: faders, pans and mutes (zero when muted).
-    /// The GAIN knob is not here: the client applies it before sending.
-    /// A split uplink places each of its two tracks on its own.
-    pub fn mix_gains(&self) -> Gains {
-        let fader = |gain: f32, muted: bool| if muted { 0.0 } else { gain };
-        let track1 = pan_gains(fader(self.gain, self.muted), self.pan);
+    /// This musician with each track at its own level. A split uplink places each of its
+    /// two tracks on its own.
+    pub fn gains_at(&self, tracks: [Level; 2]) -> Gains {
+        if self.muted_for_all {
+            return MUTED;
+        }
+        let [track1, track2] = tracks.map(|t| pan_gains(t.gain, t.pan));
         if self.split {
-            let track2 = pan_gains(fader(self.gain_2, self.muted_2), self.pan_2);
             split_gains(track1, track2)
         } else {
             stereo_gains(track1)
         }
     }
 
+    /// As heard by someone who changed nothing: 0 dB, in the middle.
+    pub fn plain_gains(&self) -> Gains {
+        self.gains_at([Level::default(); 2])
+    }
+
+    /// In the recording.
+    pub fn record_gains(&self) -> Gains {
+        let level = |gain: f32, pan: f32, recorded: bool| Level {
+            gain: if recorded { gain } else { 0.0 },
+            pan,
+        };
+        self.gains_at([
+            level(self.gain, self.pan, self.recorded),
+            level(self.gain_2, self.pan_2, self.recorded_2),
+        ])
+    }
+
+    /// The volumes chosen by this musician (`Packet::Hear`). Returns true for the first
+    /// ones of the session. `sources`, `members`: as received.
+    pub fn on_hear(
+        &mut self,
+        seq: u32,
+        flags: u8,
+        sources: [u16; Source::COUNT],
+        members: &[u8],
+    ) -> bool {
+        let first = self.hear_seq.is_none();
+        // One overtaken by a later one must not undo it.
+        if (self.hear_seq).is_some_and(|last| seq.wrapping_sub(last) as i32 <= 0) {
+            return false;
+        }
+        self.hear_seq = Some(seq);
+        self.self_monitor = flags & HEAR_MYSELF != 0;
+        self.hear_sources = sources.map(hear::gain_from_wire);
+        // Never more than the capacity: nothing is allocated.
+        self.hear.clear();
+        self.hear
+            .extend(HearMember::decode_all(members).filter(|m| !m.is_default()));
+        first
+    }
+
+    /// Musicians this one does not hear at 0 dB in the middle.
+    pub fn hear(&self) -> &[HearMember] {
+        &self.hear
+    }
+
+    /// The client has personal volumes: it is told who plays.
+    pub fn wants_band(&self) -> bool {
+        self.hear_seq.is_some()
+    }
+
+    /// Volumes of the drums, the sequence and the clicks for this musician.
+    pub fn source_gains(&self) -> SourceGains {
+        let mut gains = self.hear_sources;
+        if self.local_click {
+            gains[Source::Metronome as usize] = 0.0;
+        }
+        gains
+    }
+
+    /// What the others are told about this musician.
+    pub fn band_member(&self) -> BandMember<'_> {
+        let levels = if self.muted_for_all {
+            [f32::NEG_INFINITY; 2]
+        } else {
+            [to_dbfs(self.peak), to_dbfs(self.peak_2)]
+        };
+        BandMember {
+            id: self.id,
+            split: self.split,
+            muted: self.muted_for_all,
+            levels,
+            instruments: self.instruments.map(Instrument::to_wire),
+            name: &self.name,
+        }
+    }
+
     pub fn apply(&mut self, update: ClientUpdate) {
-        let gain = |g: Option<f32>| g.filter(|g| g.is_finite()).map(|g| g.clamp(0.0, 2.0));
+        let gain = |g: Option<f32>| g.filter(|g| g.is_finite()).map(|g| g.clamp(0.0, MAX_GAIN));
         let pan = |p: Option<f32>| p.filter(|p| p.is_finite()).map(|p| p.clamp(-1.0, 1.0));
         if let Some(g) = gain(update.gain) {
             self.gain = g;
@@ -428,14 +511,11 @@ impl ClientSession {
         if let Some(g) = gain(update.gain_2) {
             self.gain_2 = g;
         }
-        if let Some(m) = update.muted {
-            self.muted = m;
+        if let Some(r) = update.recorded {
+            self.recorded = r;
         }
-        if let Some(m) = update.muted_2 {
-            self.muted_2 = m;
-        }
-        if let Some(s) = update.self_monitor {
-            self.self_monitor = s;
+        if let Some(r) = update.recorded_2 {
+            self.recorded_2 = r;
         }
         if let Some(p) = pan(update.pan) {
             self.pan = p;
@@ -454,21 +534,20 @@ impl ClientSession {
             id: self.id,
             name: self.name.clone(),
             addr: self.addr.to_string(),
+            muted_for_all: self.muted_for_all,
             gain: self.gain,
-            muted: self.muted,
-            self_monitor: self.self_monitor,
+            recorded: self.recorded,
             pan: self.pan,
             stereo: self.stereo,
             stereo_input: self.stereo_input(),
             split: self.split,
             gain_2: self.gain_2,
-            muted_2: self.muted_2,
+            recorded_2: self.recorded_2,
             pan_2: self.pan_2,
             level_dbfs_2: to_dbfs(self.peak_2),
             clipping: self
                 .clipped_us
                 .map(|at| at.is_some_and(|at| self.tick_us.saturating_sub(at) < CLIP_HOLD_US)),
-            input_gain_db: self.input_gain_db,
             soundcheck_change_db: self.soundcheck.map_or([None; 2], |s| {
                 s.change
                     .map(|c| (c != GAIN_UNCHANGED).then(|| gain_from_wire(c)))
@@ -651,6 +730,65 @@ mod tests {
         );
         assert!(s.clipped_us[0].is_some(), "the console's CLIP light");
         assert_eq!(s.finish_soundcheck().warnings[0] & WARN_CLIP, WARN_CLIP);
+    }
+
+    #[test]
+    fn personal_volumes_are_applied_in_order_and_without_allocating() {
+        let mut s = session();
+        assert!(!s.wants_band());
+        let quieter = |id| HearMember {
+            id,
+            tracks: [
+                Level {
+                    gain: 0.5,
+                    pan: 0.0,
+                },
+                Level::default(),
+            ],
+        };
+        let mut members = Vec::new();
+        quieter(4).encode(&mut members);
+        let half = hear::gain_to_wire(0.5);
+        assert!(s.on_hear(u32::MAX, HEAR_MYSELF, [half; 4], &members));
+        assert!(s.wants_band() && s.self_monitor);
+        assert_eq!(s.hear(), [quieter(4)]);
+        // The next one, after the counter wrapped; then the first again, late.
+        assert!(
+            !s.on_hear(0, 0, [half; 4], &[]),
+            "told apart from the first"
+        );
+        assert!(s.hear().is_empty() && !s.self_monitor);
+        s.on_hear(u32::MAX, 0, [half; 4], &members);
+        assert!(s.hear().is_empty(), "an old packet undid the new one");
+        // A local click replaces the server's metronome.
+        s.local_click = true;
+        assert_eq!(s.source_gains(), [0.5, 0.5, 0.5, 0.0]);
+
+        let capacity = s.hear.capacity();
+        let mut many = Vec::new();
+        (0..300).for_each(|id| quieter(id).encode(&mut many));
+        s.on_hear(1, 0, [half; 4], &many);
+        assert_eq!((s.hear().len(), s.hear.capacity()), (MAX_MEMBERS, capacity));
+    }
+
+    #[test]
+    fn faders_are_for_the_recording_and_an_admin_mute_for_all() {
+        let mut s = session();
+        s.apply(ClientUpdate {
+            gain: Some(0.5),
+            recorded: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(s.record_gains(), MUTED);
+        assert_eq!(s.plain_gains(), stereo_gains([1.0, 1.0]));
+        s.apply(ClientUpdate {
+            recorded: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(s.record_gains(), stereo_gains([0.5, 0.5]));
+        s.muted_for_all = true;
+        assert_eq!((s.record_gains(), s.plain_gains()), (MUTED, MUTED));
+        assert!(s.band_member().muted);
     }
 
     #[test]

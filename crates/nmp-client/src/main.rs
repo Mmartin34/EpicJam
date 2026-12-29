@@ -17,6 +17,10 @@
 // client is double-clicked. CLI subcommands re-attach to the terminal (see `console`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// First: its `t!` is used by the modules below.
+#[macro_use]
+mod lang;
+
 #[cfg(windows)]
 mod asio_drivers;
 mod audio;
@@ -27,6 +31,7 @@ mod diag;
 #[cfg(target_os = "linux")]
 mod forced_quantum;
 mod gui;
+mod hear;
 mod history;
 mod instrument_pictures;
 mod launcher;
@@ -126,7 +131,7 @@ struct RunArgs {
     /// Keep the jitter buffer fixed instead of following the late-arrival statistics.
     #[arg(long)]
     no_auto_jitter: bool,
-    /// Input gain in dB (-40..+24), the console's GAIN knob (track 1, or the only one).
+    /// Input gain in dB (-40..+24), also set by a soundcheck (track 1, or the only one).
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     input_gain_db: f32,
     /// Input gain of track 2 in dB (`--split-tracks`).
@@ -380,6 +385,9 @@ fn start_session(args: RunArgs) -> Result<Session> {
     )?;
     session.set_local_click(local_click, click_offset_ms);
     session.set_mono_mix(mono_mix);
+    // Everything at 0 dB. The server only tells those who ask who plays, and that an admin
+    // muted them: once is not enough, a packet may be lost.
+    session.set_hear(&hear::HearPrefs::default(), args.self_monitor);
     session.set_silence_frames(!args.no_silence_frames);
     session.set_instruments(instruments);
     if let Some(i) = session.stream_info() {
@@ -426,7 +434,12 @@ fn run(args: RunArgs, shutdown: Arc<AtomicBool>) -> Result<()> {
             bail!("{why}. Session closed.");
         }
         println!(
-            "RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | dropouts {} in {} s | lost {} late {} underruns {} recovered {} dropped {}{}",
+            "{}RTT {:6.2} ms | {} | link up {} down {} | jitter buffer {}/{} ({:.1} ms{}) | dropouts {} in {} s | lost {} late {} underruns {} recovered {} dropped {}{}",
+            if s.muted_by_admin {
+                "MUTED BY AN ADMIN | "
+            } else {
+                ""
+            },
             s.rtt_ms.unwrap_or(0.0),
             if s.stereo { "stereo" } else { "mono" },
             s.up_codec,

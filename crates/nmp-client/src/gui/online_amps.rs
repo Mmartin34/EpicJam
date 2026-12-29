@@ -9,6 +9,7 @@ use super::amps::SHELF;
 use super::palette::*;
 use super::{card_frame, ClientApp};
 use crate::captured_amp::MAX_FILE_BYTES;
+use crate::lang;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -103,7 +104,7 @@ impl OnlineAmp {
     }
 
     fn fetch(&self, agent: &ureq::Agent) -> Result<Vec<u8>, String> {
-        let failed = |e: ureq::Error| format!("cannot download it ({e})");
+        let failed = |e: ureq::Error| t!("download.failed", error = e);
         let mut answer = agent.get(self.url()).call().map_err(failed)?;
         let body = answer.body_mut().with_config().limit(MAX_FILE_BYTES);
         body.read_to_vec().map_err(failed)
@@ -114,7 +115,7 @@ impl OnlineAmp {
         let sha256 = nmp_core::fingerprint::sha256(bytes);
         let sha256: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
         if sha256 != self.sha256 {
-            return Err("not the expected file".to_owned());
+            return Err(t!("download.unexpected").to_owned());
         }
         let target = folder.join(self.name);
         if target.exists() {
@@ -125,7 +126,7 @@ impl OnlineAmp {
         let done = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &target));
         done.map_err(|e| {
             let _ = std::fs::remove_file(&part);
-            format!("cannot save it ({e})")
+            t!("download.not_saved", error = e)
         })
     }
 }
@@ -209,8 +210,10 @@ impl ClientApp {
     /// What the button that opens the dialog says.
     pub(super) fn download_label(&self) -> String {
         match &self.download.state {
-            State::Running { saved, total, .. } => format!("Downloading: {saved} of {total}"),
-            _ => format!("Download {} real amps", missing(&self.amps.folder()).len()),
+            State::Running { saved, total, .. } => {
+                t!("download.running", saved = saved, total = total)
+            }
+            _ => lang::count("download.offer", missing(&self.amps.folder()).len(), &[]),
         }
     }
 
@@ -250,7 +253,7 @@ impl ClientApp {
                 Ok(News::Saved(n)) => *saved = n,
                 Ok(News::Ended(result)) => break result,
                 Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => break Err("interrupted".to_owned()),
+                Err(TryRecvError::Disconnected) => break Err(t!("download.interrupted").to_owned()),
             }
         };
         self.download.state = State::Ended(result);
@@ -274,31 +277,28 @@ impl ClientApp {
             .frame(card_frame())
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(RichText::new("Download captured amps").size(15.0).color(FG));
+                ui.label(RichText::new(t!("download.title")).size(15.0).color(FG));
                 ui.add_space(4.0);
                 let count = missing(&self.amps.folder()).len();
                 about(ui, count);
                 ui.add_space(8.0);
                 let (action, close) = match &self.download.state {
-                    State::Asking => (Some("Download"), "Cancel"),
+                    State::Asking => (Some(t!("download.start")), t!("header.cancel")),
                     State::Running { saved, total, .. } => {
                         let part = *saved as f32 / (*total).max(1) as f32;
-                        let text = format!("{saved} of {total}");
+                        let text = t!("download.progress", saved = saved, total = total);
                         ui.add(egui::ProgressBar::new(part).text(text));
-                        (None, "Hide")
+                        (None, t!("dialog.hide"))
                     }
                     State::Ended(Ok(())) => {
                         // The captures are at 48 kHz, the rate the chain runs at whatever
                         // the interface runs at: they play as soon as they are here.
-                        ui.label(
-                            RichText::new("Done. Your ready-made sounds now play their real amps.")
-                                .color(OK),
-                        );
-                        (None, "Close")
+                        ui.label(RichText::new(t!("download.done")).color(OK));
+                        (None, t!("dialog.close"))
                     }
                     State::Ended(Err(e)) => {
                         ui.label(RichText::new(e).color(WARN));
-                        (Some("Try again"), "Close")
+                        (Some(t!("download.retry")), t!("dialog.close"))
                     }
                 };
                 ui.add_space(6.0);
@@ -324,25 +324,24 @@ fn about(ui: &mut Ui, count: usize) {
     let muted = |text: String| RichText::new(text).size(12.5).color(MUTED);
     if count > 0 {
         let megabytes = (count as f32 * 0.42).max(1.0);
-        ui.label(muted(format!(
-            "{count} real amps for guitar and bass, about {megabytes:.0} MB. The ready-made sounds \
-             were set for some of them, and use the built-in amp without them."
+        ui.label(muted(lang::count(
+            "download.about",
+            count,
+            &[("megabytes", &format_args!("{megabytes:.0}"))],
         )));
     }
     ui.add_space(4.0);
     let mut authors: Vec<&str> = ALL.iter().map(|amp| amp.author).collect();
     authors.sort_unstable();
     authors.dedup();
-    ui.label(muted(format!(
-        "They are not part of EpicJam. They were made by {}, and are published under the GNU \
-         General Public License, version 3. They go straight from the site below to your \
-         computer.",
-        authors.join(", ")
-    )));
+    ui.label(muted(t!("download.licence", authors = authors.join(", "))));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.hyperlink_to(RichText::new("Where they come from").size(12.5), SOURCE);
-        ui.hyperlink_to(RichText::new("Their licence").size(12.5), LICENCE);
+        ui.hyperlink_to(RichText::new(t!("download.source")).size(12.5), SOURCE);
+        ui.hyperlink_to(
+            RichText::new(t!("download.their_licence")).size(12.5),
+            LICENCE,
+        );
     });
 }
 
@@ -415,7 +414,7 @@ mod tests {
         settings.instruments[0] = "electric-guitar".into();
         let mut app = ClientApp::with_settings(settings, false);
         app.amps.folder = Some(folder.clone());
-        app.view = View::Effects;
+        app.view = View::Send;
         app.effects_mut(0).0.drive.channel = nmp_core::effects::AmpChannel::Crunch;
         let ctx = egui::Context::default();
         super::super::apply_style(&ctx);

@@ -104,9 +104,9 @@ impl Head {
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if chosen {
-                    "Click again to detect the string you play"
+                    t!("tuner.string_auto")
                 } else {
-                    "Click to tune this string only"
+                    t!("tuner.string_only")
                 });
             if response.clicked() {
                 clicked = Some(i);

@@ -326,7 +326,7 @@ impl ClientApp {
             };
             if self.amps.get(self.amp(input)).is_some() {
                 // Only the rate is wrong.
-                problem += " Then choose this sound again.";
+                problem = format!("{problem} {}", t!("sound.choose_again"));
             }
             let Some(sound) = self.ready_made_of(input) else {
                 continue;
@@ -434,7 +434,7 @@ impl ClientApp {
         // A saved sound can have the name of a ready-made one that came later.
         let saved = self.saved_name(input);
         let instrument = self.input_instrument(input).key();
-        let text = RichText::new(current.as_deref().unwrap_or("Sounds")).size(12.5);
+        let text = RichText::new(current.as_deref().unwrap_or(t!("sound.menu"))).size(12.5);
         let mut choice = None;
         // The musician's own sounds come after the ready-made ones: in sight too, as far as the
         // window allows.
@@ -448,7 +448,7 @@ impl ClientApp {
             .show_ui(ui, |ui| {
                 ui.set_min_width(170.0);
                 // First: always in sight, however many sounds there are.
-                if ui.button("Save as…").clicked() {
+                if ui.button(t!("sound.save_as")).clicked() {
                     choice = Some(Choice::SaveAs);
                 }
                 for (i, &sound) in ready_made_for(instrument).iter().enumerate() {
@@ -468,8 +468,8 @@ impl ClientApp {
                     let line = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                     let layout = Layout::right_to_left(Align::Center);
                     ui.allocate_ui_with_layout(line, layout, |ui| {
-                        let delete = ui.small_button("Delete");
-                        if delete.on_hover_text("Asks before deleting.").clicked() {
+                        let delete = ui.small_button(t!("sound.delete"));
+                        if delete.on_hover_text(t!("sound.delete_tip")).clicked() {
                             choice = Some(Choice::Delete(sound.name.clone()));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -483,10 +483,7 @@ impl ClientApp {
                 }
             })
             .response
-            .on_hover_text(
-                "Sounds: all the settings of this input's effects. Choosing one replaces the \
-                 current settings. \"Save as…\" keeps yours under a name.",
-            );
+            .on_hover_text(t!("sound.menu_tip"));
         match choice {
             Some(Choice::ReadyMade(sound)) => self.load_ready_made(input, sound),
             Some(Choice::Saved(sound)) => self.load_sound(input, *sound),
@@ -533,10 +530,10 @@ impl ClientApp {
     }
 
     fn save_dialog(&mut self, ui: &mut Ui, sound: &mut SavedSound, opened: &mut bool) -> bool {
-        ui.label(RichText::new("Save this sound as").size(15.0).color(FG));
+        ui.label(RichText::new(t!("sound.save_title")).size(15.0).color(FG));
         ui.add_space(6.0);
         let field = egui::TextEdit::singleline(&mut sound.name)
-            .hint_text("Name, for example: American Idiot")
+            .hint_text(t!("sound.name_hint"))
             .char_limit(MAX_NAME)
             .desired_width(f32::INFINITY);
         let field = ui.add(field);
@@ -549,22 +546,26 @@ impl ClientApp {
         let replaces = saved.iter().any(|s| s.is(&name, &sound.instrument));
         // One saved before EpicJam had a sound of that name can still be updated.
         let refused = if !replaces && is_ready_made(&name, &sound.instrument) {
-            Some("This is the name of a ready-made sound.")
+            Some(t!("sound.name_ready_made"))
         } else if !replaces && saved.len() >= MAX_SAVED {
-            Some("Too many sounds: delete one first.")
+            Some(t!("sound.too_many"))
         } else {
             None
         };
         // Always one line: the dialog does not jump while typing.
         let (text, color) = match refused {
             Some(text) => (text, WARN),
-            None if replaces => ("Replaces your sound of the same name.", WARN),
-            None => ("All the effects, with their settings.", MUTED),
+            None if replaces => (t!("sound.replaces"), WARN),
+            None => (t!("sound.saves"), MUTED),
         };
         ui.label(RichText::new(text).size(12.0).color(color));
         ui.add_space(6.0);
         let ready = refused.is_none() && !name.is_empty();
-        let action = if replaces { "Replace" } else { "Save" };
+        let action = if replaces {
+            t!("sound.replace")
+        } else {
+            t!("sound.save")
+        };
         let (accepted, cancelled) = dialog_buttons(ui, action, ready, ACCENT);
         if ready && (accepted || enter) {
             self.keep_sound(SavedSound {
@@ -580,13 +581,13 @@ impl ClientApp {
     }
 
     fn delete_dialog(&mut self, ui: &mut Ui, name: &str, instrument: &str) -> bool {
-        let question = format!("Delete the sound \"{name}\"?");
+        let question = t!("sound.delete_question", name = name);
         ui.label(RichText::new(question).size(15.0).color(FG));
         ui.add_space(4.0);
-        let text = "The current settings of your effects do not change.";
+        let text = t!("sound.delete_note");
         ui.label(RichText::new(text).size(12.0).color(MUTED));
         ui.add_space(6.0);
-        let (accepted, cancelled) = dialog_buttons(ui, "Delete", true, BAD);
+        let (accepted, cancelled) = dialog_buttons(ui, t!("sound.delete"), true, BAD);
         if accepted {
             let sounds = &mut self.settings.saved_sounds;
             sounds.retain(|s| !s.is(name, instrument));
@@ -600,7 +601,7 @@ fn dialog_buttons(ui: &mut Ui, action: &str, ready: bool, color: egui::Color32) 
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         let button = egui::Button::new(RichText::new(action).color(BG)).fill(color);
         let accepted = ui.add_enabled(ready, button).clicked();
-        (accepted, ui.button("Cancel").clicked())
+        (accepted, ui.button(t!("header.cancel")).clicked())
     })
     .inner
 }
@@ -614,7 +615,7 @@ pub(super) mod tests {
         let mut settings = Settings::default();
         settings.instruments[0] = "electric-guitar".into();
         let mut app = ClientApp::with_settings(settings, false);
-        app.view = View::Effects;
+        app.view = View::Send;
         app
     }
 

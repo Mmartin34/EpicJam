@@ -11,7 +11,7 @@ marks UDP datagrams (no retransmission), activation bars show which thread is bu
 - [Sequence diagrams](#sequence-diagrams)
   - [1. Joining a session: stateless authenticated handshake](#1-joining-a-session-stateless-authenticated-handshake)
   - [2. One audio frame, mouth to ear: no added latency](#2-one-audio-frame-mouth-to-ear-no-added-latency)
-  - [3. Control on the same link: pings, link adaptation, GAIN, console, kick](#3-control-on-the-same-link-pings-link-adaptation-gain-console-kick)
+  - [3. Control on the same link: pings, link adaptation, soundcheck, personal mix, kick](#3-control-on-the-same-link-pings-link-adaptation-soundcheck-personal-mix-kick)
   - [4. Video wall: signaling through the server, media peer to peer](#4-video-wall-signaling-through-the-server-media-peer-to-peer)
   - [5. STUN and ICE: how two browsers behind NAT find each other](#5-stun-and-ice-how-two-browsers-behind-nat-find-each-other)
 
@@ -114,10 +114,10 @@ E -> SJB : pull one frame per musician
 activate SJB
 SJB --> E : frame, or concealment if missing\n(rebuilt from a redundant copy when possible)
 deactivate SJB
-E -> E : render metronome and sequence for this tick
-E -> E : bus = sum of every source (gain, pan)\nmix for B = bus - B's own signal (N-1, O(N))\nsoft clip, encode stereo or mono\n(silence frame when quiet for 200 ms)
+E -> E : render metronome, sequence and drums for this tick
+E -> E : bus = sum of every musician at 0 dB\nmix for B = bus - B's own signal (N-1, O(N))\n+ what B turned up, down or to a side\n+ drums, sequence and clicks at B's volumes\nsoft clip, encode stereo or mono\n(silence frame when quiet for 200 ms)
 E ->> BRX : Audio(token, seq, codec, mix)
-E -> E : recording tap: push into lock-free ring\n(after the live mixes, never delays them)
+E -> E : recording mix (faders of the control room),\npushed into a lock-free ring\n(after the live mixes, never delays them)
 deactivate E
 
 activate BRX
@@ -142,7 +142,7 @@ RTT/2 + server jitter buffer 1-3 frames + wait for the next tick 0-1.3 ms + down
 RTT/2 + client jitter buffer 2-3 frames + output buffer 1.3-2.7 ms (§1). `nmp-client
 probe` and the "Diagnose latency" button measure it stage by stage (§6).
 
-## 3. Control on the same link: pings, link adaptation, GAIN, console, kick
+## 3. Control on the same link: pings, link adaptation, soundcheck, personal mix, kick
 
 Control travels on the same UDP session as the audio but never waits on it: pings
 come from their own thread every 500 ms, the engine answers inside its loop, and
@@ -151,7 +151,7 @@ snapshot (§4).
 
 ```plantuml
 @startuml
-title Pings, link adaptation, remote GAIN and the web console
+title Pings, link adaptation, soundcheck, personal mix and the web console
 autonumber
 skinparam sequenceMessageAlign center
 participant "Client\nnmp-net-ping thread" as P
@@ -174,15 +174,14 @@ RX -> RX : RTT = now - client time\nD = min(server time - client time) (local cl
 RX -> A : uplink mode (atomic): next frames use it
 deactivate RX
 
-== admin turns a GAIN knob ==
-B -> W : PUT /api/clients/{id}/gain (session cookie, admin)
+== admin starts a soundcheck ==
+B -> W : POST /api/soundcheck (session cookie, admin)
 activate W
-W -> W : validate and clamp
 W -> E : ControlCommand (mpsc queue)
 W --> B : 200 OK
 deactivate W
 activate E
-E -> E : next tick: try_recv the command
+E -> E : next tick: try_recv the command\nmeasures every track for 8 s, then computes the gains
 loop every ~210 ms until acknowledged (UDP may lose it)
   E -->> RX : GainSet(seq, gains) + tag
   activate RX
@@ -193,6 +192,29 @@ end
 P ->> E : next Ping: GAIN ack = seq -> resends stop
 deactivate E
 
+== a musician lowers another one, for themself ("You hear") ==
+activate P
+P ->> E : Hear(counter, volumes of the drums, sequence and clicks,\nvolume and pan of each musician moved) + tag\nat once, then with every ping (repairs a loss)
+deactivate P
+activate E
+E -> E : check tag, ignore an older counter\nused from the next tick, in this musician's mix only
+E -->> RX : Band(who plays, levels, muted or not) + tag\nat once the first time and when someone joins, then every ~110 ms
+deactivate E
+activate RX
+RX -> RX : check the server tag\nstrips and meters of "You hear" (try_lock)
+deactivate RX
+
+== admin mutes a musician for everyone ==
+B -> W : PUT /api/clients/{id}/mute (session cookie, admin)
+activate W
+W -> E : ControlCommand::MuteForAll
+W --> B : 202 Accepted
+deactivate W
+activate E
+E -> E : out of every mix and of the recording
+E -->> RX : Band(you are muted) + tag
+deactivate E
+
 == every 100 ms ==
 E -> W : ServerSnapshot (try_lock: skipped if the web side is reading)
 activate E
@@ -201,7 +223,7 @@ W -> B : one JSON push to every open panel\n(WebSocket /api/ws, no polling)
 deactivate W
 deactivate E
 
-== admin kicks the musician (x on the strip) ==
+== admin kicks the musician (Musicians card) ==
 B -> W : DELETE /api/clients/{id}
 activate W
 W -> E : ControlCommand::Kick

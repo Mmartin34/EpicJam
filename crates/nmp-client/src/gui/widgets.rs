@@ -1,4 +1,4 @@
-//! Rows, meters and fixed-size cards shared by the Setup and Mixer views. Fixed heights
+//! Rows, meters and fixed-size cards shared by the views. Fixed heights
 //! and columns: a value that changes never moves the page.
 
 use super::palette::*;
@@ -40,6 +40,15 @@ pub(super) fn card(ui: &mut Ui, size: Vec2, content: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn title(ui: &mut Ui, text: &str, detail: &str) {
+    title_row(ui, text, |ui| {
+        if !detail.is_empty() {
+            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(DIM)).truncate());
+        }
+    });
+}
+
+/// Title of a card, and what goes on its line.
+pub(super) fn title_row(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     let size = vec2(ui.available_width(), TITLE_H);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let mut ui = ui.new_child(
@@ -53,9 +62,49 @@ pub(super) fn title(ui: &mut Ui, text: &str, detail: &str) {
             .color(MUTED)
             .extra_letter_spacing(1.2),
     );
-    if !detail.is_empty() {
-        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(DIM)).truncate());
-    }
+    add(&mut ui);
+}
+
+/// Who is concerned by the settings of a card. The server's panel has the same marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// Everyone hears it.
+    Band,
+    /// This musician only.
+    Own,
+    /// Nobody, against their will.
+    Muted,
+    /// Nobody for now.
+    Nobody,
+}
+
+/// Small coloured mark, on the line of a title.
+pub(super) fn scope(ui: &mut Ui, text: &str, scope: Scope) -> egui::Response {
+    let (fill, color) = match scope {
+        Scope::Band => (
+            Color32::from_rgb(0x3d, 0x2c, 0x0d),
+            Color32::from_rgb(0xff, 0xd4, 0x85),
+        ),
+        Scope::Own => (
+            Color32::from_rgb(0x2f, 0x28, 0x55),
+            Color32::from_rgb(0xcf, 0xc8, 0xff),
+        ),
+        Scope::Muted => (
+            Color32::from_rgb(0x43, 0x19, 0x1d),
+            Color32::from_rgb(0xff, 0x9d, 0x9d),
+        ),
+        Scope::Nobody => (HOVER, MUTED),
+    };
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let size = vec2(galley.size().x + 16.0, 17.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    // Lined up with the text of the title, which has no room above.
+    let rect = rect.translate(vec2(0.0, -2.0));
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    p.galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
 }
 
 /// One setting or meter: its name, then `add` in the rest of the width.
@@ -68,22 +117,50 @@ pub(super) fn row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     let right = Rect::from_min_max(pos2(split, rect.top()), rect.max);
     ui.new_child(egui::UiBuilder::new().max_rect(left).layout(columns))
         .label(RichText::new(name).color(MUTED));
-    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(columns));
+    controls(ui, right, add);
+}
+
+/// The controls of a row, on one line in `rect`.
+fn controls(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui)) {
+    let columns = Layout::left_to_right(Align::Center);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(columns));
     let s = ui.spacing_mut();
     s.item_spacing = vec2(8.0, 0.0);
     s.button_padding = vec2(8.0, 2.0);
     // Value boxes of the sliders: one width, so that the sliders line up.
     s.interact_size = vec2(VALUE_W, ROW_H - 2.0);
-    s.slider_width = size.x - NAME_W - VALUE_W - 8.0;
+    s.slider_width = rect.width() - VALUE_W - 8.0;
     add(&mut ui);
     #[cfg(test)]
-    super::fit_tests::note_overflow(right, ui.min_rect());
+    super::fit_tests::note_overflow(rect, ui.min_rect());
 }
 
-/// Makes the next slider of a row end where the others do, after a switch.
-pub(super) fn fit_slider(ui: &mut Ui) {
-    let value = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-    ui.spacing_mut().slider_width = (ui.available_width() - value).max(40.0);
+/// A [`row`] explained by `tip` wherever the mouse is on it. `stacked`: the name above its
+/// controls, for settings side by side.
+pub(super) fn setting(
+    ui: &mut Ui,
+    name: &str,
+    tip: &str,
+    stacked: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let width = ui.available_width();
+    let top = ui.cursor().min;
+    if stacked {
+        let line = vec2(width, ROW_H);
+        ui.allocate_ui_with_layout(line, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(line);
+            ui.label(RichText::new(name).color(MUTED));
+        });
+        let (rect, _) = ui.allocate_exact_size(line, egui::Sense::hover());
+        controls(ui, rect, add);
+    } else {
+        row(ui, name, add);
+    }
+    let all = Rect::from_min_max(top, pos2(top.x + width, ui.min_rect().bottom()));
+    // It only looks where the mouse is: the controls still get the clicks.
+    ui.interact(all, ui.scope_id().with(name), egui::Sense::hover())
+        .on_hover_text(tip);
 }
 
 /// Text at the end of a row, cut (full on hover) rather than past the card's edge.
@@ -131,4 +208,44 @@ pub(super) fn meter(ui: &mut Ui, peak: f32) {
         format!("{db:.0} dB")
     };
     ui.label(RichText::new(text).size(11.0).color(MUTED));
+}
+
+/// The first of `texts` that takes at most two lines of `width`, or the last one.
+pub(super) fn short_lines(ui: &Ui, texts: &[String], size: f32, width: f32) -> String {
+    let mut shown = String::new();
+    for text in texts {
+        shown = lines(ui, text, size, width);
+        let fits = |line: &str| text_width(ui, line, size) <= width;
+        if shown.lines().count() <= 2 && shown.lines().all(fits) {
+            break;
+        }
+    }
+    shown
+}
+
+/// `text` on lines of at most `width`, cut between two words. In a place as narrow as a
+/// strip, egui gives a line of its own to a space that does not fit.
+fn lines(ui: &Ui, text: &str, size: f32, width: f32) -> String {
+    let mut lines = String::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let longer = format!("{line} {word}");
+        if line.is_empty() {
+            line = word.to_owned();
+        } else if text_width(ui, &longer, size) <= width {
+            line = longer;
+        } else {
+            lines += &line;
+            lines.push('\n');
+            line = word.to_owned();
+        }
+    }
+    lines + &line
+}
+
+/// Width of `text` on one line: what is beside it makes room for it in every language.
+pub(super) fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    let font = egui::FontId::proportional(size);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, FG);
+    galley.size().x
 }

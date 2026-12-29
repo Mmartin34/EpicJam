@@ -15,12 +15,12 @@
   <span class="fmt num" id="fmt"></span>
   <span class="spacer"></span>
   <div class="actions">
-    <button class="rec" id="rec-btn" title="Record the mix"><span class="dot"></span><span id="rec-text">REC</span></button>
+    <button class="rec" id="rec-btn" title="Record the recording mix"><span class="dot"></span><span id="rec-text">REC</span></button>
     <button id="join-open">Join the jam</button>
     <button id="layout-reset" title="Put every panel back in its default place and unfold them all (your arrangement is saved for your account)">Reset layout</button>
     <a href="/admin" id="admin-link" hidden><button>Users</button></a>
     <a href="/api/admin/report" download class="admin-only"><button title="Download a troubleshooting archive (.zip): server logs, version and configuration (no password), machine, live state. Also on the Users page.">Troubleshooting</button></a>
-    <a href="/help" target="_blank" rel="noopener"><button title="How things work: inputs, mixer, GAIN and soundcheck, clicks, local click, video, administration">Help</button></a>
+    <a href="/help" target="_blank" rel="noopener"><button title="How things work: inputs, recording mix, soundcheck, clicks, local click, video, administration">Help</button></a>
     <span class="who" id="who"></span>
     <button id="pw-btn" title="Change my password">Password</button>
     <button id="logout">Log out</button>
@@ -50,12 +50,51 @@
 </aside>
 
 <main class="bento">
-  <section class="card s12" data-card="mixer">
-    <div class="label">Mixer <span class="hint">GAIN = musician's input level (admins) · drag faders · double-click = 0 dB · click then wheel = fine · M mute · S hear self · R include in recording</span>
+  <section class="card s9" data-card="mixer">
+    <div class="label"><span>Recording mix <span class="scope rec">Only the recording changes, nobody hears it</span></span>
       <span class="hint warn" id="soundcheck-hint"></span>
-      <button id="soundcheck-btn" class="admin-only" title="Everyone plays normally for 8 s with the return mixes muted; then every GAIN is set so all tracks arrive at the same level, and problems (clipping, too quiet, no signal) are shown on the strips.">Soundcheck</button></div>
+      <button id="soundcheck-btn" class="admin-only" title="Everyone plays normally for 8 s with the return mixes muted; then every musician's input gain is set so all tracks arrive at the same level, and problems (clipping, too quiet, no signal) are shown on the strips.">Soundcheck</button></div>
     <div class="console" id="console">
       <div class="placeholder" id="console-empty">No musician connected.</div>
+    </div>
+    <div class="hint" style="margin-top:8px"><b>R</b>: included in the recording. Faders: double-click = 0 dB, click then wheel = fine. To change what you hear while playing: <b>You hear</b>, in your EpicJam client. Each musician has their own volumes there.</div>
+  </section>
+
+  <section class="card s3" data-card="drums">
+    <div class="label"><span class="drum-title"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path d="M6 9v19M4 28l2-3 2 3M26 9v19M24 28l2-3 2 3" stroke="#8b93a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <ellipse cx="6" cy="8.5" rx="5" ry="1.5" fill="#f2c14e" stroke="#a87a1c" stroke-width=".8"/>
+      <ellipse cx="26" cy="7" rx="5" ry="1.5" fill="#f2c14e" stroke="#a87a1c" stroke-width=".8"/>
+      <rect x="9.3" y="8" width="6" height="6" rx="1.4" fill="#8b7cff" stroke="#c9ced6"/>
+      <rect x="16.7" y="8" width="6" height="6" rx="1.4" fill="#8b7cff" stroke="#c9ced6"/>
+      <circle cx="16" cy="21" r="7.5" fill="#8b7cff" stroke="#c9ced6" stroke-width="1.4"/>
+      <circle cx="16" cy="21" r="5" fill="#f1ece0"/>
+    </svg>Drum machine</span></div>
+    <div class="drums">
+      <button id="dr-play" class="primary" title="Starts at the first beat for the whole band. The metronome then follows the drums.">▶ Play</button>
+      <div class="hint" id="dr-now">stopped</div>
+      <label class="group"><span class="hint">Style</span>
+        <select id="dr-style" title="Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Time signature</span>
+        <select id="dr-meter" title="Those of the style. The metronome follows. Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Groove</span>
+        <select id="dr-groove" title="Several ways of playing the style. Varied: another one every 4 bars. Heard from the next bar"></select></label>
+      <label class="group"><span class="hint">Drum sound</span>
+        <select id="dr-kit" title="The instrument, not what it plays: any style can be played on any of them">
+          <option value="rock">Rock kit: big and powerful</option>
+          <option value="studio">Studio kit: clean, with sticks</option>
+          <option value="brushes">Brushes: soft</option>
+          <option value="electro">Electro: 80s drum machine</option>
+        </select></label>
+      <div class="group"><span class="hint" id="dr-bpm-label" title="Same tempo as the metronome: the band has only one">BPM</span>
+        <span class="bpm-edit"><button data-bpm="-5">−5</button><button data-bpm="-1">−1</button><input type="number" id="dr-bpm" class="num" min="20" max="300" step="1" value="120" aria-label="BPM"><button data-bpm="1">+1</button><button data-bpm="5">+5</button></span></div>
+      <div class="group"><span class="hint">Part</span>
+        <span class="seg" id="dr-part" title="Auto: verse and chorus in turn. Heard from the next bar">
+          <button data-v="auto">Auto</button><button data-v="verse">Verse</button><button data-v="chorus">Chorus</button></span></div>
+      <div class="group"><span class="hint">Fill every (bars)</span>
+        <span class="seg" id="dr-fill" title="A fill at the end of every 4, 8 or 16 bars, then a crash">
+          <button data-v="0">Off</button><button data-v="4">4</button><button data-v="8">8</button><button data-v="16">16</button></span></div>
+      <div class="hint bad" id="dr-error"></div>
     </div>
   </section>
 
@@ -113,22 +152,22 @@
     <div class="list" id="recordings"><span class="hint">No recording yet.</span></div>
   </section>
 
-  <section class="card s3" data-card="musicians">
-    <div class="label">Musicians</div>
-    <div class="big num" id="t-clients">0</div>
-    <div class="sub" id="t-clients-sub">waiting for players</div>
+  <section class="card s12" data-card="musicians">
+    <div class="label"><span>Musicians <span class="num" id="t-clients">0</span>
+      <span class="scope all admin-only">Mute: nobody hears them any more, nor does the recording</span></span></div>
+    <div class="list people" id="people"><span class="hint" id="people-empty">Waiting for players.</span></div>
   </section>
-  <section class="card s3" data-card="mix-load">
+  <section class="card s4" data-card="mix-load">
     <div class="label">Mix load</div>
     <div class="big num" id="t-mix">0<small>µs / frame</small></div>
     <div class="bar"><div id="t-mix-bar"></div></div>
   </section>
-  <section class="card s3" data-card="late-ticks">
+  <section class="card s4" data-card="late-ticks">
     <div class="label">Late ticks</div>
     <div class="big num" id="t-late">0</div>
     <div class="sub">must stay at 0 (scheduling health)</div>
   </section>
-  <section class="card s3" data-card="uptime">
+  <section class="card s4" data-card="uptime">
     <div class="label">Uptime</div>
     <div class="big num" id="t-up">0s</div>
     <div class="sub num" id="t-up-sub"></div>
@@ -137,8 +176,8 @@
   <section class="card s12" data-card="links">
     <div class="label">Link quality</div>
     <table>
-      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th>Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th title="Return mix the musician chose in their client: stereo, or mono (half the download)">Mix</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
-      <tbody id="links"><tr><td colspan="11" class="empty">No musician connected.</td></tr></tbody>
+      <thead><tr><th>Musician</th><th>Address</th><th>RTT</th><th>Jitter</th><th title="Frames waiting on the server for this musician / wished. It adapts by itself.">Buffer</th><th title="Link mode sent by the musician (↑) and by the server (↓): PCM, or ADPCM with redundant copies on a bad link">Codec ↑ / ↓</th><th title="Return mix the musician chose in their client: stereo, or mono (half the download)">Mix</th><th>Lost</th><th>Late</th><th>Underruns</th><th title="Lost frames rebuilt from redundant copies">Recovered</th></tr></thead>
+      <tbody id="links"><tr id="links-empty"><td colspan="11" class="empty">No musician connected.</td></tr></tbody>
     </table>
   </section>
 

@@ -70,7 +70,7 @@ impl Photos {
         let result = match reading.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("cannot be read".to_owned()),
+            Err(TryRecvError::Disconnected) => Err(t!("files.unreadable").to_owned()),
         };
         let Some(Reading { amp, version, .. }) = self.reading.take() else {
             return;
@@ -149,7 +149,7 @@ fn find(folder: &Path, amp: &str) -> Option<Version> {
 fn read(file: &Path) -> Result<ColorImage, String> {
     let failed = |e: std::io::Error| e.to_string();
     if std::fs::metadata(file).map_err(failed)?.len() > MAX_FILE_BYTES {
-        return Err("too large".to_owned());
+        return Err(t!("files.too_large_picture").to_owned());
     }
     decode(&std::fs::read(file).map_err(failed)?).map_err(|e| e.to_string())
 }
