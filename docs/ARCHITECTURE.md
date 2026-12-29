@@ -731,7 +731,8 @@ latency.
   metronome nor the wire format needs to know about compound meters. A new meter starts with the
   next bar, and the metronome takes the number of beats of the bar being played at each tick. It
   gets its own bar back when the drums stop, and takes the sequence's while it is locked on it
-  (`Engine::lead_bar`).
+  (`Engine::lead_bar`). `PUT /api/metronome` is a partial update for this reason too: the panel shows
+  the bar of the drums, and must not send it back as the metronome's own with a new tempo.
 * *One clock*: while the drums play, the metronome is in "follow" mode on their beats, and
   `ClickInfo` describes their grid, so the click, the beat display and the local clicks agree
   with them. A sequence with "Sync seq." keeps priority on the metronome: the

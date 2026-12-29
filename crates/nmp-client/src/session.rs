@@ -7,6 +7,7 @@ use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
 use crate::diag::DiagHandle;
 use crate::hear::HearPrefs;
 use crate::history::Totals;
+use crate::lang;
 use crate::net::{
     now_us, spawn_pinger, spawn_receiver, AudioSender, Band, Connection, HearChoice, NetStats,
 };
@@ -17,9 +18,7 @@ use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
 use nmp_core::hear::{Source, BAND_YOU_ARE_MUTED};
 use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
-use nmp_core::protocol::{
-    closed_reason_text, gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED,
-};
+use nmp_core::protocol::{gain_from_wire, gain_to_wire, SoundcheckInfo, GAIN_UNCHANGED};
 use nmp_core::tuner::TunerMode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -292,7 +291,7 @@ impl Session {
     fn closed(&self, since_last_rx: Option<Duration>) -> Option<String> {
         let reason = self.stats.closed.load(Ordering::Relaxed);
         if reason != 0 {
-            return Some(closed_reason_text(reason).to_owned());
+            return Some(lang::closed_reason(reason).to_owned());
         }
         let silent = since_last_rx.unwrap_or_else(|| self.started.elapsed());
         (silent > LINK_LOST_AFTER)

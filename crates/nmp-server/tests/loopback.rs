@@ -16,7 +16,9 @@ use nmp_core::metronome::MetronomeSettings;
 use nmp_core::protocol::{seal, Packet, RejectReason, VersionNotice, VERSION};
 use nmp_core::tempo::{Beat, TempoMap};
 use nmp_server::config::EngineConfig;
-use nmp_server::control::{ClientUpdate, ControlCommand, DrumUpdate, SequenceTransport};
+use nmp_server::control::{
+    ClientUpdate, ControlCommand, DrumUpdate, MetronomeUpdate, SequenceTransport,
+};
 use nmp_server::drumkits::{self, KitId};
 use nmp_server::engine;
 use nmp_server::sequence::Sequence;
@@ -458,11 +460,11 @@ fn local_click_gets_the_beat_grid_instead_of_the_server_click() {
     let alice = FakeClient::join(engine.local_addr, "alice");
     engine
         .control
-        .send(ControlCommand::SetMetronome(MetronomeSettings {
-            enabled: true,
-            bpm: 120.0,
-            beats_per_bar: 4,
-            volume: 1.0,
+        .send(ControlCommand::SetMetronome(MetronomeUpdate {
+            enabled: Some(true),
+            bpm: Some(120.0),
+            beats_per_bar: Some(4),
+            volume: Some(1.0),
         }))
         .unwrap();
     let ping = |flags| Packet::Ping {
@@ -867,11 +869,11 @@ fn drum_machine_is_heard_and_leads_the_metronome() {
     };
     engine
         .control
-        .send(ControlCommand::SetMetronome(MetronomeSettings {
-            enabled: false,
-            bpm: 120.0,
-            beats_per_bar: 3,
-            volume: 0.5,
+        .send(ControlCommand::SetMetronome(MetronomeUpdate {
+            enabled: Some(false),
+            bpm: Some(120.0),
+            beats_per_bar: Some(3),
+            volume: Some(0.5),
         }))
         .unwrap();
     assert_eq!(listen(0.3).0, 0.0, "silent before Play");
@@ -996,6 +998,26 @@ fn the_metronome_takes_the_bar_of_what_it_follows() {
     bar(4, "sync off");
     send(drums(true));
     bar(2, "drums in 6/8");
+    // A new tempo says nothing of the bar: that of the drums is not kept after them.
+    let tempo = |bpm| {
+        ControlCommand::SetMetronome(MetronomeUpdate {
+            bpm: Some(bpm),
+            ..Default::default()
+        })
+    };
+    send(tempo(100.0));
+    send(drums(false));
+    send(tempo(110.0));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while engine.control.snapshot().metronome.bpm != 110.0 {
+        assert!(Instant::now() < deadline, "tempo never applied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = engine.control.snapshot().metronome;
+    assert_eq!(m.beats_per_bar, 4, "its own bar again");
+    assert_eq!(m.volume, MetronomeSettings::DEFAULT_VOLUME);
+    send(drums(true));
+    bar(2, "drums again");
     send(ControlCommand::SetMetronomeSync(true));
     send(play(true));
     bar(3, "locked on the sequence, whatever the drums");
@@ -1021,7 +1043,12 @@ fn metronome_command_is_applied() {
     };
     engine
         .control
-        .send(ControlCommand::SetMetronome(settings))
+        .send(ControlCommand::SetMetronome(MetronomeUpdate {
+            enabled: Some(settings.enabled),
+            bpm: Some(settings.bpm),
+            beats_per_bar: Some(settings.beats_per_bar),
+            volume: Some(settings.volume),
+        }))
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);

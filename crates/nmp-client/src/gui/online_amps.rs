@@ -253,7 +253,7 @@ impl ClientApp {
                 Ok(News::Saved(n)) => *saved = n,
                 Ok(News::Ended(result)) => break result,
                 Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => break Err("interrupted".to_owned()),
+                Err(TryRecvError::Disconnected) => break Err(t!("download.interrupted").to_owned()),
             }
         };
         self.download.state = State::Ended(result);

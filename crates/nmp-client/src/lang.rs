@@ -219,6 +219,19 @@ pub fn finding(finding: &nmp_core::diag::Finding) -> String {
     nmp_core::text::fill(template, &values)
 }
 
+/// Why the server ended the session (`Packet::Closed`).
+pub fn closed_reason(reason: u8) -> &'static str {
+    use nmp_core::protocol::*;
+    match reason {
+        CLOSED_KICKED => t!("closed.kicked"),
+        CLOSED_ACCOUNT => t!("closed.account"),
+        CLOSED_REPLACED => t!("closed.replaced"),
+        CLOSED_SERVER_STOPPED => t!("closed.server_stopped"),
+        CLOSED_TIMEOUT => t!("closed.timeout"),
+        _ => t!("closed.other"),
+    }
+}
+
 pub fn cabinet_error(error: nmp_core::cabinet::CabinetError) -> &'static str {
     use nmp_core::cabinet::CabinetError::*;
     match error {

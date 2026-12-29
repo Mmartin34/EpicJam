@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands accepted by the engine.
 pub enum ControlCommand {
-    SetMetronome(MetronomeSettings),
+    SetMetronome(MetronomeUpdate),
     /// Lock the metronome on the loaded sequence's click track (tempo, bar, phase).
     SetMetronomeSync(bool),
     /// Drum machine. `kit`: the kit to play from now on, decoded beforehand, off-thread.
@@ -73,6 +73,17 @@ pub struct SequenceTransport {
 pub struct SequenceMixUpdate {
     pub music_gain: Option<f32>,
     pub click_gain: Option<f32>,
+}
+
+/// JSON body of `PUT /api/metronome` (partial). The bar especially: while the drums play the
+/// panel shows theirs, which must not come back as the metronome's own.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct MetronomeUpdate {
+    pub enabled: Option<bool>,
+    pub bpm: Option<f32>,
+    pub beats_per_bar: Option<u8>,
+    /// In the recording.
+    pub volume: Option<f32>,
 }
 
 /// JSON body of `PUT /api/drums` (partial: two people may turn different knobs at once).

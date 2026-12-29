@@ -167,7 +167,7 @@ pub fn run(mut h: DiagHandle) -> Result<LatencyReport> {
         }
     }
     let Some(server) = server else {
-        bail!("the server did not answer the diagnosis request");
+        bail!(t!("diagnosis.no_answer"));
     };
 
     let pongs = collector

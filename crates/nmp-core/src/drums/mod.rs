@@ -135,6 +135,8 @@ pub struct DrumMachine {
     /// Last take used of each piece.
     last_take: [usize; PIECES],
     groove: usize,
+    /// Level of the style of the current bar.
+    level: f32,
     chorus: bool,
     /// The current bar ends with a fill.
     filling: bool,
@@ -157,6 +159,7 @@ impl DrumMachine {
             voices: [None; VOICES],
             last_take: [0; PIECES],
             groove: 0,
+            level: 1.0,
             chorus: false,
             filling: false,
             // xorshift never leaves zero.
@@ -288,6 +291,7 @@ impl DrumMachine {
     fn compose(&mut self) {
         let s = self.settings;
         let book = s.style.book();
+        self.level = book.level;
         let after_fill = self.filling;
         self.filling =
             s.fill_every > 0 && self.bar.wrapping_add(1).is_multiple_of(s.fill_every as u32);
@@ -429,7 +433,7 @@ impl DrumMachine {
                 }
             }
         }
-        let level = hit.gain * self.settings.style.book().level;
+        let level = hit.gain * self.level;
         let [l, r] = kit.gains(piece, e.velocity);
         let voice = Voice {
             pcm: kit.samples(hit),
@@ -683,6 +687,28 @@ mod tests {
         let in_bar: Vec<_> = beats.iter().map(|b| b.1).collect();
         assert_eq!(in_bar, [0, 1, 2, 3, 0, 1, 2, 0, 1]);
         assert_eq!(m.meter(), Meter::FourFour);
+    }
+
+    #[test]
+    fn a_new_style_changes_nothing_before_the_next_bar() {
+        let louder = Style::ALL
+            .into_iter()
+            .find(|s| s.book().level != Style::Rock.book().level)
+            .expect("styles of different levels");
+        let mut kept = machine(Style::Rock);
+        let mut changed = machine(Style::Rock);
+        play(&mut kept, 700, 120.0);
+        play(&mut changed, 700, 120.0);
+        changed.set_settings(DrumSettings {
+            style: louder,
+            ..changed.settings()
+        });
+        let rest = bar_ticks(Meter::FourFour) - 700;
+        let (expected, _) = play(&mut kept, rest, 120.0);
+        assert!(expected.iter().any(|&s| s != 0.0));
+        assert!(play(&mut changed, rest, 120.0).0 == expected);
+        play(&mut changed, 1, 120.0);
+        assert_eq!(changed.level, louder.book().level);
     }
 
     #[test]

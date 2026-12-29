@@ -25,8 +25,8 @@
 
 use crate::config::EngineConfig;
 use crate::control::{
-    self, ControlCommand, ControlHandle, DrumSnapshot, DrumUpdate, EngineControl, RecentDiagnosis,
-    RecordSnapshot, SequenceSnapshot, ServerSnapshot,
+    self, ControlCommand, ControlHandle, DrumSnapshot, DrumUpdate, EngineControl, MetronomeUpdate,
+    RecentDiagnosis, RecordSnapshot, SequenceSnapshot, ServerSnapshot,
 };
 use crate::drumkits::KitId;
 use crate::lanprobe::LanProbe;
@@ -674,21 +674,7 @@ impl Engine {
     fn apply_commands(&mut self) {
         while let Some(cmd) = self.control.try_next() {
             match cmd {
-                ControlCommand::SetMetronome(mut settings) => {
-                    settings = settings.sanitized();
-                    // While the drums play, the panel sends back their bar.
-                    if !self.drums.playing() {
-                        self.own_bar = settings.beats_per_bar;
-                    }
-                    settings.beats_per_bar = self.lead_bar();
-                    // Its volume is the recording's: each musician has their own.
-                    let volume = settings.volume;
-                    self.record_gains[Source::Metronome as usize] =
-                        volume / MetronomeSettings::DEFAULT_VOLUME;
-                    settings.volume = MetronomeSettings::DEFAULT_VOLUME;
-                    self.metronome.set_settings(settings);
-                    self.apply_sync_tempo();
-                }
+                ControlCommand::SetMetronome(update) => self.update_metronome(update),
                 ControlCommand::SetMetronomeSync(on) => {
                     self.metro_sync = on;
                     self.apply_sync_tempo();
@@ -789,6 +775,28 @@ impl Engine {
         }
         // They must know at once why nobody answers them.
         self.send_band(i);
+    }
+
+    fn update_metronome(&mut self, u: MetronomeUpdate) {
+        let mut settings = self.metronome.settings();
+        settings.enabled = u.enabled.unwrap_or(settings.enabled);
+        settings.bpm = u.bpm.unwrap_or(settings.bpm);
+        settings.beats_per_bar = u.beats_per_bar.unwrap_or(self.own_bar);
+        settings.volume = u.volume.unwrap_or(settings.volume);
+        settings = settings.sanitized();
+        // While the drums play, the bar shown is theirs.
+        if !self.drums.playing() {
+            self.own_bar = settings.beats_per_bar;
+        }
+        settings.beats_per_bar = self.lead_bar();
+        // Its volume is the recording's: each musician has their own.
+        if u.volume.is_some() {
+            self.record_gains[Source::Metronome as usize] =
+                settings.volume / MetronomeSettings::DEFAULT_VOLUME;
+        }
+        settings.volume = MetronomeSettings::DEFAULT_VOLUME;
+        self.metronome.set_settings(settings);
+        self.apply_sync_tempo();
     }
 
     fn update_drums(&mut self, u: DrumUpdate, kit: Option<(KitId, &'static DrumKit)>) {

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
-/// User-facing settings (also the JSON body of the web API).
+/// User-facing settings (also shown to the web panel).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetronomeSettings {
     pub enabled: bool,

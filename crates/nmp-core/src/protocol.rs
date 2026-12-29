@@ -350,18 +350,6 @@ pub const CLOSED_SERVER_STOPPED: u8 = 4;
 /// Nothing received from the client for too long.
 pub const CLOSED_TIMEOUT: u8 = 5;
 
-/// Text shown to the musician for a [`Packet::Closed`] reason.
-pub fn closed_reason_text(reason: u8) -> &'static str {
-    match reason {
-        CLOSED_KICKED => "Disconnected by an admin",
-        CLOSED_ACCOUNT => "Your account was blocked or removed by an admin",
-        CLOSED_REPLACED => "You joined from another place with the same user",
-        CLOSED_SERVER_STOPPED => "The server was stopped",
-        CLOSED_TIMEOUT => "The server lost contact with this client",
-        _ => "The server closed the session",
-    }
-}
-
 /// Input gain on the wire: tenths of a dB.
 pub fn gain_to_wire(db: f32) -> i16 {
     if db.is_finite() {

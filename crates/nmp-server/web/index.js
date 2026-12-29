@@ -287,7 +287,8 @@ let metro = { enabled: false, bpm: 120, beats_per_bar: 4, volume: 0.5 };
 let metroEditedAt = 0;
 // The metronome's volume at 0 dB: `MetronomeSettings::DEFAULT_VOLUME`.
 const CLICK_VOLUME = 0.5;
-const sendMetro = () => { metroEditedAt = performance.now(); quiet(api('PUT', '/api/metronome', metro)); renderMetro(); };
+// Only what changed is sent: the bar shown may be that of the drums, not the metronome's own.
+const sendMetro = (change) => { Object.assign(metro, change); metroEditedAt = performance.now(); quiet(api('PUT', '/api/metronome', change)); renderMetro(); };
 const seqMix = (body) => quiet(api('PUT', '/api/sequence/mix', body));
 const recSrc = (body) => quiet(api('PUT', '/api/record/sources', body));
 
@@ -308,7 +309,7 @@ const drumStrip = makeStrip({
 });
 const clickStrip = makeStrip({
   title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 2, kind: 'special', icon: ['⏱️', 'Metronome'],
-  onGain: (g) => { metro.volume = g * CLICK_VOLUME; sendMetro(); },
+  onGain: (g) => sendMetro({ volume: g * CLICK_VOLUME }),
   onRec: (v) => recSrc({ click: v }),
 });
 const masterStrip = makeStrip({
@@ -374,17 +375,17 @@ function soundcheckLine(change, warnings) {
 // ---------- Metronome card ----------
 let metroSync = false;
 let metroSyncEditedAt = 0;
-$('m-enabled').addEventListener('click', () => { metro.enabled = !metro.enabled; sendMetro(); });
+$('m-enabled').addEventListener('click', () => sendMetro({ enabled: !metro.enabled }));
 $('m-sync').addEventListener('click', () => {
   metroSync = !metroSync; metroSyncEditedAt = performance.now();
   renderMetro();
   quiet(api('PUT', '/api/metronome/sync', { enabled: metroSync }));
 });
 document.querySelectorAll('[data-bpm]').forEach((b) => b.addEventListener('click', () => {
-  metro.bpm = Math.max(20, Math.min(300, Math.round(metro.bpm) + Number(b.dataset.bpm))); sendMetro();
+  sendMetro({ bpm: Math.max(20, Math.min(300, Math.round(metro.bpm) + Number(b.dataset.bpm))) });
 }));
 document.querySelectorAll('[data-bpb]').forEach((b) => b.addEventListener('click', () => {
-  metro.beats_per_bar = Math.max(1, Math.min(16, metro.beats_per_bar + Number(b.dataset.bpb))); sendMetro();
+  sendMetro({ beats_per_bar: Math.max(1, Math.min(16, metro.beats_per_bar + Number(b.dataset.bpb))) });
 }));
 function renderMetro(beat) {
   $('m-enabled').textContent = metro.enabled ? 'On' : 'Off';
@@ -444,8 +445,8 @@ for (const [id, key] of Object.entries(DRUM_CHOICES)) {
 }
 $('dr-bpm').addEventListener('change', () => {
   const v = Number($('dr-bpm').value);
-  if (v > 0) metro.bpm = Math.max(20, Math.min(300, v));
-  sendMetro();
+  if (v > 0) sendMetro({ bpm: Math.max(20, Math.min(300, v)) });
+  else renderMetro();
   $('dr-bpm').blur();
 });
 function renderDrums(state) {

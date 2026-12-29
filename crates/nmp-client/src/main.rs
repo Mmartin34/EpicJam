@@ -385,6 +385,9 @@ fn start_session(args: RunArgs) -> Result<Session> {
     )?;
     session.set_local_click(local_click, click_offset_ms);
     session.set_mono_mix(mono_mix);
+    // Everything at 0 dB. The server only tells those who ask who plays, and that an admin
+    // muted them: once is not enough, a packet may be lost.
+    session.set_hear(&hear::HearPrefs::default(), args.self_monitor);
     session.set_silence_frames(!args.no_silence_frames);
     session.set_instruments(instruments);
     if let Some(i) = session.stream_info() {

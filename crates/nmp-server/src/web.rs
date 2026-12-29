@@ -18,7 +18,7 @@
 //! | GET    | `/api/state`                      | -> `ServerSnapshot`              |
 //! | GET    | `/api/ws`                         | WebSocket: state push            |
 //! | GET    | `/api/chat`                       | WebSocket: chat + WebRTC signaling (see `chat`) |
-//! | PUT    | `/api/metronome`                  | `MetronomeSettings`              |
+//! | PUT    | `/api/metronome`                  | `MetronomeUpdate` (partial)      |
 //! | PUT    | `/api/metronome/sync`             | `{ enabled }`: follow the sequence click |
 //! | GET    | `/api/drums`                      | -> styles, their meters and grooves |
 //! | PUT    | `/api/drums`                      | `DrumUpdate` (partial): drum machine, for everyone |
@@ -56,7 +56,7 @@
 
 use crate::chat::{ChatHub, IceConfig};
 use crate::control::{
-    ClientUpdate, ControlCommand, ControlHandle, DrumUpdate, RecordSourcesUpdate,
+    ClientUpdate, ControlCommand, ControlHandle, DrumUpdate, MetronomeUpdate, RecordSourcesUpdate,
     SequenceMixUpdate, SequenceTransport, ServerSnapshot,
 };
 use crate::diaglog::DiagnosisLog;
@@ -77,7 +77,6 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::BodyExt;
 use nmp_core::drums::{Meter, Style};
-use nmp_core::metronome::MetronomeSettings;
 use nmp_support::logs::LogTarget;
 use nmp_support::report::Report;
 use serde::{Deserialize, Serialize};
@@ -1146,9 +1145,9 @@ async fn run_chat(mut socket: WebSocket, s: AppState, user: String, token: Strin
 
 async fn put_metronome(
     State(c): State<ControlHandle>,
-    Json(s): Json<MetronomeSettings>,
+    Json(update): Json<MetronomeUpdate>,
 ) -> Response {
-    dispatch(&c, ControlCommand::SetMetronome(s.sanitized()))
+    dispatch(&c, ControlCommand::SetMetronome(update))
 }
 
 /// Menus of the drum machine: styles, the meters of each and the grooves in each meter.

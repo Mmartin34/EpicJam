@@ -94,9 +94,9 @@ fn run(mut command: Command, silence: Duration, installed: &[Installed]) -> Resu
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .context("cannot look for the ASIO drivers")?;
+        .context(t!("asio.cannot_look"))?;
     let mut child = Reaper(child);
-    let out = child.0.stdout.take().context("no output to read")?;
+    let out = child.0.stdout.take().context(t!("asio.no_output"))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // Bytes, not `lines()`: what a driver prints may not be UTF-8.
