@@ -45,7 +45,7 @@ impl Shelf {
     pub fn read(&self, folder: &Path, name: &str) -> Result<Vec<u8>, String> {
         // From the settings file: a name, never a path to somewhere else.
         if Path::new(name).file_name() != Some(name.as_ref()) {
-            return Err(format!("{name}: not a file name"));
+            return Err(t!("files.not_a_name", name = name));
         }
         self.read_file(&folder.join(name))
     }
@@ -54,7 +54,7 @@ impl Shelf {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let failed = |e: std::io::Error| format!("{name}: {e}");
         if std::fs::metadata(path).map_err(failed)?.len() > self.max_bytes {
-            return Err(format!("{name}: too large"));
+            return Err(t!("files.too_large", name = name));
         }
         std::fs::read(path).map_err(failed)
     }
@@ -71,7 +71,7 @@ impl Shelf {
         let name = source
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or("this file name cannot be used")?;
+            .ok_or(t!("files.bad_name"))?;
         check(&bytes).map_err(|e| format!("{name}: {e}"))?;
         let failed = |e: std::io::Error| format!("{name}: {e}");
         std::fs::create_dir_all(folder).map_err(failed)?;
@@ -80,7 +80,7 @@ impl Shelf {
             return if std::fs::read(&target).ok() == Some(bytes) {
                 Ok(name.to_owned())
             } else {
-                Err(format!("another {name} is already in the folder"))
+                Err(t!("files.exists", name = name))
             };
         }
         std::fs::write(&target, bytes).map_err(failed)?;

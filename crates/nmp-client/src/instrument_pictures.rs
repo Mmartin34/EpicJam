@@ -156,19 +156,25 @@ const PAIR: f32 = 0.55;
 /// The picture of `instrument`, `size` points high, for a label, button or menu entry.
 /// Every picture takes the same width, so the names after them line up.
 pub fn atom(instrument: Instrument, size: f32) -> Atom<'static> {
-    let slot = egui::vec2(size * WIDTH, size);
     match picture(instrument) {
-        Picture::Emoji(e) => {
-            let pair = e.chars().count() > 1;
-            RichText::new(e)
-                .family(FontFamily::Name(EMOJI_FAMILY.into()))
-                .size(if pair { size * PAIR } else { size })
+        Picture::Emoji(e) => emoji(e, size),
+        Picture::Svg(uri, bytes) => {
+            let slot = egui::vec2(size * WIDTH, size);
+            egui::Image::from_bytes(uri, bytes)
+                .fit_to_exact_size(slot)
                 .atom_size(slot)
         }
-        Picture::Svg(uri, bytes) => egui::Image::from_bytes(uri, bytes)
-            .fit_to_exact_size(slot)
-            .atom_size(slot),
     }
+}
+
+/// One emoji (or two, side by side) as [`atom`] draws the instruments: for what the server
+/// plays, with the pictures of its console.
+pub fn emoji(e: &'static str, size: f32) -> Atom<'static> {
+    let pair = e.chars().count() > 1;
+    RichText::new(e)
+        .family(FontFamily::Name(EMOJI_FAMILY.into()))
+        .size(if pair { size * PAIR } else { size })
+        .atom_size(egui::vec2(size * WIDTH, size))
 }
 
 #[cfg(test)]

@@ -35,16 +35,18 @@ egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 
-# Icon of the Windows executable.
+# Icon of the Windows executable; the language files are checked while building.
 [build-dependencies]
 nmp-icon = { workspace = true }
+serde_json = { workspace = true }
 
 # ASIO (low-latency audio interface drivers) on Windows. Build-time requirement:
 # LLVM/libclang (bindgen); the Steinberg ASIO SDK is downloaded by asio-sys. See README.
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18", features = ["asio"] }
-# Waiting for a packet (`rt::wait_for_packet`); installed ASIO drivers (`asio_drivers`).
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_System_Registry"] }
+# Waiting for a packet (`rt::wait_for_packet`); installed ASIO drivers (`asio_drivers`);
+# language of the computer (`lang`).
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_System_Registry"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -299,40 +299,21 @@ impl Library {
 }
 
 /// Engine-side playback state. Lives on the audio thread: `render` never allocates.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SequencePlayer {
     pub sequence: Option<std::sync::Arc<Sequence>>,
     pub pos: usize,
     pub playing: bool,
-    pub music_gain: f32,
-    pub music_muted: bool,
-    pub click_gain: f32,
-    pub click_muted: bool,
     pub music_peak: f32,
     pub click_peak: f32,
-}
-
-impl Default for SequencePlayer {
-    fn default() -> Self {
-        Self {
-            sequence: None,
-            pos: 0,
-            playing: false,
-            music_gain: 1.0,
-            music_muted: false,
-            click_gain: 1.0,
-            click_muted: false,
-            music_peak: 0.0,
-            click_peak: 0.0,
-        }
-    }
 }
 
 const PEAK_DECAY: f32 = 0.994;
 
 impl SequencePlayer {
     /// Writes this tick's music (interleaved stereo, `2 * click.len()` samples) and
-    /// mono click, gains applied (zeros when stopped). Stops by itself at the end.
+    /// mono click, at 0 dB (zeros when stopped): their volumes belong to each listener and
+    /// to the recording. Stops by itself at the end.
     pub fn render(&mut self, music: &mut [f32], click: &mut [f32]) {
         debug_assert_eq!(music.len(), 2 * click.len());
         music.fill(0.0);
@@ -340,24 +321,14 @@ impl SequencePlayer {
         let mut mp = 0.0f32;
         let mut cp = 0.0f32;
         if let (true, Some(seq)) = (self.playing, &self.sequence) {
-            let mg = if self.music_muted {
-                0.0
-            } else {
-                self.music_gain
-            };
-            let cg = if self.click_muted {
-                0.0
-            } else {
-                self.click_gain
-            };
             const SCALE: f32 = 1.0 / 32768.0;
             let end = (self.pos + click.len()).min(seq.len());
             let n = end.saturating_sub(self.pos);
             for i in 0..n {
                 let j = self.pos + i;
-                let l = seq.music[2 * j] as f32 * SCALE * mg;
-                let r = seq.music[2 * j + 1] as f32 * SCALE * mg;
-                let c = seq.click[j] as f32 * SCALE * cg;
+                let l = seq.music[2 * j] as f32 * SCALE;
+                let r = seq.music[2 * j + 1] as f32 * SCALE;
+                let c = seq.click[j] as f32 * SCALE;
                 music[2 * i] = l;
                 music[2 * i + 1] = r;
                 click[i] = c;
@@ -420,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn player_renders_with_gains_then_stops_at_end() {
+    fn player_renders_then_stops_at_end() {
         let seq = Arc::new(Sequence {
             name: "t".into(),
             music: [i16::MIN, 0].repeat(5).into(),
@@ -431,17 +402,16 @@ mod tests {
         let mut p = SequencePlayer {
             sequence: Some(seq),
             playing: true,
-            music_gain: 0.5,
             ..Default::default()
         };
         let (mut m, mut c) = ([0.0f32; 8], [0.0f32; 4]);
         p.render(&mut m, &mut c);
-        assert_eq!(m, [-0.5, 0.0].repeat(4)[..], "left/right kept apart");
+        assert_eq!(m, [-1.0, 0.0].repeat(4)[..], "left/right kept apart");
         assert_eq!(c, [-0.5; 4]);
         p.render(&mut m, &mut c);
         assert_eq!(
             m,
-            [-0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "one frame left"
         );
         assert!(!p.playing && p.pos == 0, "stopped and rewound");

@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 pub enum Card {
     Session,
     Audio,
-    Send,
-    Hear,
+    Quality,
     Stats,
+    Test,
     Diagnosis,
     Troubleshooting,
 }
@@ -25,9 +25,9 @@ impl Card {
     pub const ALL: [Card; 7] = [
         Card::Session,
         Card::Audio,
-        Card::Send,
-        Card::Hear,
+        Card::Quality,
         Card::Stats,
+        Card::Test,
         Card::Diagnosis,
         Card::Troubleshooting,
     ];
@@ -36,9 +36,9 @@ impl Card {
         match self {
             Card::Session => "session",
             Card::Audio => "audio",
-            Card::Send => "send",
-            Card::Hear => "hear",
+            Card::Quality => "quality",
             Card::Stats => "stats",
+            Card::Test => "test",
             Card::Diagnosis => "diagnosis",
             Card::Troubleshooting => "troubleshooting",
         }
@@ -50,21 +50,21 @@ impl Card {
 
     pub fn title(self) -> &'static str {
         match self {
-            Card::Session => "Session",
-            Card::Audio => "Audio interface",
-            Card::Send => "You send",
-            Card::Hear => "You hear",
-            Card::Stats => "Link & dropouts",
-            Card::Diagnosis => "Latency diagnosis",
-            Card::Troubleshooting => "Troubleshooting",
+            Card::Session => t!("card.server"),
+            Card::Audio => t!("card.audio"),
+            Card::Quality => t!("card.quality"),
+            Card::Stats => t!("card.stats"),
+            Card::Test => t!("card.test"),
+            Card::Diagnosis => t!("card.diagnosis"),
+            Card::Troubleshooting => t!("card.troubleshooting"),
         }
     }
 
     /// The view that shows this card.
     pub fn view(self) -> View {
         match self {
-            Card::Session | Card::Audio | Card::Send | Card::Hear => View::Setup,
-            Card::Stats | Card::Diagnosis | Card::Troubleshooting => View::Diagnostics,
+            Card::Session | Card::Audio | Card::Quality => View::Setup,
+            Card::Stats | Card::Test | Card::Diagnosis | Card::Troubleshooting => View::Diagnostics,
         }
     }
 }
@@ -94,15 +94,48 @@ impl Default for CardLayout {
     fn default() -> Self {
         let keys = |cards: &[Card]| cards.iter().map(|c| c.key().to_owned()).collect();
         Self {
-            left: keys(&[Card::Session, Card::Audio]),
-            right: keys(&[Card::Send, Card::Hear]),
-            wide: keys(&[Card::Stats, Card::Diagnosis, Card::Troubleshooting]),
+            left: keys(&[Card::Session]),
+            right: keys(&[Card::Audio]),
+            wide: keys(&[
+                Card::Quality,
+                Card::Stats,
+                Card::Test,
+                Card::Diagnosis,
+                Card::Troubleshooting,
+            ]),
             collapsed: Vec::new(),
         }
     }
 }
 
 impl CardLayout {
+    /// Arrangement of a version whose "You send" and "You hear" were cards of Setup: they
+    /// often were a whole column. Without them it would stay empty: the default places then,
+    /// with the same cards folded.
+    pub fn without_the_levels(self) -> Self {
+        let layout = self.sanitized();
+        let empty = |zone| layout.cards(zone).is_empty();
+        if empty(Zone::Left) || empty(Zone::Right) {
+            return Self {
+                collapsed: layout.collapsed,
+                ..Self::default()
+            };
+        }
+        layout
+    }
+
+    /// Arrangement of a version whose connection quality was under the server by default,
+    /// which left a hole beside it: at its new place, unless the musician moved the cards.
+    pub fn with_the_quality_below(self) -> Self {
+        let mut layout = self.sanitized();
+        if layout.cards(Zone::Left) == [Card::Session, Card::Quality]
+            && layout.cards(Zone::Right) == [Card::Audio]
+        {
+            layout.move_card(Card::Quality, Zone::Wide, 0);
+        }
+        layout
+    }
+
     /// Every card exactly once: unknown and repeated keys dropped, missing cards put
     /// back in their default zone (after the cards they follow by default).
     pub fn sanitized(mut self) -> Self {
@@ -206,24 +239,22 @@ mod tests {
     #[test]
     fn moving_a_card_within_and_across_zones() {
         let mut l = CardLayout::default();
-        // Session dropped after Audio (slot 2 of the left column, counted before the move).
+        l.move_card(Card::Quality, Zone::Left, 1);
+        // Server dropped after Quality (slot 2 of the left column, counted before the move).
         l.move_card(Card::Session, Zone::Left, 2);
-        assert_eq!(l.cards(Zone::Left), [Card::Audio, Card::Session]);
+        assert_eq!(l.cards(Zone::Left), [Card::Quality, Card::Session]);
         l.move_card(Card::Session, Zone::Right, 0);
-        assert_eq!(
-            l.cards(Zone::Right),
-            [Card::Session, Card::Send, Card::Hear]
-        );
+        assert_eq!(l.cards(Zone::Right), [Card::Session, Card::Audio]);
         assert_eq!(l.zone_of(Card::Session), Some(Zone::Right));
-        assert_eq!(l.cards(Zone::Left), [Card::Audio]);
-        l.move_card(Card::Hear, Zone::Wide, 99);
-        assert_eq!(l.cards(Zone::Wide).last(), Some(&Card::Hear));
+        assert_eq!(l.cards(Zone::Left), [Card::Quality]);
+        l.move_card(Card::Audio, Zone::Wide, 99);
+        assert_eq!(l.cards(Zone::Wide).last(), Some(&Card::Audio));
     }
 
     #[test]
     fn saved_layouts_are_repaired() {
         let l: CardLayout = serde_json::from_str(
-            r#"{"left":["send","future-card","send"],"right":[],"wide":["stats"],
+            r#"{"left":["audio","future-card","audio"],"right":[],"wide":["stats"],
                 "collapsed":["stats","nope","stats"]}"#,
         )
         .unwrap();
@@ -233,26 +264,51 @@ mod tests {
         all.dedup();
         assert_eq!(all.len(), Card::ALL.len(), "every card once");
         assert_eq!(l.cards(Zone::Left)[0], Card::Session);
-        assert!(l.cards(Zone::Left).contains(&Card::Send));
+        assert!(l.cards(Zone::Left).contains(&Card::Audio));
         assert!(l.is_collapsed(Card::Stats));
         assert_eq!(l.collapsed, ["stats"]);
     }
 
     #[test]
-    fn a_layout_saved_by_v0_8_keeps_the_cards_that_still_exist() {
-        // One page then: the levels were one card; the mixer and the soundcheck too.
-        let l: CardLayout = serde_json::from_str(
-            r#"{"left":["audio","session"],"right":["levels","troubleshooting"],
-                "wide":["mixer","soundcheck","stats","diagnosis"],"collapsed":["mixer"]}"#,
-        )
-        .unwrap();
-        let l = l.sanitized();
-        assert_eq!(l.cards(Zone::Left), [Card::Audio, Card::Session]);
-        assert_eq!(
-            l.cards(Zone::Right),
-            [Card::Send, Card::Hear, Card::Troubleshooting]
+    fn a_layout_saved_with_the_level_cards_leaves_no_empty_column() {
+        let saved = |json: &str| {
+            let l: CardLayout = serde_json::from_str(json).unwrap();
+            l.without_the_levels()
+        };
+        // Never touched, but a card folded.
+        let l = saved(
+            r#"{"left":["session","audio"],"right":["send","hear"],
+                "wide":["stats","diagnosis","troubleshooting"],"collapsed":["stats","send"]}"#,
         );
-        assert_eq!(l.cards(Zone::Wide), [Card::Stats, Card::Diagnosis]);
-        assert!(l.collapsed.is_empty());
+        assert_eq!(l.collapsed, ["stats"]);
+        assert_eq!(
+            CardLayout {
+                collapsed: Vec::new(),
+                ..l
+            },
+            CardLayout::default()
+        );
+        // Arranged by the musician: kept.
+        let l = saved(r#"{"left":["audio","send"],"right":["session","hear"],"wide":["stats"]}"#);
+        assert_eq!(l.cards(Zone::Right), [Card::Session]);
+        assert_eq!(l.cards(Zone::Left), [Card::Audio]);
+        assert_eq!(l.cards(Zone::Wide)[0], Card::Quality);
+    }
+
+    #[test]
+    fn the_quality_goes_below_unless_the_cards_were_moved() {
+        let saved = |json: &str| {
+            let l: CardLayout = serde_json::from_str(json).unwrap();
+            l.with_the_quality_below()
+        };
+        let wide = r#""wide":["stats","test","diagnosis","troubleshooting"]"#;
+        let l = saved(&format!(
+            r#"{{"left":["session","quality"],"right":["audio"],{wide}}}"#
+        ));
+        assert_eq!(l, CardLayout::default());
+        let l = saved(&format!(
+            r#"{{"left":["session"],"right":["audio","quality"],{wide}}}"#
+        ));
+        assert_eq!(l.cards(Zone::Right), [Card::Audio, Card::Quality]);
     }
 }

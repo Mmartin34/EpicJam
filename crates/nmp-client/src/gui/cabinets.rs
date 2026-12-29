@@ -3,6 +3,7 @@
 //! (`AudioControls::set_cabinet`).
 
 use super::files::Shelf;
+use crate::lang;
 use nmp_core::cabinet::{self, MAX_FILE_BYTES};
 use std::path::Path;
 
@@ -23,14 +24,14 @@ pub(super) fn load(folder: &Path, name: &str) -> Result<Vec<f32>, String> {
         return Ok(Vec::new());
     }
     let bytes = SHELF.read(folder, name)?;
-    cabinet::from_wav(&bytes).map_err(|e| format!("{name}: {e}"))
+    cabinet::from_wav(&bytes).map_err(|e| format!("{name}: {}", lang::cabinet_error(e)))
 }
 
 /// Copies a file dropped on the window into `folder`, if it can be used.
 pub(super) fn import(folder: &Path, source: &Path) -> Result<String, String> {
     let check = |bytes: &[u8]| match cabinet::from_wav(bytes) {
         Ok(_) => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(lang::cabinet_error(e).to_owned()),
     };
     SHELF.import(folder, source, check)
 }

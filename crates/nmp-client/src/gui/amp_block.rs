@@ -35,9 +35,6 @@ pub(super) fn height(width: f32) -> f32 {
     }
 }
 
-/// Group of the musician's own files.
-const OWN: &str = "Your amps";
-
 #[derive(Debug, Clone, PartialEq)]
 enum Amp {
     /// The bass has a single one, whatever the channel.
@@ -57,7 +54,7 @@ impl Amp {
 
     fn name(&self, source: Source) -> &str {
         match self {
-            Self::BuiltIn(_) if source == Source::Bass => "Built-in bass amp",
+            Self::BuiltIn(_) if source == Source::Bass => t!("amp.built_in_bass"),
             Self::BuiltIn(AmpChannel::Clean) => "Clean",
             Self::BuiltIn(AmpChannel::Crunch) => "Crunch",
             Self::BuiltIn(AmpChannel::Lead) => "Lead",
@@ -67,8 +64,8 @@ impl Amp {
 
     fn group(&self) -> &'static str {
         match self {
-            Self::BuiltIn(_) => "Built-in",
-            Self::Captured(file) => amps::style(file).unwrap_or(OWN),
+            Self::BuiltIn(_) => t!("amp.built_in"),
+            Self::Captured(file) => amps::style(file).unwrap_or(t!("amp.own")),
         }
     }
 
@@ -155,7 +152,7 @@ impl ClientApp {
             picture,
         );
         let response = ui.interact(frame, id.with("picture"), egui::Sense::click());
-        let name = "Choose an amp";
+        let name = t!("amp.choose");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         let line = if response.hovered() { ACCENT } else { INSET };
         ui.painter().rect(
@@ -174,21 +171,30 @@ impl ClientApp {
         let default = Drive::default();
         let about = match (&amp, source) {
             (Amp::Captured(_), _) => {
-                "How hard the amp is played: 50 % as it was captured, less for a cleaner \
-                 sound, more for a dirtier one. The loudness stays about the same."
+                t!("amp.drive_captured_tip")
             }
-            (_, Source::Bass) => "How much the amp distorts. The lows go around it, clean.",
+            (_, Source::Bass) => t!("amp.drive_bass_tip"),
             _ => {
-                "How much the amp distorts. Less than one thinks for power chords: the notes \
-                 stay clear."
+                t!("amp.drive_guitar_tip")
             }
         };
-        let amount = Knob::new("Drive", UNIT, default.amount, percent, about);
-        let tone = Knob::new("Tone", UNIT, default.tone, percent, "Dark to bright.");
+        let amount = Knob::new(t!("amp.drive"), UNIT, default.amount, percent, about);
+        let tone = Knob::new(
+            t!("amp.tone"),
+            UNIT,
+            default.tone,
+            percent,
+            t!("amp.tone_tip"),
+        );
         // Not "Level": guitarists look for the master volume of the amp.
-        let about = "Master volume of the amp: how loud you and the band hear it. It does not \
-                     change how much it distorts.";
-        let level = Knob::new("Master", EQ_RANGE, default.level_db, decibels, about);
+        let about = t!("amp.master_tip");
+        let level = Knob::new(
+            t!("amp.master"),
+            EQ_RANGE,
+            default.level_db,
+            decibels,
+            about,
+        );
         let knobs_h = KnobRow::height(KNOB_R);
         let knobs = if one_row {
             let left = rect.right() - 14.0 - 3.0 * KNOB_STEP;
@@ -217,11 +223,17 @@ impl ClientApp {
             vec2(texts.width(), 22.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new("Amp").size(14.0).strong().color(FG));
+                ui.label(
+                    RichText::new(t!("amp.switch"))
+                        .size(14.0)
+                        .strong()
+                        .color(FG),
+                );
                 toggle(ui, &mut drive.on, "");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().button_padding = vec2(6.0, 1.0);
-                    for (text, about, step) in [("›", "Next amp", 1), ("‹", "Previous amp", -1)]
+                    for (text, about, step) in
+                        [("›", t!("amp.next"), 1), ("‹", t!("amp.previous"), -1)]
                     {
                         let arrow = Button::new(RichText::new(text).size(17.0).color(FG));
                         let arrow = ui.add(arrow.min_size(vec2(26.0, 22.0)));
@@ -301,14 +313,11 @@ impl ClientApp {
         };
         let text = match amp {
             _ if dull => {
-                let text = RichText::new("Amp off, cabinet still on")
+                let text = RichText::new(t!("amp.off_cabinet_on"))
                     .size(11.5)
                     .color(WARN);
-                ui.add(Label::new(text).truncate()).on_hover_text(
-                    "Without an amp, the cabinet dulls the sound. Switch it off to hear your \
-                     plain instrument; keep it if you play through a preamp or pedals without \
-                     a speaker.",
-                );
+                ui.add(Label::new(text).truncate())
+                    .on_hover_text(t!("amp.off_cabinet_on_tip"));
                 return;
             }
             // In sight: nobody would look for it in a menu.
@@ -317,16 +326,16 @@ impl ClientApp {
                 let button = Button::new(label).fill(ACCENT).truncate();
                 ui.spacing_mut().button_padding = vec2(8.0, 1.0);
                 let button = ui.add(button.min_size(vec2(0.0, 22.0)));
-                let about = "Play your sounds through real amps, for free.";
+                let about = t!("amp.download_tip");
                 if button.on_hover_text(about).clicked() {
                     *action = Some(Action::Download);
                 }
                 return;
             }
-            Amp::BuiltIn(_) => "Built-in amp of EpicJam".to_owned(),
+            Amp::BuiltIn(_) => t!("amp.built_in_about").to_owned(),
             Amp::Captured(file) => match author(file) {
-                Some(author) => format!("{} · captured by {author}", amp.group()),
-                None => "Your own captured amp".to_owned(),
+                Some(author) => t!("amp.captured_by", style = amp.group(), author = author),
+                None => t!("amp.own_about").to_owned(),
             },
         };
         ui.add(Label::new(RichText::new(text).size(11.5).color(MUTED)).truncate());
@@ -388,9 +397,9 @@ impl ClientApp {
         let builder = egui::UiBuilder::new().max_rect(head);
         let layout = Layout::right_to_left(Align::Center);
         ui.new_child(builder.layout(layout)).scope(|ui| {
-            close |= ui.button("Close").clicked();
+            close |= ui.button(t!("dialog.close")).clicked();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let title = RichText::new("Choose an amp").size(15.0).color(FG);
+                let title = RichText::new(t!("amp.choose")).size(15.0).color(FG);
                 ui.add(Label::new(title).truncate());
             });
         });
@@ -406,13 +415,11 @@ impl ClientApp {
                     self.open_download();
                 }
             }
-            if ui.button("Open the folder…").clicked() {
+            if ui.button(t!("files.open_folder")).clicked() {
                 amps::SHELF.open();
             }
-            let text = "Or drop .nam files on this window.";
-            let about = "Captured amps (Neural Amp Modeler): many are free, for example on \
-                         tone3000.com. To see your own picture of an amp here, put it in the \
-                         folder under the same name: My amp.nam, My amp.jpg.";
+            let text = t!("amp.drop");
+            let about = t!("amp.drop_tip");
             let text = RichText::new(text).size(12.0).color(MUTED);
             ui.add(Label::new(text).truncate()).on_hover_text(about);
         });
@@ -533,7 +540,7 @@ impl ClientApp {
         response.on_hover_ui(|ui| {
             about_amp(ui, amp, source, None);
             if !there {
-                ui.label("Not on this computer yet: click to download it.");
+                ui.label(t!("amp.not_here"));
             }
         });
     }
@@ -568,27 +575,23 @@ fn about_amp(ui: &mut Ui, amp: &Amp, source: Source, load: Option<f32>) {
     // The place it is shown in is too narrow for some names.
     ui.strong(amp.name(source));
     ui.label(match amp {
-        Amp::BuiltIn(_) if source == Source::Bass => {
-            "Built-in. It keeps the lows clean.".to_owned()
-        }
-        Amp::BuiltIn(AmpChannel::Clean) => "Built-in. Hardly distorts.".to_owned(),
-        Amp::BuiltIn(AmpChannel::Crunch) => {
-            "Built-in. British rock amp, for power chords.".to_owned()
-        }
-        Amp::BuiltIn(AmpChannel::Lead) => "Built-in. High gain, for solos.".to_owned(),
+        Amp::BuiltIn(_) if source == Source::Bass => t!("amp.about_bass").to_owned(),
+        Amp::BuiltIn(AmpChannel::Clean) => t!("amp.about_clean").to_owned(),
+        Amp::BuiltIn(AmpChannel::Crunch) => t!("amp.about_crunch").to_owned(),
+        Amp::BuiltIn(AmpChannel::Lead) => t!("amp.about_lead").to_owned(),
         Amp::Captured(file) => {
             if let Some(amp) = included_amps::find(file) {
-                format!("Included with EpicJam, captured by {}.", amp.author)
+                t!("amp.included", author = amp.author)
             } else if let Some(amp) = online_amps::find(file) {
-                format!("Captured by {}, licence GNU GPL v3.", amp.author)
+                t!("amp.online", author = amp.author)
             } else {
-                "Your own captured amp.".to_owned()
+                t!("amp.own_captured").to_owned()
             }
         }
     });
     if let Some(load) = load {
         let percent = (load * 100.0).max(1.0);
-        ui.label(format!("It takes {percent:.0} % of a processor core."));
+        ui.label(t!("amp.load", percent = format_args!("{percent:.0}")));
     }
 }
 
@@ -601,7 +604,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.instruments[0] = instrument.into();
         let mut app = ClientApp::with_settings(settings, false);
-        app.view = View::Effects;
+        app.view = View::Send;
         app
     }
 
@@ -621,7 +624,7 @@ mod tests {
         let mut groups: Vec<_> = all.iter().map(|(amp, _)| amp.group()).collect();
         groups.dedup();
         let styles = ["Clean", "Edge", "Crunch", "Rock", "Metal"];
-        assert_eq!(groups[..2], ["Built-in", OWN]);
+        assert_eq!(groups[..2], ["Built-in", "Your amps"]);
         assert_eq!(groups[2..], styles);
         let there: Vec<_> = (all.iter()).filter(|(_, there)| *there).skip(3).collect();
         let there: Vec<_> = there

@@ -124,11 +124,7 @@ fn load(folder: &Path, name: &str) -> Result<Arc<AmpFile>, Refused> {
         (Ok(bytes), _) => Cow::Owned(bytes),
         (Err(_), Some(amp)) => Cow::Borrowed(amp.bytes),
         (Err(_), None) if missing(folder, name) => {
-            return Err(format!(
-                "{} is not on this computer: click the picture of the amp to download it.",
-                title(name)
-            )
-            .into());
+            return Err(t!("amp.missing", name = title(name)).into());
         }
         (Err(e), None) => return Err(e.into()),
     };
@@ -245,22 +241,13 @@ impl ClientApp {
         let file = match self.amps.read(self.amp(input))? {
             Ok(file) => file,
             Err(e) if e.too_heavy => {
-                return Some(format!(
-                    "Built-in amp used instead. {e}. If the computer was only busy with \
-                     something else, choose the same amp or sound again."
-                ));
+                return Some(t!("amp.failed_busy", error = e));
             }
-            Err(e) => return Some(format!("Built-in amp used instead. {e}")),
+            Err(e) => return Some(t!("amp.failed", error = e)),
         };
         // The input is converted to 48 kHz before the effects, so the interface's rate
         // does not matter: only a capture made at another rate cannot play.
-        (file.rate != SAMPLE_RATE).then(|| {
-            format!(
-                "Built-in amp used instead: this one was captured at {} kHz and EpicJam \
-                 plays every capture at 48 kHz.",
-                file.rate as f32 / 1000.0
-            )
-        })
+        (file.rate != SAMPLE_RATE).then(|| t!("amp.failed_rate", rate = file.rate as f32 / 1000.0))
     }
 
     /// Whether the cabinet was switched off for a capture that has its own, and that the
@@ -361,10 +348,7 @@ impl ClientApp {
         let load = self.amps_load();
         (load > MAX_TOTAL_LOAD).then(|| {
             let percent = load * 100.0;
-            format!(
-                "Your captured amps take {percent:.0} % of a processor core together: if the \
-                 sound breaks up, use fewer of them or lighter ones."
-            )
+            t!("amp.total_load", percent = format_args!("{percent:.0}"))
         })
     }
 
@@ -399,7 +383,7 @@ pub(super) mod tests {
         settings.instruments[0] = "electric-guitar".into();
         settings.mixer = mixer;
         let mut app = ClientApp::with_settings(settings, false);
-        app.view = View::Effects;
+        app.view = View::Send;
         app
     }
 

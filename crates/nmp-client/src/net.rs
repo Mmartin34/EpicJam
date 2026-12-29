@@ -4,11 +4,13 @@
 //! anyone else, and the NAT mapping created by our first packet is kept alive by
 //! the continuous audio + ping traffic.
 
+use crate::hear::HearPrefs;
 use anyhow::{bail, Context, Result};
 use nmp_core::audio::{FRAME_DURATION_US, FRAME_SIZE, SAMPLE_RATE};
 use nmp_core::auth;
 use nmp_core::codec::CodecId;
 use nmp_core::diag::ServerDiag;
+use nmp_core::hear::{gain_to_wire as volume_to_wire, Source, HEAR_MYSELF};
 use nmp_core::link::{LinkAdapter, LinkDecoder, LinkEncoder, LinkMode, REPORT_INTERVAL_MS};
 use nmp_core::protocol::{
     is_sealed_server_packet, seal, split_tag, with_default_port, ClickInfo, Packet, RejectReason,
@@ -21,7 +23,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -61,6 +63,56 @@ pub struct DiagCollector {
     pub active: AtomicBool,
     pub pongs: Mutex<Vec<PongSample>>,
     pub server: Mutex<Option<ServerDiag>>,
+}
+
+/// The band as the server last told it (`Packet::Band`).
+#[derive(Debug, Clone)]
+pub struct Band {
+    /// `BAND_*` of `nmp_core::hear`.
+    pub flags: u8,
+    /// Meters of the server's own sources (`level_from_wire`).
+    pub sources: [u8; Source::COUNT],
+    /// Entries read by `BandMember::decode_all`.
+    pub members: Vec<u8>,
+}
+
+impl Default for Band {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            sources: [u8::MAX; Source::COUNT],
+            // The receive thread copies each packet here: no allocation then.
+            members: Vec::with_capacity(MAX_PACKET_SIZE),
+        }
+    }
+}
+
+/// The personal mix this musician asks for (`Packet::Hear`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HearChoice {
+    pub prefs: HearPrefs,
+    /// Hear oneself come back from the server.
+    pub myself: bool,
+}
+
+/// Linear gain shared between threads, 1 at first.
+#[derive(Debug)]
+pub struct SharedGain(AtomicU32);
+
+impl Default for SharedGain {
+    fn default() -> Self {
+        Self(AtomicU32::new(1f32.to_bits()))
+    }
+}
+
+impl SharedGain {
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, gain: f32) {
+        self.0.store(gain.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Live counters shared between threads.
@@ -118,9 +170,26 @@ pub struct NetStats {
     pub soundcheck_rx_us: AtomicU64,
     /// Reason of the server's sealed `Closed` notice (0 = still open).
     pub closed: AtomicU8,
+    /// The personal mix; `None`: never asked for (probe), everything at 0 dB.
+    pub hear: Mutex<Option<HearChoice>>,
+    /// The band, and when it was last told (`now_us`, 0 = never).
+    pub band: Mutex<Band>,
+    pub band_rx_us: AtomicU64,
+    /// Personal volume of the metronome, for the local click.
+    pub click_gain: SharedGain,
+    /// The pinging thread, which tells the personal mix.
+    pinger: OnceLock<Thread>,
 }
 
 impl NetStats {
+    /// Has the server told at once of a change in the personal mix, or of the volume of a
+    /// musician who just came in. Never waits.
+    pub fn wake_pinger(&self) {
+        if let Some(t) = self.pinger.get() {
+            t.unpark();
+        }
+    }
+
     pub fn up_mode(&self) -> LinkMode {
         LinkMode::from_wire(self.up_mode.load(Ordering::Relaxed))
     }
@@ -176,7 +245,7 @@ impl Connection {
         let server = &with_default_port(server);
         let addrs: Vec<_> = server
             .to_socket_addrs()
-            .with_context(|| format!("cannot resolve {server}"))?
+            .with_context(|| t!("error.cannot_resolve", server = server))?
             .collect();
         // Prefer IPv4: the server binds 0.0.0.0 by default, while names such as
         // "localhost" often resolve to IPv6 first.
@@ -185,7 +254,7 @@ impl Connection {
             .find(|a| a.is_ipv4())
             .or_else(|| addrs.first())
             .copied()
-            .with_context(|| format!("no address for {server}"))?;
+            .with_context(|| t!("error.no_address", server = server))?;
         let bind = if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -249,10 +318,7 @@ impl Connection {
                 _ => {}
             }
         }
-        bail!(
-            "no answer from {server} (is the server running, its UDP port reachable, and the \
-             same EpicJam version?)"
-        )
+        bail!(t!("error.no_answer", server = server))
     }
 
     /// Interprets a Welcome/Reject; `Ok(None)` for any other packet.
@@ -265,7 +331,11 @@ impl Connection {
                 frame_size,
             }) => {
                 if sample_rate != SAMPLE_RATE || frame_size as usize != FRAME_SIZE {
-                    bail!("server audio format {sample_rate} Hz / {frame_size} samples is incompatible");
+                    bail!(t!(
+                        "error.audio_format",
+                        rate = sample_rate,
+                        samples = frame_size
+                    ));
                 }
                 info!(client_id, "connected");
                 Ok(Some(Self {
@@ -276,9 +346,9 @@ impl Connection {
                 }))
             }
             Ok(Packet::Reject { reason }) => match reason {
-                RejectReason::ServerFull => bail!("server is full"),
-                RejectReason::BadCredentials => bail!("wrong user name or password"),
-                RejectReason::Unknown => bail!("server rejected the connection"),
+                RejectReason::ServerFull => bail!(t!("error.server_full")),
+                RejectReason::BadCredentials => bail!(t!("error.bad_password")),
+                RejectReason::Unknown => bail!(t!("error.rejected")),
             },
             _ => Ok(None),
         }
@@ -630,6 +700,23 @@ pub fn spawn_receiver<S: FrameSink>(
                         stats.click_info_rx_us.store(now, Ordering::Relaxed);
                         stats.click_info_version.fetch_add(1, Ordering::Release);
                     }
+                    // Only reached with our session's tag. Never wait for the window to
+                    // have read the last one: the next comes a tenth of a second later.
+                    Ok(Packet::Band {
+                        flags,
+                        sources,
+                        members,
+                    }) => {
+                        if let Ok(mut band) = stats.band.try_lock() {
+                            (band.flags, band.sources) = (flags, sources);
+                            band.members.clear();
+                            band.members.extend_from_slice(members);
+                            stats.band_rx_us.store(now.max(1), Ordering::Relaxed);
+                        }
+                        // Someone muted here may have come back, with a new id: the server
+                        // plays them at 0 dB until it is told.
+                        stats.wake_pinger();
+                    }
                     Ok(_) => {}
                     Err(e) => debug!("invalid datagram: {e}"),
                 }
@@ -638,10 +725,57 @@ pub fn spawn_receiver<S: FrameSink>(
     Ok(handle)
 }
 
+/// Tells the server the personal mix: at once when it changes, and again with each ping, so
+/// that a lost packet is repaired.
+struct HearSender {
+    stats: Arc<NetStats>,
+    seq: u32,
+    /// What was last sent, and the same being composed.
+    sent: HearRequest,
+    next: HearRequest,
+}
+
+#[derive(Default, PartialEq)]
+struct HearRequest {
+    flags: u8,
+    sources: [u16; Source::COUNT],
+    members: Vec<u8>,
+}
+
+impl HearSender {
+    fn new(stats: Arc<NetStats>) -> Self {
+        Self {
+            stats,
+            seq: 0,
+            sent: HearRequest::default(),
+            next: HearRequest::default(),
+        }
+    }
+
+    /// Sends the packet that is due now, if any: none while nothing was ever asked for.
+    fn update(&mut self, repeat: bool, send: &mut dyn FnMut(u32, &HearRequest)) {
+        let choice = self.stats.hear.lock().ok().and_then(|h| h.clone());
+        let Some(choice) = choice else {
+            return;
+        };
+        self.next.flags = if choice.myself { HEAR_MYSELF } else { 0 };
+        self.next.sources = choice.prefs.source_gains().map(volume_to_wire);
+        if let Ok(band) = self.stats.band.lock() {
+            choice.prefs.compose(&band.members, &mut self.next.members);
+        }
+        if repeat || self.seq == 0 || self.next != self.sent {
+            self.seq += 1;
+            std::mem::swap(&mut self.sent, &mut self.next);
+            send(self.seq, &self.sent);
+        }
+    }
+}
+
 /// Spawns the ping thread: measures RTT, reports it to the server for the web UI,
 /// asks for the downlink mode decided from `loss_events` (cumulative loss events
 /// of the receiving side, see `JitterStats::loss_events`), and reports the input
-/// gains (`gains`, wire units) shown by the console's GAIN knobs.
+/// gains (`gains`, wire units), which a soundcheck starts from. It also tells the personal
+/// mix ([`NetStats::hear`]): see [`NetStats::wake_pinger`].
 pub fn spawn_pinger(
     conn: &Connection,
     stats: Arc<NetStats>,
@@ -653,8 +787,28 @@ pub fn spawn_pinger(
     let handle = std::thread::Builder::new()
         .name("nmp-net-ping".into())
         .spawn(move || {
+            let _ = stats.pinger.set(std::thread::current());
             let mut adapter = LinkAdapter::default();
+            let mut hear = HearSender::new(stats.clone());
+            let mut next_ping = Instant::now();
             while !shutdown.load(Ordering::Relaxed) {
+                let ping_due = Instant::now() >= next_ping;
+                let mut tell = |seq, h: &HearRequest| {
+                    let token = sender.token;
+                    sender.send(&Packet::Hear {
+                        token,
+                        seq,
+                        flags: h.flags,
+                        sources: h.sources,
+                        members: &h.members,
+                    });
+                };
+                hear.update(ping_due, &mut tell);
+                if !ping_due {
+                    std::thread::park_timeout(next_ping.saturating_duration_since(Instant::now()));
+                    continue;
+                }
+                next_ping = Instant::now() + PING_INTERVAL;
                 let rtt = stats.rtt_us.load(Ordering::Relaxed);
                 let down = adapter.update((rtt > 0).then_some(rtt), loss_events());
                 stats.down_mode.store(down.to_wire(), Ordering::Relaxed);
@@ -669,7 +823,6 @@ pub fn spawn_pinger(
                     instruments: stats.instruments(),
                 };
                 sender.send(&ping);
-                std::thread::sleep(PING_INTERVAL);
             }
         })?;
     Ok(handle)
@@ -679,17 +832,9 @@ pub fn spawn_pinger(
 fn version_mismatch(n: VersionNotice<'_>) -> String {
     let ours = nmp_core::VERSION;
     if n.protocol > VERSION {
-        format!(
-            "this server runs a newer EpicJam ({}) than this client ({ours}): download the \
-             client again from \"Join the jam\" in the server's control room",
-            n.release
-        )
+        t!("error.server_newer", theirs = n.release, ours = ours)
     } else {
-        format!(
-            "this server runs an older EpicJam ({}) than this client ({ours}): use the client \
-             offered by \"Join the jam\" in its control room, or ask its admin to update the server",
-            n.release
-        )
+        t!("error.server_older", theirs = n.release, ours = ours)
     }
 }
 
@@ -741,6 +886,41 @@ mod tests {
         let best = waits.iter().min().unwrap();
         println!("woken up {best:?} after the packet was sent");
         assert!(*best < Duration::from_millis(20), "{waits:?}");
+    }
+
+    #[test]
+    fn the_personal_mix_is_told_when_it_changes_and_with_each_ping() {
+        use nmp_core::hear::BandMember;
+        let stats = Arc::new(NetStats::default());
+        let mut sender = HearSender::new(stats.clone());
+        let mut sent = Vec::new();
+        let mut update = |repeat| {
+            let n = sent.len();
+            sender.update(repeat, &mut |seq, h: &HearRequest| {
+                sent.push((seq, h.members.len()))
+            });
+            sent[n..].to_vec()
+        };
+        assert_eq!(update(true), [], "the probe asks for nothing");
+        let mut choice = HearChoice::default();
+        let mut quiet = choice.prefs.musician("ann");
+        quiet[0].gain = 0.5;
+        choice.prefs.set_musician("ann", quiet);
+        *stats.hear.lock().unwrap() = Some(choice);
+        assert_eq!(update(false), [(1, 0)]);
+        assert_eq!(update(false), [], "nothing new");
+        assert_eq!(update(true), [(2, 0)], "said again");
+        // Ann comes in: her volume is told without waiting for the next ping.
+        BandMember {
+            id: 4,
+            split: false,
+            muted: false,
+            levels: [-10.0; 2],
+            instruments: [0; 2],
+            name: "ann",
+        }
+        .encode(&mut stats.band.lock().unwrap().members);
+        assert_eq!(update(false), [(3, 8)]);
     }
 
     #[test]

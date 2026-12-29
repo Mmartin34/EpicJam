@@ -51,7 +51,7 @@ pub struct Refused {
 impl Refused {
     pub fn too_heavy(why: &str) -> Self {
         Self {
-            why: format!("too heavy for this computer ({why})"),
+            why: t!("capture.too_heavy", why = why),
             too_heavy: true,
         }
     }
@@ -98,7 +98,7 @@ pub struct AmpFile {
 
 impl AmpFile {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
-        let model = NamModel::from_slice(bytes).map_err(|e| format!("not usable ({e})"))?;
+        let model = NamModel::from_slice(bytes).map_err(|e| t!("capture.not_usable", error = e))?;
         // Too heavy: once more, in case something else kept the computer busy.
         match Self::measure(&model) {
             Err(e) if e.too_heavy => Self::measure(&model),
@@ -109,27 +109,26 @@ impl AmpFile {
     fn measure(model: &NamModel) -> Result<Self, Refused> {
         // `Model::from_nam` cannot be stopped, and could take minutes.
         if !starts_quickly(model) {
-            return Err(Refused::too_heavy("it takes too long to start"));
+            return Err(Refused::too_heavy(t!("capture.slow_start")));
         }
-        let mut amp = Model::from_nam(model).map_err(|e| format!("not usable ({e})"))?;
+        let mut amp = Model::from_nam(model).map_err(|e| t!("capture.not_usable", error = e))?;
         let rate = model.expected_sample_rate().round() as u32;
         if !(8_000..=384_000).contains(&rate) {
-            return Err(format!("made for an unusual rate, {rate} Hz").into());
+            return Err(t!("capture.rate", rate = rate).into());
         }
         let has_cabinet = model.includes_cab();
         let speaker = has_cabinet != Some(true);
         let mut rest = [0.0];
         amp.process_buffer(&mut rest);
         let [rest] = rest;
-        let too_heavy =
-            |load: &str| Err(Refused::too_heavy(&format!("{load} % of a processor core")));
+        let too_heavy = |load: &str| Err(Refused::too_heavy(&t!("capture.load", percent = load)));
         let Some(late) = delay(&mut amp, rest) else {
-            return too_heavy("over 100");
+            return too_heavy(t!("capture.over_100"));
         };
         let late = late as f32 / rate as f32;
         if late > MAX_DELAY {
             let ms = late * 1000.0;
-            return Err(format!("recorded {ms:.1} ms late, which would delay your sound").into());
+            return Err(t!("capture.late", ms = format_args!("{ms:.1}")).into());
         }
         let input = chord(rate);
         let wanted = loudness(built_in(&input, rate));
@@ -139,7 +138,7 @@ impl AmpFile {
             amp.reset();
             let mut sound: Vec<f32> = input.iter().map(|x| x * drive_gain(amount)).collect();
             let Some(time) = play_through(&mut amp, &mut sound) else {
-                return too_heavy("over 100");
+                return too_heavy(t!("capture.over_100"));
             };
             let seconds = input.len() as f32 / rate as f32;
             // The best of the three: the others were disturbed by something else.
@@ -150,7 +149,7 @@ impl AmpFile {
             }
             let level = loudness(sound);
             if !level.is_finite() || level < 1e-5 {
-                return Err("no sound comes out of it".to_owned().into());
+                return Err(t!("capture.silent").to_owned().into());
             }
             *trim = (wanted / level).min(gain(40.0));
         }

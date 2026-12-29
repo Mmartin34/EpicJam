@@ -1,22 +1,25 @@
 //! End-to-end test of the audio engine over real UDP sockets on localhost.
 //!
 //! Two simulated musicians join through the authenticated handshake and stream at
-//! the real frame rate. Alice (panned hard left) sends a pulse; Bob must hear it on
-//! the left of his stereo mix only (and measure the latency), Alice must not (N-1 mix).
+//! the real frame rate. Alice sends a pulse; Bob, who placed her hard left, must hear it
+//! on the left of his stereo mix only (and measure the latency), Alice must not (N-1 mix).
 
 use nmp_core::audio::{frames_for_ms, frames_to_duration, FRAME_SIZE};
 use nmp_core::auth;
 use nmp_core::codec::{decoder_for, AudioEncoder, CodecId, Pcm16};
 use nmp_core::diag::{ClientDiag, LatencyReport, ServerDiag, NA};
 use nmp_core::drums::Meter;
+use nmp_core::hear::{gain_to_wire, BandMember, HearMember, Level, Source, BAND_YOU_ARE_MUTED};
 use nmp_core::instrument::Instrument;
 use nmp_core::link::{LinkEncoder, LinkMode};
 use nmp_core::metronome::MetronomeSettings;
 use nmp_core::protocol::{seal, Packet, RejectReason, VersionNotice, VERSION};
+use nmp_core::tempo::{Beat, TempoMap};
 use nmp_server::config::EngineConfig;
-use nmp_server::control::{ClientUpdate, ControlCommand, DrumUpdate};
+use nmp_server::control::{ClientUpdate, ControlCommand, DrumUpdate, SequenceTransport};
 use nmp_server::drumkits::{self, KitId};
 use nmp_server::engine;
+use nmp_server::sequence::Sequence;
 use nmp_server::users::AudioKeys;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,6 +150,19 @@ impl FakeClient {
         self.socket.send(&buf).unwrap();
     }
 
+    /// Chooses how this musician hears the others and the server's sources.
+    fn hear(&self, seq: u32, sources: [f32; Source::COUNT], members: &[HearMember]) {
+        let mut bytes = Vec::new();
+        members.iter().for_each(|m| m.encode(&mut bytes));
+        self.send_packet(&Packet::Hear {
+            token: self.token,
+            seq,
+            flags: 0,
+            sources: sources.map(gain_to_wire),
+            members: &bytes,
+        });
+    }
+
     /// Receives until `pick` accepts a datagram (the mix keeps flowing meanwhile).
     fn recv_until<T>(&self, mut pick: impl FnMut(Packet<'_>) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -221,6 +237,17 @@ fn spawn_listener(socket: UdpSocket, stop: Arc<AtomicBool>) -> Arc<Mutex<Vec<Lev
     frames
 }
 
+/// Every source of the server as it is.
+const AT_0_DB: [f32; Source::COUNT] = [1.0; Source::COUNT];
+
+/// Musician `id` heard with this (gain, pan) for each track.
+fn member(id: u16, tracks: [(f32, f32); 2]) -> HearMember {
+    HearMember {
+        id,
+        tracks: tracks.map(|(gain, pan)| Level { gain, pan }),
+    }
+}
+
 #[test]
 fn pulse_reaches_other_musician_but_not_sender() {
     let engine = engine::spawn(config()).unwrap();
@@ -235,16 +262,7 @@ fn pulse_reaches_other_musician_but_not_sender() {
         .find(|(_, name)| name == "alice")
         .unwrap()
         .0;
-    engine
-        .control
-        .send(ControlCommand::UpdateClient {
-            id: alice_id,
-            update: ClientUpdate {
-                pan: Some(-1.0),
-                ..Default::default()
-            },
-        })
-        .unwrap();
+    bob.hear(1, AT_0_DB, &[member(alice_id, [(1.0, -1.0), (1.0, 0.0)])]);
 
     // Stream ~0.5 s at the real frame rate; Alice sends a DC pulse from frame 100.
     // Several frames long: a stall of a shared CI runner can make one packet miss its
@@ -486,7 +504,11 @@ fn local_click_gets_the_beat_grid_instead_of_the_server_click() {
     };
     let a = grid(&alice);
     let b = grid(&alice);
-    assert!(a.enabled && a.beats_per_bar == 4 && a.volume == 255);
+    assert!(a.enabled && a.beats_per_bar == 4);
+    assert_eq!(
+        a.volume, 128,
+        "the knob of the control room is the recording's"
+    );
     assert_eq!(a.period_ns, 500_000_000);
     // Both describe the same grid: beats a whole number of periods apart.
     let period = a.period_ns as f64 / 1000.0;
@@ -726,7 +748,7 @@ fn soundcheck_mutes_the_mixes_then_sets_each_gain_toward_the_target() {
 }
 
 #[test]
-fn split_tracks_get_their_own_pan_and_mute() {
+fn split_tracks_get_their_own_place_and_volume() {
     let engine = engine::spawn(config()).unwrap();
     // Alice sends voice (left input, 0.4) and guitar (right input, 0.2) as two tracks.
     let alice = FakeClient::try_join_with(
@@ -744,21 +766,8 @@ fn split_tracks_get_their_own_pan_and_mute() {
         .find(|(_, name)| name == "alice")
         .unwrap()
         .0;
-    let update = |update: ClientUpdate| {
-        engine
-            .control
-            .send(ControlCommand::UpdateClient {
-                id: alice_id,
-                update,
-            })
-            .unwrap();
-    };
-    // Voice hard left, guitar hard right.
-    update(ClientUpdate {
-        pan: Some(-1.0),
-        pan_2: Some(1.0),
-        ..Default::default()
-    });
+    // For Bob: voice hard left, guitar hard right.
+    bob.hear(1, AT_0_DB, &[member(alice_id, [(1.0, -1.0), (1.0, 1.0)])]);
 
     let duo: Vec<f32> = (0..FRAME_SIZE).flat_map(|_| [0.4f32, 0.2]).collect();
     let silence = vec![0.0f32; FRAME_SIZE];
@@ -766,10 +775,7 @@ fn split_tracks_get_their_own_pan_and_mute() {
     let mut muted_at = None;
     for seq in 0..frames_for_ms(800) as u32 {
         if seq == frames_for_ms(400) as u32 {
-            update(ClientUpdate {
-                muted_2: Some(true),
-                ..Default::default()
-            });
+            bob.hear(2, AT_0_DB, &[member(alice_id, [(1.0, -1.0), (0.0, 1.0)])]);
             muted_at = Some(Instant::now());
         }
         alice.send_stereo(seq, &duo);
@@ -784,7 +790,7 @@ fn split_tracks_get_their_own_pan_and_mute() {
     std::thread::sleep(Duration::from_millis(50));
     let snap = engine.control.snapshot();
     let a = snap.clients.iter().find(|c| c.name == "alice").unwrap();
-    assert!(a.split && a.muted_2 && !a.muted);
+    assert!(a.split && a.recorded_2, "the recording does not follow Bob");
     stop.store(true, Ordering::Relaxed);
     engine.stop();
 
@@ -916,18 +922,87 @@ fn drum_machine_is_heard_and_leads_the_metronome() {
     engine.control.send(drums(meter(Meter::FourFour))).unwrap();
     println!("mix time with drums: {:.1} µs per frame", s.mix_time_us);
 
+    // The control room's fader is the recording's; Alice's own one changes what she hears.
     engine
         .control
         .send(drums(DrumUpdate {
-            muted: Some(true),
+            gain: Some(0.0),
             ..Default::default()
         }))
         .unwrap();
     listen(0.1);
-    assert_eq!(listen(0.6).0, 0.0, "muted");
+    assert!(listen(0.6).0 > 0.1, "drums lowered for the recording only");
+    alice.hear(1, [0.0, 1.0, 1.0, 1.0], &[]);
+    listen(0.1);
+    assert_eq!(listen(0.6).0, 0.0, "muted by Alice");
+    let s = engine.control.snapshot();
+    assert!(s.drums.playing && s.drums.level_dbfs > -30.0);
     engine.control.send(drums(play(false))).unwrap();
     listen(0.1);
-    assert!(!engine.control.snapshot().drums.playing);
+    let s = engine.control.snapshot();
+    assert!(!s.drums.playing);
+    assert_eq!(s.metronome.beats_per_bar, 3, "its own bar again");
+    engine.stop();
+}
+
+/// The accents fall on the bar of what gives the beats: the sequence, else the drums.
+#[test]
+fn the_metronome_takes_the_bar_of_what_it_follows() {
+    let engine = engine::spawn(EngineConfig {
+        snapshot_interval: Duration::from_millis(10),
+        ..config()
+    })
+    .unwrap();
+    let send = |cmd| engine.control.send(cmd).unwrap();
+    let bar = |want: u8, when: &str| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.control.snapshot().metronome.beats_per_bar != want {
+            assert!(Instant::now() < deadline, "{when}: never {want} beats");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let drums = |play| ControlCommand::SetDrums {
+        update: DrumUpdate {
+            meter: Some(Meter::SixEight),
+            play: Some(play),
+            ..Default::default()
+        },
+        kit: Some((KitId::Studio, drumkits::load(KitId::Studio).unwrap())),
+    };
+    let play = |play| {
+        ControlCommand::SequenceTransport(SequenceTransport {
+            play: Some(play),
+            ..Default::default()
+        })
+    };
+    // Ten seconds in 3/4, a click every half second.
+    let len = 480_000;
+    let beats = (0..20).map(|i| Beat {
+        at: i * 24_000,
+        in_bar: (i % 3) as u8,
+    });
+    send(ControlCommand::LoadSequence(Some(Arc::new(Sequence {
+        name: "song".into(),
+        music: vec![0; 2 * len].into(),
+        click: vec![0; len].into(),
+        tempo: Some(TempoMap {
+            bpm: 120.0,
+            beats_per_bar: 3,
+            meter_detected: true,
+            beats: beats.collect(),
+        }),
+        tempo_analyzed: true,
+    }))));
+    bar(4, "sync off");
+    send(drums(true));
+    bar(2, "drums in 6/8");
+    send(ControlCommand::SetMetronomeSync(true));
+    send(play(true));
+    bar(3, "locked on the sequence, whatever the drums");
+    send(play(false));
+    bar(2, "the drums lead again");
+    send(drums(false));
+    bar(3, "nothing plays: the bar of the sequence");
     engine.stop();
 }
 
@@ -1065,6 +1140,178 @@ fn recording_tap_receives_the_mix_without_touching_live_audio() {
     // Alice's tone is in the recording (the recording is not an N-1 mix).
     assert!(recorded.iter().any(|&s| (s - 0.25).abs() < 0.01));
     assert!(ring.is_abandoned(), "engine released the tap on stop");
+}
+
+/// Steady levels, one per musician: Alice 0.2, Bob 0.4. Returns what Bob hears and what is
+/// recorded once `choose` was applied.
+fn heard_and_recorded(choose: impl FnOnce(&engine::RunningEngine, &FakeClient, u16)) -> [f32; 2] {
+    let engine = engine::spawn(config()).unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    let id = wait_for_client(&engine, "alice");
+    let stop = Arc::new(AtomicBool::new(false));
+    let bob_hears = spawn_listener(bob.socket.try_clone().unwrap(), stop.clone());
+    choose(&engine, &bob, id);
+    let (tap, mut ring) = rtrb::RingBuffer::<f32>::new(96_000);
+    engine
+        .control
+        .send(ControlCommand::StartRecording {
+            tap,
+            file: "test.mp3".into(),
+            stereo: false,
+        })
+        .unwrap();
+    let start = Instant::now();
+    for seq in 0..frames_for_ms(500) as u32 {
+        alice.send(seq, &[0.2; FRAME_SIZE]);
+        bob.send(seq, &[0.4; FRAME_SIZE]);
+        if let Some(wait) =
+            (start + frames_to_duration(seq as u64 + 1)).checked_duration_since(Instant::now())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+    let end = Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    engine.stop();
+    // Medians: a few frames may be concealed on a busy machine.
+    let median = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    let heard = bob_hears.lock().unwrap();
+    let steady = heard
+        .iter()
+        .filter(|(t, _)| *t > start + Duration::from_millis(150) && *t < end);
+    let n = ring.slots();
+    let recorded: Vec<f32> = ring.read_chunk(n).unwrap().into_iter().collect();
+    let recorded = recorded[recorded.len() / 3..recorded.len() * 9 / 10].to_vec();
+    [
+        median(steady.map(|(_, l)| l[0]).collect()),
+        median(recorded),
+    ]
+}
+
+#[test]
+fn personal_volumes_and_the_recording_do_not_touch_each_other() {
+    let close = |got: [f32; 2], want: [f32; 2]| {
+        let ok = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+        assert!(ok, "heard and recorded: {got:?}, expected {want:?}");
+    };
+    close(heard_and_recorded(|_, _, _| {}), [0.2, 0.6]);
+    close(
+        heard_and_recorded(|_, bob, alice| {
+            bob.hear(1, AT_0_DB, &[member(alice, [(0.5, 0.0), (1.0, 0.0)])]);
+        }),
+        [0.1, 0.6],
+    );
+    // In mono there are no sides: placing Alice on one must not lower her.
+    close(
+        heard_and_recorded(|_, bob, alice| {
+            bob.send_packet(&Packet::Ping {
+                token: bob.token,
+                client_time_us: 1,
+                last_rtt_us: 0,
+                down_mode: 0,
+                flags: nmp_core::protocol::PING_MONO_MIX,
+                input_gains: [0; 2],
+                gain_ack: 0,
+                instruments: [0; 2],
+            });
+            bob.hear(1, AT_0_DB, &[member(alice, [(1.0, -1.0), (1.0, 0.0)])]);
+        }),
+        [0.2, 0.6],
+    );
+    let send = |engine: &engine::RunningEngine, cmd| engine.control.send(cmd).unwrap();
+    // Every fader of the control room.
+    close(
+        heard_and_recorded(|engine, _, id| {
+            let update = ClientUpdate {
+                gain: Some(2.0),
+                ..Default::default()
+            };
+            send(engine, ControlCommand::UpdateClient { id, update });
+            send(engine, ControlCommand::SetMasterGain(0.5));
+        }),
+        [0.2, 0.4],
+    );
+    close(
+        heard_and_recorded(|engine, _, id| {
+            let update = ClientUpdate {
+                recorded: Some(false),
+                ..Default::default()
+            };
+            send(engine, ControlCommand::UpdateClient { id, update });
+        }),
+        [0.2, 0.4],
+    );
+    // An admin's mute is for all; Bob turning Alice up does not bring her back.
+    close(
+        heard_and_recorded(|engine, bob, id| {
+            bob.hear(1, AT_0_DB, &[member(id, [(2.0, 0.0), (1.0, 0.0)])]);
+            send(engine, ControlCommand::MuteForAll { id, muted: true });
+        }),
+        [0.0, 0.4],
+    );
+}
+
+#[test]
+fn the_band_is_told_who_plays_and_who_is_muted() {
+    let engine = engine::spawn(config()).unwrap();
+    let alice = FakeClient::join(engine.local_addr, "alice");
+    let bob = FakeClient::join(engine.local_addr, "bob");
+    let id = wait_for_client(&engine, "alice");
+    /// Id, name, muted.
+    type Told = (u16, String, bool);
+    // (own flags, the others)
+    let band = |c: &FakeClient, want: &dyn Fn(u8, &[Told]) -> bool| {
+        c.recv_sealed_until(|p| match p {
+            Packet::Band { flags, members, .. } => {
+                let members: Vec<_> = BandMember::decode_all(members)
+                    .map(|m| (m.id, m.name.to_owned(), m.muted))
+                    .collect();
+                want(flags, &members).then_some(())
+            }
+            _ => None,
+        })
+    };
+    bob.hear(1, AT_0_DB, &[]);
+    band(&bob, &|flags, m| {
+        flags & BAND_YOU_ARE_MUTED == 0 && m == [(id, "alice".to_owned(), false)]
+    });
+    alice.hear(1, AT_0_DB, &[]);
+    engine
+        .control
+        .send(ControlCommand::MuteForAll { id, muted: true })
+        .unwrap();
+    band(&bob, &|_, m| m == [(id, "alice".to_owned(), true)]);
+    band(&alice, &|flags, _| flags & BAND_YOU_ARE_MUTED != 0);
+
+    // Leaving and coming back does not end the mute; the admin does.
+    let again = FakeClient::join(engine.local_addr, "alice");
+    let new_id = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let clients = engine.control.snapshot().clients;
+            if let Some(c) = clients.iter().find(|c| c.name == "alice" && c.id != id) {
+                assert!(c.muted_for_all);
+                break c.id;
+            }
+            assert!(Instant::now() < deadline, "the new session never appeared");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    again.hear(1, AT_0_DB, &[]);
+    band(&again, &|flags, _| flags & BAND_YOU_ARE_MUTED != 0);
+    engine
+        .control
+        .send(ControlCommand::MuteForAll {
+            id: new_id,
+            muted: false,
+        })
+        .unwrap();
+    band(&again, &|flags, _| flags & BAND_YOU_ARE_MUTED == 0);
+    engine.stop();
 }
 
 #[test]

@@ -5,17 +5,10 @@ use super::palette::*;
 use super::{card_frame, included_amps, ClientApp};
 use eframe::egui::{self, vec2, Align, Layout, RichText, Ui};
 
-pub(super) const TITLE: &str = "Credits and licences";
-const INTRO: &str = "EpicJam is free software, under the MIT licence. The captured amps, \
-                     included or downloaded, were made by the people below and keep their own.";
-
 impl ClientApp {
     pub(super) fn credits_button(&mut self, ui: &mut Ui) {
-        let button = ui.small_button(TITLE);
-        if button
-            .on_hover_text("Who made the captured amps, and their licences.")
-            .clicked()
-        {
+        let button = ui.button(RichText::new(t!("credits.title")).size(12.5));
+        if button.on_hover_text(t!("credits.tip")).clicked() {
             self.credits_open = true;
         }
     }
@@ -31,8 +24,8 @@ impl ClientApp {
             .frame(card_frame())
             .show(ctx, |ui| {
                 ui.set_width(size.x);
-                ui.label(RichText::new(TITLE).size(15.0).color(FG));
-                ui.label(RichText::new(INTRO).size(12.0).color(MUTED));
+                ui.label(RichText::new(t!("credits.title")).size(15.0).color(FG));
+                ui.label(RichText::new(t!("credits.intro")).size(12.0).color(MUTED));
                 ui.add_space(6.0);
                 let lines: Vec<&str> = included_amps::CREDITS.lines().collect();
                 let font = egui::FontId::monospace(11.0);
@@ -49,7 +42,7 @@ impl ClientApp {
                     });
                 ui.add_space(6.0);
                 let right = Layout::right_to_left(Align::Min);
-                ui.with_layout(right, |ui| ui.button("Close").clicked())
+                ui.with_layout(right, |ui| ui.button(t!("dialog.close")).clicked())
                     .inner
             });
         self.credits_open = !modal.inner && !modal.should_close();
@@ -70,7 +63,7 @@ mod tests {
         crate::instrument_pictures::install(&ctx);
         for view in [View::Setup, View::Diagnostics] {
             app.view = view;
-            draw(&mut app, &ctx, Some(TITLE));
+            draw(&mut app, &ctx, Some(t!("credits.title")));
             assert!(app.credits_open);
             // The text is there, and its button is on the page.
             draw(&mut app, &ctx, Some("Captured amps of EpicJam"));

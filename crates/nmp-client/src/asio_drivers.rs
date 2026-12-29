@@ -127,9 +127,7 @@ fn run(mut command: Command, silence: Duration, installed: &[Installed]) -> Resu
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                list.problem = Some(
-                    "An ASIO driver does not answer: it was left out, with those after it.".into(),
-                );
+                list.problem = Some(t!("asio.no_answer").into());
                 return Ok(list);
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -145,25 +143,17 @@ fn run(mut command: Command, silence: Duration, installed: &[Installed]) -> Resu
 /// Names the driver whose library crashed, and those that could not be looked at.
 fn crash_message(library: Option<&str>, installed: &[Installed]) -> String {
     let Some(library) = library.map(file_name) else {
-        return "An ASIO driver crashed: it was left out, with those after it.".into();
+        return t!("asio.crashed_unknown").into();
     };
     // The crash may be in a system library called by the driver.
     let Some(i) = installed.iter().position(|d| d.dll == library) else {
-        return format!(
-            "An ASIO driver crashed (in {library}): it was left out, with those after it."
-        );
+        return t!("asio.crashed_in", library = library);
     };
-    let mut text = format!(
-        "The ASIO driver \"{}\" crashed: it was left out.",
-        installed[i].name
-    );
+    let mut text = t!("asio.crashed", name = installed[i].name);
     let after: Vec<&str> = installed[i + 1..].iter().map(|d| d.name.as_str()).collect();
     if !after.is_empty() {
         // cpal walks the drivers in order: those can only be reached through it.
-        text += &format!(
-            " Not reachable because of it: {}. Uninstalling it helps.",
-            after.join(", ")
-        );
+        text += &t!("asio.hides", drivers = after.join(", "));
     }
     text
 }

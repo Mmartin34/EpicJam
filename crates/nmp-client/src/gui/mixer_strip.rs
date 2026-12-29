@@ -1,20 +1,26 @@
-//! One vertical strip of the input mixer (same look as the server's web console):
-//! instrument, mute and tuner, pan or track, fader with its meter, readout, name.
+//! The vertical strips (same look as the server's web console): of the input mixer
+//! ([`mixer_strip`]: instrument, mute, effects and tuner, pan or track, gain, fader with its
+//! meter, readout, name), and of the personal mix ([`heard_strip`]).
 //!
 //! The strip is laid out in fixed rectangles ([`Parts`]): whatever a strip shows, its
 //! fader lines up with the others, so one dB scale serves them all. The fader takes the
 //! height that is left: the page then needs no vertical scrolling.
 
+use super::effects::knob_dial;
 use super::palette::*;
 use super::tuner_panel;
+use super::widgets::{short_lines, text_width};
 use crate::audio::{InputMode, MixerStrip, MIXER_MAX_GAIN};
+use crate::hear::Volume;
 use crate::instrument_pictures as pictures;
+use crate::lang;
 use eframe::egui::{
     self, pos2, vec2, Align, AtomExt, Color32, CornerRadius, Layout, Rangef, Rect, RichText,
     Stroke, Ui,
 };
 use nmp_core::dsp::to_dbfs;
 use nmp_core::instrument::Instrument;
+use nmp_core::loudness::{MAX_GAIN_DB, MIN_GAIN_DB};
 
 /// Strip width range: strips share the card's width, and scroll below the minimum.
 /// 8 of them fit in a window well under the default width. Room for three buttons.
@@ -31,8 +37,9 @@ const INSTRUMENT_H: f32 = 28.0;
 const BUTTON_H: f32 = 22.0;
 const READOUT_H: f32 = 20.0;
 const NAME_H: f32 = 22.0;
+const KNOB_H: f32 = 26.0;
 /// Shortest usable fader.
-const FADER_MIN_H: f32 = 110.0;
+const FADER_MIN_H: f32 = 80.0;
 const METER_W: f32 = 10.0;
 /// Narrower than this, a strip has no room for "Tune" next to the mute button (a tuning
 /// fork is drawn instead), nor for the pan's value (the readout shows it while dragging).
@@ -51,13 +58,15 @@ struct Parts {
     buttons: Rect,
     /// Pan (stereo) or track (2 tracks); nothing to place in mono.
     placement: Option<Rect>,
+    /// Gain knob of an input.
+    gain: Option<Rect>,
     fader: Rect,
     readout: Rect,
     name: Rect,
 }
 
 impl Parts {
-    fn of(strip: Rect, mode: InputMode) -> Self {
+    fn of(strip: Rect, placement: bool, gain: bool) -> Self {
         let inner = strip.shrink(MARGIN);
         let mut top = inner.top();
         let mut down = |height: f32| {
@@ -67,7 +76,8 @@ impl Parts {
         };
         let instrument = down(INSTRUMENT_H);
         let buttons = down(BUTTON_H);
-        let placement = (mode != InputMode::Mono).then(|| down(BUTTON_H));
+        let placement = placement.then(|| down(BUTTON_H));
+        let gain = gain.then(|| down(KNOB_H));
         let mut bottom = inner.bottom();
         let mut up = |height: f32| {
             let part = Rect::from_min_size(
@@ -83,6 +93,7 @@ impl Parts {
             instrument,
             buttons,
             placement,
+            gain,
             fader: Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right(), bottom)),
             readout,
             name,
@@ -91,14 +102,21 @@ impl Parts {
 }
 
 /// Height under which a strip's fader would be too short to use.
-pub(super) fn min_height(mode: InputMode) -> f32 {
-    let placement = if mode == InputMode::Mono {
-        0.0
-    } else {
-        BUTTON_H + SPACING
-    };
-    let fixed = INSTRUMENT_H + BUTTON_H + placement + READOUT_H + NAME_H + 4.0 * SPACING;
+fn min_height_with(placement: bool, gain: bool) -> f32 {
+    let row = |there: bool, height: f32| if there { height + SPACING } else { 0.0 };
+    let rows = row(placement, BUTTON_H) + row(gain, KNOB_H);
+    let fixed = INSTRUMENT_H + BUTTON_H + rows + READOUT_H + NAME_H + 4.0 * SPACING;
     2.0 * MARGIN + fixed + FADER_MIN_H
+}
+
+/// Of a strip of the input mixer.
+pub(super) fn min_height(mode: InputMode) -> f32 {
+    min_height_with(mode != InputMode::Mono, true)
+}
+
+/// Of a strip of the personal mix.
+pub(super) fn heard_min_height(pan: bool) -> f32 {
+    min_height_with(pan, false)
 }
 
 /// Width of each of `count` strips in `avail` points.
@@ -133,6 +151,8 @@ pub(super) struct StripView {
     pub tuning: Option<bool>,
     /// Names of the effects that are on; `None`: the instrument has no effects.
     pub effects: Option<String>,
+    /// Next to the effects of its input: nothing to open, and they have the tuner.
+    pub alone: bool,
 }
 
 /// What a click on a strip asks for.
@@ -140,8 +160,8 @@ pub(super) struct StripView {
 pub(super) enum StripAction {
     /// Guitars and basses only.
     Tune,
-    /// Instruments with effects only.
-    Effects,
+    /// The page of the input: its effects.
+    Open,
 }
 
 /// Draws the strip. Returns what was clicked, and the fader's vertical range for
@@ -153,15 +173,8 @@ pub(super) fn mixer_strip(
     instrument: &mut String,
 ) -> (Option<StripAction>, Rangef) {
     let index = view.index;
-    let (rect, _) = ui.allocate_exact_size(view.size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(11),
-        CARD_2,
-        Stroke::new(1.0, LINE),
-        egui::StrokeKind::Inside,
-    );
-    let parts = Parts::of(rect, view.mode);
+    let rect = strip_frame(ui, view.size, if view.alone { ACCENT } else { LINE });
+    let parts = Parts::of(rect, view.mode != InputMode::Mono, true);
     let inner = parts.name.width();
     let roomy = inner >= ROOMY;
 
@@ -173,16 +186,16 @@ pub(super) fn mixer_strip(
             instrument,
             inner,
             true,
-            "What is plugged into this input (for you only: the server shows the \
-             instrument chosen under \"You send\")",
+            t!("strip.instrument_tip"),
         )
     });
     let current = Instrument::from_key(instrument).unwrap_or_default();
 
     let half = (inner - 4.0) / 2.0;
-    let action = at(ui, parts.buttons, |ui| {
-        let tunable = tuner_panel::is_tunable(current);
-        let count = 1 + usize::from(tunable) + usize::from(view.effects.is_some());
+    let mut action = at(ui, parts.buttons, |ui| {
+        let tunable = !view.alone && tuner_panel::is_tunable(current);
+        let effects = view.effects.as_ref().filter(|_| !view.alone);
+        let count = 1 + usize::from(tunable) + usize::from(effects.is_some());
         let width = match count {
             1 => inner.min(46.0),
             2 => half,
@@ -197,27 +210,31 @@ pub(super) fn mixer_strip(
             ui.add_space((inner - width) / 2.0);
         }
         if strip_button(ui, width, "M", s.mute, BAD)
-            .on_hover_text("Mute")
+            .on_hover_text(t!("strip.mute"))
             .clicked()
         {
             s.mute = !s.mute;
         }
         let mut action = None;
-        if let Some(on) = &view.effects {
+        if let Some(on) = effects {
             let hint = if on.is_empty() {
-                "Effects of this input: none on".to_owned()
+                t!("strip.effects_none").to_owned()
             } else {
-                format!("Effects of this input: {on}")
+                t!("strip.effects_on", effects = on)
             };
-            if strip_button(ui, width, "FX", !on.is_empty(), ACCENT)
+            if strip_button(ui, width, t!("strip.fx"), !on.is_empty(), ACCENT)
                 .on_hover_text(hint)
                 .clicked()
             {
-                action = Some(StripAction::Effects);
+                action = Some(StripAction::Open);
             }
         }
         let on = view.tuning == Some(true);
-        let text = if roomy && count == 2 { "Tune" } else { "" };
+        let text = if roomy && count == 2 {
+            t!("strip.tune")
+        } else {
+            ""
+        };
         if tunable && tune_button(ui, width, text, on, view.tuning.is_some()).clicked() {
             action = Some(StripAction::Tune);
         }
@@ -229,9 +246,15 @@ pub(super) fn mixer_strip(
         at(ui, rect, |ui| {
             if view.mode == InputMode::Split {
                 for t in 0..2 {
-                    if strip_button(ui, half, &format!("T{}", t + 1), s.track == t, ACCENT)
-                        .on_hover_text(format!("Send this input on track {}", t + 1))
-                        .clicked()
+                    if strip_button(
+                        ui,
+                        half,
+                        &t!("strip.track", number = t + 1),
+                        s.track == t,
+                        ACCENT,
+                    )
+                    .on_hover_text(t!("strip.track_tip", number = t + 1))
+                    .clicked()
                     {
                         s.track = t;
                     }
@@ -241,7 +264,7 @@ pub(super) fn mixer_strip(
             let id = egui::Id::unique(("mixer-pan", index));
             let width = if roomy { inner - 30.0 } else { inner };
             panning = pan_control(ui, id, &mut s.pan, width)
-                .on_hover_text(format!("Pan: {} (double-click: centre)", pan_label(s.pan)))
+                .on_hover_text(t!("strip.pan_tip", pan = pan_label(s.pan)))
                 .dragged();
             if roomy {
                 ui.label(
@@ -254,75 +277,259 @@ pub(super) fn mixer_strip(
         });
     }
 
-    at(ui, parts.fader, |ui| {
-        let height = parts.fader.height();
-        ui.add_space((inner - CAP.x - 5.0 - METER_W) / 2.0);
-        ui.spacing_mut().item_spacing.x = 5.0;
-        fader(
+    if let Some(rect) = parts.gain {
+        gain_knob(
             ui,
-            egui::Id::unique(("mixer-fader", index)),
-            &mut s.gain,
-            height,
-        )
-        .on_hover_text("Level of this input in your mix (double-click: 0 dB)");
-        let (level, hold) = view.level;
+            rect,
+            egui::Id::unique(("mixer-gain", index)),
+            &mut s.gain_db,
+        );
+    }
+
+    at(ui, parts.fader, |ui| {
         let sent = sent_level(s, view.tuning);
-        let meter = strip_meter(ui, level * sent, hold * sent, height);
+        let id = egui::Id::unique(("mixer-fader", index));
+        let level = (view.level.0 * sent, view.level.1 * sent);
+        let (fader, meter) = fader_and_meter(ui, id, &mut s.gain, level);
+        fader.on_hover_text(t!("strip.fader_tip"));
         if view.clip {
             clip_light(ui.painter(), meter.rect);
         }
-        meter.on_hover_text(
-            "Level of this input in your mix, after its effects, fader and mute (nothing \
-             while you tune it).\n\
-             CLIP: it is too loud as it comes in. Lower the gain of your audio interface: \
-             the fader cannot repair it.",
-        );
+        meter.on_hover_text(t!("strip.meter_tip"));
     });
 
+    let shown = if panning {
+        pan_label(s.pan)
+    } else {
+        gain_readout(s.gain)
+    };
+    readout(ui, parts.readout, &shown, false);
+    let id = egui::Id::unique(("mixer-name", index));
+    let mut names = strip_names(index, current);
+    names.push((index + 1).to_string());
+    let name = name_plate(ui, parts.name, id, &names, strip_color(index + 1));
+    let about = match current {
+        Instrument::None => t!("input.number", number = index + 1),
+        i => t!(
+            "strip.input_instrument",
+            number = index + 1,
+            instrument = lang::instrument(i)
+        ),
+    };
+    if view.alone {
+        name.on_hover_text(about);
+    } else if name
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(t!("strip.name_tip", strip = about))
+        .clicked()
+    {
+        action = Some(StripAction::Open);
+    }
+    (action, parts.fader.y_range())
+}
+
+/// Someone or something heard, at a volume that only this musician hears.
+pub(super) struct HeardStrip {
+    pub id: egui::Id,
+    pub size: egui::Vec2,
+    pub picture: egui::Atom<'static>,
+    /// Instrument, or what the source is doing.
+    /// From the most to the least complete, like `names`.
+    pub about: Vec<String>,
+    pub about_color: Color32,
+    /// From the longest to the shortest: the first one that fits is shown.
+    pub names: Vec<String>,
+    pub color: Color32,
+    /// Level and its peak hold, before the volume.
+    pub level: (f32, f32),
+    pub hint: String,
+    /// The musician themself.
+    pub own: bool,
+    /// Room for the pan is kept on every strip when some have one.
+    pub pan: bool,
+}
+
+/// Draws a strip of the personal mix; `placed`: this one has a pan. Returns whether the
+/// volume changed, and the fader's vertical range for [`fader_scale`].
+pub(super) fn heard_strip(
+    ui: &mut Ui,
+    view: HeardStrip,
+    volume: &mut Volume,
+    placed: bool,
+) -> (bool, Rangef) {
+    let before = *volume;
+    let rect = strip_frame(ui, view.size, if view.own { ACCENT } else { LINE });
+    let parts = Parts::of(rect, view.pan, false);
+    let inner = parts.name.width();
+    at(ui, parts.instrument, |ui| {
+        ui.add(egui::WidgetAtom::new(view.picture));
+        let room = ui.available_width();
+        let about = short_lines(ui, &view.about, 11.0, room);
+        let about = RichText::new(about).size(11.0).color(view.about_color);
+        ui.add(egui::Label::new(about).selectable(false).extend());
+        #[cfg(test)]
+        super::fit_tests::note_overflow(parts.instrument.expand(4.0), ui.min_rect());
+    });
+    at(ui, parts.buttons, |ui| {
+        let width = inner.min(46.0);
+        ui.add_space((inner - width) / 2.0);
+        if strip_button(ui, width, "M", volume.mute, BAD)
+            .on_hover_text(t!("strip.heard_mute_tip"))
+            .clicked()
+        {
+            volume.mute = !volume.mute;
+        }
+    });
+    let mut panning = false;
+    if let Some(rect) = parts.placement.filter(|_| placed) {
+        panning = at(ui, rect, |ui| {
+            pan_control(ui, view.id.with("pan"), &mut volume.pan, inner)
+                .on_hover_text(t!("strip.heard_pan_tip", pan = pan_label(volume.pan)))
+                .dragged()
+        });
+    }
+    at(ui, parts.fader, |ui| {
+        let gain = if volume.mute { 0.0 } else { volume.gain };
+        let level = (view.level.0 * gain, view.level.1 * gain);
+        let id = view.id.with("fader");
+        let (fader, meter) = fader_and_meter(ui, id, &mut volume.gain, level);
+        fader.on_hover_text(t!("strip.heard_fader_tip", hint = view.hint));
+        meter.on_hover_text(t!("strip.heard_meter_tip"));
+    });
+    let shown = if panning {
+        pan_label(volume.pan)
+    } else {
+        gain_readout(volume.gain)
+    };
+    let changed = !view.own && volume.gain != 1.0;
+    readout(ui, parts.readout, &shown, changed);
+    let name = view.names.first().cloned().unwrap_or_default();
+    name_plate(
+        ui,
+        parts.name,
+        view.id.with("name"),
+        &view.names,
+        view.color,
+    )
+    .on_hover_text(name);
+    (*volume != before, parts.fader.y_range())
+}
+
+/// Background of a strip.
+fn strip_frame(ui: &mut Ui, size: egui::Vec2, line: Color32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(11),
+        CARD_2,
+        Stroke::new(1.0, line),
+        egui::StrokeKind::Inside,
+    );
+    rect
+}
+
+/// Fader and its meter, centred, as high as the room there is.
+fn fader_and_meter(
+    ui: &mut Ui,
+    id: egui::Id,
+    gain: &mut f32,
+    (level, hold): (f32, f32),
+) -> (egui::Response, egui::Response) {
+    let room = ui.max_rect();
+    ui.add_space((room.width() - CAP.x - 5.0 - METER_W) / 2.0);
+    ui.spacing_mut().item_spacing.x = 5.0;
+    let fader = fader(ui, id, gain, room.height());
+    (fader, strip_meter(ui, level, hold, room.height()))
+}
+
+/// Value of the fader. `marked`: it is not at its usual place.
+fn readout(ui: &Ui, rect: Rect, text: &str, marked: bool) {
     let p = ui.painter();
     p.rect(
-        parts.readout,
+        rect,
         CornerRadius::same(6),
         INSET,
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, if marked { ACCENT } else { LINE }),
         egui::StrokeKind::Inside,
     );
     p.text(
-        parts.readout.center(),
+        rect.center(),
         egui::Align2::CENTER_CENTER,
-        if panning {
-            pan_label(s.pan)
-        } else {
-            gain_readout(s.gain)
-        },
+        text,
         egui::FontId::proportional(12.0),
         FG,
     );
+}
 
-    p.rect_filled(parts.name, CornerRadius::same(7), strip_color(index + 1));
-    // The longest name that fits.
+/// Name of a strip, on its colour: the first of `names` that fits, else the last one, cut.
+fn name_plate(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    names: &[String],
+    color: Color32,
+) -> egui::Response {
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), color);
     let font = egui::FontId::proportional(11.0);
-    let names = strip_names(index, current);
     let galley = names
         .iter()
         .map(|n| p.layout_no_wrap(n.clone(), font.clone(), BG))
-        .find(|g| g.size().x <= inner - 2.0)
-        .unwrap_or_else(|| p.layout_no_wrap((index + 1).to_string(), font.clone(), BG));
-    p.galley(
-        parts.name.center() - galley.size() / 2.0,
-        galley,
-        BG, // Unused: the galley has its colour.
-    );
-    ui.interact(
-        parts.name,
-        egui::Id::unique(("mixer-name", index)),
-        egui::Sense::hover(),
-    )
-    .on_hover_text(match current {
-        Instrument::None => format!("Input {}", index + 1),
-        i => format!("Input {}: {}", index + 1, i.label()),
-    });
-    (action, parts.fader.y_range())
+        .find(|g| g.size().x <= rect.width() - 2.0)
+        .unwrap_or_else(|| {
+            let name = names.last().cloned().unwrap_or_default();
+            let mut job = egui::text::LayoutJob::simple_singleline(name, font, BG);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 6.0);
+            p.layout_job(job)
+        });
+    // The colour is not used: the galley has its own.
+    p.galley(rect.center() - galley.size() / 2.0, galley, BG);
+    ui.interact(rect, id, egui::Sense::click())
+}
+
+/// Gain knob of an input (dB), with its value beside it. Dragging up or down turns it from
+/// where it is; double-click: 0 dB.
+fn gain_knob(ui: &mut Ui, rect: Rect, id: egui::Id, db: &mut f32) {
+    /// Points of drag for the whole range.
+    const TRAVEL: f32 = 200.0;
+    let response = ui
+        .interact(rect, id, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(t!("strip.gain_tip"));
+    let range = (MIN_GAIN_DB, MAX_GAIN_DB);
+    if response.double_clicked() {
+        *db = 0.0;
+    } else if response.dragged() {
+        let by = -response.drag_delta().y / TRAVEL * (range.1 - range.0);
+        *db = (*db + by).clamp(range.0, range.1);
+    }
+    let radius = rect.height() / 2.0;
+    let roomy = rect.width() >= ROOMY;
+    let text_w = if roomy { 44.0 } else { 30.0 };
+    let left = rect.center().x - (2.0 * radius + 5.0 + text_w) / 2.0;
+    let center = pos2(left + radius, rect.center().y);
+    let p = ui.painter();
+    knob_dial(p, (center, radius), range, *db, true);
+    let text = pos2(center.x + radius + 5.0, rect.center().y);
+    let font = egui::FontId::proportional;
+    // No "-0.0".
+    let value = (*db * 10.0).round() / 10.0 + 0.0;
+    if roomy {
+        let above = text - vec2(0.0, 6.5);
+        p.text(
+            above,
+            egui::Align2::LEFT_CENTER,
+            t!("strip.gain"),
+            font(10.0),
+            MUTED,
+        );
+        let value = format!("{value:+.1} dB");
+        let below = text + vec2(0.0, 6.5);
+        p.text(below, egui::Align2::LEFT_CENTER, value, font(11.0), FG);
+    } else {
+        let value = format!("{value:+.1}");
+        p.text(text, egui::Align2::LEFT_CENTER, value, font(11.0), FG);
+    }
 }
 
 /// Gain from the effects of an input to the mix: none while its tuner is open, which
@@ -339,37 +546,37 @@ pub(super) fn sent_level(s: &MixerStrip, tuning: Option<bool>) -> f32 {
 fn strip_names(index: usize, instrument: Instrument) -> Vec<String> {
     let n = index + 1;
     match instrument {
-        Instrument::None => vec![format!("Input {n}")],
+        Instrument::None => vec![t!("input.number", number = n)],
         i => vec![
-            format!("{n} {}", i.label()),
+            format!("{n} {}", lang::instrument(i)),
             format!("{n} {}", short_label(i)),
         ],
     }
 }
 
 /// Instrument name for a narrow strip.
-fn short_label(instrument: Instrument) -> &'static str {
+pub(super) fn short_label(instrument: Instrument) -> &'static str {
     match instrument {
         Instrument::None => "",
-        Instrument::Voice => "Voice",
-        Instrument::ElectricGuitar => "E.gtr",
-        Instrument::AcousticGuitar => "A.gtr",
-        Instrument::Bass => "Bass",
-        Instrument::GuitarVoice => "Gt+V",
-        Instrument::Drums => "Drum",
-        Instrument::KickDrum => "Kick",
-        Instrument::SnareDrum => "Snare",
-        Instrument::Toms => "Toms",
-        Instrument::Overheads => "OH",
-        Instrument::Percussion => "Perc",
-        Instrument::Piano => "Piano",
-        Instrument::Keyboard => "Keys",
-        Instrument::Saxophone => "Sax",
-        Instrument::Brass => "Brass",
-        Instrument::Strings => "Violin",
-        Instrument::Winds => "Flute",
-        Instrument::Electronics => "DJ",
-        Instrument::Other => "Other",
+        Instrument::Voice => t!("instrument_short.voice"),
+        Instrument::ElectricGuitar => t!("instrument_short.electric-guitar"),
+        Instrument::AcousticGuitar => t!("instrument_short.acoustic-guitar"),
+        Instrument::Bass => t!("instrument_short.bass"),
+        Instrument::GuitarVoice => t!("instrument_short.guitar-voice"),
+        Instrument::Drums => t!("instrument_short.drums"),
+        Instrument::KickDrum => t!("instrument_short.kick-drum"),
+        Instrument::SnareDrum => t!("instrument_short.snare-drum"),
+        Instrument::Toms => t!("instrument_short.toms"),
+        Instrument::Overheads => t!("instrument_short.overheads"),
+        Instrument::Percussion => t!("instrument_short.percussion"),
+        Instrument::Piano => t!("instrument_short.piano"),
+        Instrument::Keyboard => t!("instrument_short.keyboard"),
+        Instrument::Saxophone => t!("instrument_short.saxophone"),
+        Instrument::Brass => t!("instrument_short.brass"),
+        Instrument::Strings => t!("instrument_short.strings"),
+        Instrument::Winds => t!("instrument_short.winds"),
+        Instrument::Electronics => t!("instrument_short.electronics"),
+        Instrument::Other => t!("instrument_short.other"),
     }
 }
 
@@ -401,14 +608,14 @@ pub(super) fn gain_readout(gain: f32) -> String {
 fn pan_label(pan: f32) -> String {
     let p = (pan.clamp(-1.0, 1.0) * 100.0).round() as i32;
     match p {
-        0 => "C".into(),
-        p if p < 0 => format!("L{}", -p),
-        p => format!("R{p}"),
+        0 => t!("strip.centre").into(),
+        p if p < 0 => t!("strip.pan_left", percent = -p),
+        p => t!("strip.pan_right", percent = p),
     }
 }
 
 /// Strip name colour: `hsl((id * 67) % 360, 70%, 62%)`, like the web console's musicians.
-fn strip_color(id: usize) -> Color32 {
+pub(super) fn strip_color(id: usize) -> Color32 {
     let (h, s, l) = (((id * 67) % 360) as f32, 0.70f32, 0.62f32);
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let hp = h / 60.0;
@@ -484,6 +691,12 @@ pub(super) fn tune_button(
     on: bool,
     playing: bool,
 ) -> egui::Response {
+    // A word that is too long in this language gives way to the tuning fork too.
+    let text = if text_width(ui, text, 11.0) > width - 6.0 {
+        ""
+    } else {
+        text
+    };
     ui.add_enabled_ui(playing, |ui| {
         let response = strip_button(ui, width, text, on, ACCENT);
         if text.is_empty() {
@@ -506,8 +719,8 @@ pub(super) fn tune_button(
         response
     })
     .inner
-    .on_hover_text("Tune your instrument. This input is not heard meanwhile.")
-    .on_disabled_hover_text("Tuner: connect or practice first.")
+    .on_hover_text(t!("strip.tune_tip"))
+    .on_disabled_hover_text(t!("strip.tune_offline"))
 }
 
 /// Where the cap's centre travels, so that the cap never leaves the fader zone.
@@ -647,7 +860,7 @@ fn clip_light(p: &egui::Painter, meter: Rect) {
     p.text(
         light.center(),
         egui::Align2::CENTER_CENTER,
-        "CLIP",
+        t!("strip.clip"),
         egui::FontId::proportional(9.0),
         BG,
     );
@@ -707,7 +920,7 @@ pub(super) fn instrument_menu(
             s.button_padding.x = 4.0;
             s.item_spacing.x = 2.0;
         }
-        let name = if strip { "" } else { current.label() };
+        let name = if strip { "" } else { lang::instrument(current) };
         egui::ComboBox::from_id_salt(id_salt)
             .width(width)
             .wrap_mode(egui::TextWrapMode::Truncate)
@@ -729,12 +942,12 @@ pub(super) fn instrument_menu(
                 // A strip's menu is wider than its button.
                 ui.set_min_width(170.0);
                 for i in Instrument::ALL {
-                    let entry = (pictures::atom(i, 16.0), i.label());
+                    let entry = (pictures::atom(i, 16.0), lang::instrument(i));
                     picked |= ui.selectable_value(&mut current, i, entry).changed();
                 }
             })
             .response
-            .on_hover_text(format!("{}\n{hint}", current.label()));
+            .on_hover_text(format!("{}\n{hint}", lang::instrument(current)));
     });
     if picked {
         *key = current.key().to_owned();
@@ -772,6 +985,8 @@ mod tests {
         assert_eq!(sent_level(&s, None), 0.5);
         assert_eq!(sent_level(&s, Some(false)), 0.5);
         assert_eq!(sent_level(&s, Some(true)), 0.0);
+        s.gain_db = 20.0;
+        assert!((sent_level(&s, None) - 5.0).abs() < 1e-4);
         s.mute = true;
         assert_eq!(sent_level(&s, None), 0.0);
     }
@@ -791,9 +1006,10 @@ mod tests {
         for mode in [InputMode::Mono, InputMode::Stereo, InputMode::Split] {
             for extra in [0.0, 200.0] {
                 let size = vec2(MIN_WIDTH, min_height(mode) + extra);
-                let parts = Parts::of(Rect::from_min_size(pos2(7.0, 9.0), size), mode);
+                let placed = mode != InputMode::Mono;
+                let parts = Parts::of(Rect::from_min_size(pos2(7.0, 9.0), size), placed, true);
                 assert!((parts.fader.height() - FADER_MIN_H - extra).abs() < 0.01);
-                let above = parts.placement.unwrap_or(parts.buttons);
+                let above = parts.gain.unwrap();
                 assert_eq!(parts.fader.top(), above.bottom() + SPACING);
                 assert_eq!(parts.readout.top(), parts.fader.bottom() + SPACING);
                 assert_eq!(parts.name.bottom(), 9.0 + size.y - MARGIN);

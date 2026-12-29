@@ -18,8 +18,9 @@
   <nav class="card s3 toc">
     <div class="label">Contents</div>
     <a href="#start">Getting started</a>
-    <a href="#client">The client: inputs and levels</a>
-    <a href="#mixer">Mixer, GAIN and soundcheck</a>
+    <a href="#client">The client: what you send</a>
+    <a href="#hear">The client: what you hear</a>
+    <a href="#mixer">Recording mix and soundcheck</a>
     <a href="#click">Metronome and clicks</a>
     <a href="#drums">Drum machine</a>
     <a href="#local-click">Local click (ahead of time)</a>
@@ -40,73 +41,92 @@
         Once the client has been started on your computer (Windows, Linux), <b>Open EpicJam</b> in Join
         the jam opens it with the address and your user name already filled in: type your password.</li>
       <li>Wear headphones. Hear yourself with your audio interface's direct monitoring (no delay) or the
-        client's <b>Local monitor</b>; the server never sends you your own sound (unless <b>S</b> is on).</li>
+        client: the <b>You</b> strip of its <b>You hear</b> tab. The server never sends you your own sound
+        (unless <b>Hear myself</b> is on in Setup).</li>
+      <li>Someone too loud for you? Lower them in <b>You hear</b>: only your headphones change.</li>
     </ol>
     <p><b>Your layout</b>: fold any panel with its chevron (▾), move it by dragging the dotted grip left of
       its title; drop the Video or Chat sidebar onto the other one to swap their sides. The arrangement is
       saved for your account (each user has their own, on any browser); <b>Reset layout</b> puts everything
       back. The client's window works the same way, saved on that computer.</p>
-    <p>The audio goes through the client only. This page (mixer, video, chat) never carries the band's
+    <p>The audio goes through the client only. This page (recording mix, video, chat) never carries the band's
       audio, so it cannot slow it down.</p>
   </section>
 
   <section class="card" id="client">
-    <div class="label">The client: inputs and levels</div>
+    <div class="label">The client: what you send</div>
+    <p>The <b>You send</b> tab is your sound as <b>the whole band hears it</b>: levels, effects, tuner. The sound
+      card, its channels and the connection are in <b>Setup</b>.</p>
     <table>
       <tr><th>Channels</th><td><b>Mono</b>: one input channel. <b>Stereo</b>: two channels as one stereo
         source (keyboard, stereo effects), left and right chosen freely. <b>2 tracks</b>: two channels sent
-        as separate tracks (e.g. voice + guitar): each gets its own strip here, with its own fader, pan and
-        mute. Stereo and 2 tracks double your upload, nothing else changes.</td></tr>
-      <tr><th>Mixer</th><td>In <b>Channels</b>: one strip per input of your interface (up to 8) with fader,
-        pan, mute and its meter, mixed in the client and sent as mono, stereo or 2 tracks. Offered whatever
-        the number of inputs; no added latency, no extra upload.</td></tr>
+        as separate tracks (e.g. voice + guitar): each gets its own volume in everyone's You hear, and its own
+        strip here. Stereo and 2 tracks double your upload, nothing else changes.</td></tr>
+      <tr><th>Input mixer</th><td>In <b>Channels</b>: one strip per input of your interface (up to 8) with its
+        gain, fader, mute, effects and meter, mixed in the client and sent as mono, stereo (each input has a
+        pan) or 2 tracks (each input goes to track <b>1</b> or <b>2</b>). Offered whatever the number of inputs;
+        no added latency, no extra upload.</td></tr>
       <tr><th>Instrument</th><td>What you play (one per track in "2 tracks"): shown with a picture on your
-        strip in the console, so the band and the admin see who is who at a glance. With the input mixer, it
+        strip, here and in the others' clients, so everyone sees who is who at a glance. With the input mixer, it
         follows from the instruments chosen on its strips.</td></tr>
-      <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). It is also
-        the <b>GAIN</b> knob of your strip in the console: an admin or a soundcheck may set it for you, and
-        your slider follows (saved with your settings). Aim for peaks around −12 dB on the "Sent" meter,
+      <tr><th>Input gain</th><td>The level you send to the band (one per track in "2 tracks"). A soundcheck
+        may set it for you: your slider follows (saved with your settings). With the input mixer, each input
+        also has its own gain, which a soundcheck never changes. Aim for peaks around −12 dB on the "Sent" meter,
         never red.</td></tr>
-      <tr><th>Tune</th><td>Once connected, in the <b>Setup</b> view, a tuner for each input whose instrument is a guitar or a bass
-        (with the input mixer: one button per input, also on its strip in the <b>Mixer</b> view). <b>Auto</b> finds the string you play; click a note to tune that
+      <tr><th>Tune</th><td>Once connected, a tuner for each input whose instrument is a guitar or a bass. <b>Auto</b> finds the string you play; click a note to tune that
         string only. <b>Half step down</b> is for E flat tuning, <b>Chromatic</b> takes any note. The band does
         not hear this input until you close the tuner.</td></tr>
-      <tr><th>Return mix</th><td><b>Stereo</b> (~1.6 Mbit/s download) or off: the mono fold-down, half the
+      <tr><th>Return mix</th><td>In <b>Setup</b>. <b>Stereo</b> (~1.6 Mbit/s download) or off: the mono fold-down, half the
         download (slow or shared connection). Your choice; the console shows it in the <b>Mix</b> column.</td></tr>
-      <tr><th>Jitter buffer</th><td>Absorbs irregular packet arrival. <b>Auto</b> grows it after a dropout
+      <tr><th>Jitter buffer</th><td>In <b>Setup</b>. Absorbs irregular packet arrival. <b>Auto</b> grows it after a dropout
         and shrinks it after 30 s of clean audio. Raise the minimum only if you hear frequent crackles.</td></tr>
-      <tr><th>Local click</th><td>See <a href="#local-click">below</a>.</td></tr>
       <tr><th>Diagnose latency</th><td>In the <b>Diagnostics</b> view. Measures for 5 s, while you keep playing, where the milliseconds go;
         the result also appears at the bottom of the control room.</td></tr>
+      <tr><th>Test tone</th><td>In <b>Diagnostics</b>. Sent in place of your instrument, to check the line without
+        playing.</td></tr>
+    </table>
+  </section>
+
+  <section class="card" id="hear">
+    <div class="label">The client: what you hear</div>
+    <p>The <b>You hear</b> tab is <b>your own mix</b>: lower the guitar, raise the voice, mute the metronome. Only you
+      hear these changes; the others and the recording keep theirs. They are kept on your computer for the next
+      time, for each musician and each source.</p>
+    <table>
+      <tr><th>Musicians</th><td>One fader, one pan and one <b>M</b> each (two of them for a musician sending
+        2 tracks), as soon as they join.</td></tr>
+      <tr><th>Drums, sequence, clicks</th><td>One fader and one <b>M</b> for each source the server plays. Starting
+        and stopping them is done on this page.</td></tr>
+      <tr><th>You</th><td>Your own sound, straight from your computer: no trip to the server. Off at first, because
+        with loudspeakers it can howl: wear headphones.</td></tr>
+      <tr><th>Headphones</th><td>The volume of everything you hear.</td></tr>
+      <tr><th>Local click</th><td>See <a href="#local-click">below</a>.</td></tr>
+      <tr><th>Reset</th><td>Everyone back to 0 dB, centred, nobody muted.</td></tr>
     </table>
   </section>
 
   <section class="card" id="mixer">
-    <div class="label">Mixer, GAIN and soundcheck</div>
+    <div class="label">Recording mix and soundcheck</div>
+    <p>The faders of this page mix <b>the recording</b>, for everyone who listens to it later. Nobody hears them
+      while playing: what each musician hears is set in the <b>You hear</b> tab of their own client. Anyone
+      logged in may move them.</p>
     <p>One strip per musician (and a second one, <code>#id · 2</code>, for a musician sending 2 tracks),
       then the sequence, its click, the drum machine, the metronome and the master. Under the strip number: a picture of
       what the strip carries (for a musician, the instrument chosen in their client, or "Not set").</p>
     <table>
-      <tr><th>GAIN</th><td>The knob at the top: the musician's <b>input gain</b>, like the trim of a
-        mixing desk. It is applied by their client before sending, so their meters and local monitor
-        follow, and it is saved on their computer: their setup stays calibrated from one session to the
-        next. Admins: drag up/down, double-click = 0 dB (−40..+24 dB), or click it then use the mouse
-        wheel for fine steps (the wheel never moves a knob or fader that was not clicked first, so
-        scrolling the page cannot change a level).</td></tr>
-      <tr><th>Fader</th><td>The balance in the band's mix, after the GAIN. Drag; double-click = 0 dB;
-        click then mouse wheel = fine steps.</td></tr>
-      <tr><th>Meter</th><td>What the strip brings to the mix: it follows the fader and <b>M</b>. <b>CLIP</b> in
-        red above it: this musician arrives too loud, whatever the fader. Lower their GAIN, or the gain of
-        their audio interface if it still lights up.</td></tr>
-      <tr><th>M / S / R</th><td>Mute · hear yourself from the server · include this source in the
-        recording.</td></tr>
-      <tr><th>Pan, JB</th><td>Position in the band's stereo mix (double-click = centre); a 2-track musician
-        has one pan per track, so voice and guitar can be placed anywhere · the server's jitter
-        buffer for this musician (it adapts by itself).</td></tr>
+      <tr><th>R</th><td>Include this strip in the recording. On at first, except for the clicks.</td></tr>
+      <tr><th>Fader</th><td>The balance in the recording. Drag; double-click = 0 dB; click then mouse
+        wheel = fine steps (the wheel never moves a fader that was not clicked first, so scrolling the page
+        cannot change a level).</td></tr>
+      <tr><th>Pan</th><td>Position in a stereo recording (double-click = centre); a 2-track musician has one
+        per track.</td></tr>
+      <tr><th>Meter</th><td>What the strip brings to the recording: it follows the fader and <b>R</b>.
+        <b>CLIP</b> in red above it: this musician arrives too loud, whatever the fader. They must lower their
+        input gain in their client, or the gain of their audio interface if it still lights up.</td></tr>
       <tr><th>Soundcheck</th><td>(admins) Evens out the musicians' levels, which differ with every
         instrument, interface and setting. Everyone plays <b>normally, as in a song</b>, for 8 s; the
         return mixes are muted meanwhile (nobody gets blasted). Each track's loudness is measured (weighted
-        like the ear, silences ignored) and its GAIN set so all tracks arrive at the same level (about
+        like the ear, silences ignored) and its input gain set, in the musician's client, so all tracks arrive at the same level (about
         −20 dB RMS, peaks near −8 dB). Then it does not move: one shot, nothing pumps while you play.
         Each strip shows the result (<code>check +6.5 dB ✓</code>) and what a gain cannot fix:
         <b>clipped</b> (lower the interface's gain if it still distorts), <b>very quiet</b> (raise the
@@ -118,8 +138,9 @@
   <section class="card" id="click">
     <div class="label">Metronome and clicks</div>
     <p>The <b>server metronome</b> is mixed into everyone's return mix, sample-aligned with the band.
-      Its level is the CLICK strip; <b>M</b> on that strip (or Off on the Metronome card) silences it.</p>
-    <p>A <b>sequence</b> has its own click track (SEQ CLICK strip). Tick <b>Detect tempo</b> before
+      <b>Off</b> on the Metronome card stops it for everyone; each musician sets its volume in their client
+      (<b>You hear</b>). It is not recorded unless <b>R</b> is on, on the CLICK strip.</p>
+    <p>A <b>sequence</b> has its own click track, with its own volume in each client. Tick <b>Detect tempo</b> before
       <b>Load</b> to analyse it: tempo and bar are then shown under the sequence ("assumed" when the bar
       could not be told from accented clicks). <b>Sync seq.</b> locks the metronome on it: same tempo, same bar, each beat starting
       exactly on a sequence click, tempo changes included. The server click itself may stay off: the beat
@@ -139,7 +160,8 @@
     <p>The tempo is the metronome's, and the metronome follows the beats and the bar of the drums while they
       play. The click may stay off. The drums do not follow a sequence's click.</p>
     <p><b>Part</b>: verse, chorus, or both in turn (Auto). <b>Fill every</b>: a fill at the end of every 4, 8 or
-      16 bars. The level, mute and recording button are on the <b>DRUMS</b> strip.</p>
+      16 bars. Each musician sets the volume of the drums in their client (<b>You hear</b>); the <b>DRUMS</b> strip is
+      their level in the recording.</p>
   </section>
 
   <section class="card" id="local-click">
@@ -147,7 +169,7 @@
     <p><b>The problem.</b> With a server click, you hear each beat late (the way down to you), and what you
       play reaches the band late again (the way up). The band hears you behind the beat by your whole round
       trip plus buffers, typically 15 to 40 ms, more for distant musicians.</p>
-    <p><b>The fix.</b> Tick <b>Local click → Ahead of time</b> in the client. Your client plays the click
+    <p><b>The fix.</b> In the client, <b>You hear</b> tab, tick <b>Local click</b>. Your client plays the click
       itself, early by exactly the time your sound needs to reach the server's mix: sound card input, one
       network frame, the way up, and the server's buffer. You play with that click, and your notes arrive at
       the server <b>on the beat</b>. The server stops sending you its own click, and sends your client the
@@ -155,7 +177,7 @@
     <ul>
       <li><b>No added latency</b>: nothing is buffered; the click is computed in the audio callback from the
         grid and the server clock (measured with the regular pings).</li>
-      <li>It follows the metronome settings (tempo, bar, level, on/off) and the <b>Sync seq.</b> mode.</li>
+      <li>It follows the metronome settings (tempo, bar, on/off), your own metronome volume and the <b>Sync seq.</b> mode.</li>
       <li>The client shows how far ahead it plays (e.g. "23.4 ms ahead"); the strip shows <code>local click</code>.</li>
       <li><b>Fine tuning</b> (ms, + = later): usually 0. Use it if your interface reports its latency badly.</li>
       <li>The band benefits most when <b>every</b> musician uses it: each is then on time at the server,
@@ -170,7 +192,7 @@
       then Play. Music on channels 1+2 and click on channels 4+5 by default; a plain stereo file plays as
       music only.</p>
     <p><b>Recording</b>: <b>REC</b> records the mix (MP3 320 or FLAC 24-bit, stereo or mono) with the sources
-      marked <b>R</b>. <b>▶</b> plays a take to the whole band through the SEQ strip. Admins can tick several
+      marked <b>R</b>. <b>▶</b> plays a take to the whole band, as a sequence. Admins can tick several
       takes (or <b>All</b>) and <b>Delete selected</b>.</p>
   </section>
 
@@ -204,7 +226,9 @@
     <div class="label">Administration</div>
     <p>On the <b>Users</b> page, admins create accounts, set passwords and roles, and can:</p>
     <ul>
-      <li><b>Disconnect</b> someone (here, or the ✕ on their strip in the console): ends their audio
+      <li><b>Mute for everyone</b> (Musicians card of the control room): nobody hears this musician any more, nor
+        does the recording, until an admin unmutes them. Their client tells them so.</li>
+      <li><b>Disconnect</b> someone (here, or the ✕ on the Musicians card): ends their audio
         session and logs them out here; their client shows why and stops. They may come back.</li>
       <li><b>Block</b> them for 15 min, 1 hour, 1 day, 7 days or until unblocked: no audio and no control
         room meanwhile (kept across restarts). <b>Unblock</b> lifts it.</li>

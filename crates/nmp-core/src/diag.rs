@@ -16,6 +16,7 @@
 //! Wire format: fixed-size little-endian `u32` fields; [`NA`] = not measured.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// "Not available" marker for any field.
 pub const NA: u32 = u32::MAX;
@@ -181,6 +182,9 @@ pub enum Path {
 /// One step of the path with its one-way delay.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Stage {
+    /// Finds its name in the language files.
+    pub key: &'static str,
+    /// Its name in English.
     pub name: &'static str,
     pub path: Path,
     /// `None` = not measured.
@@ -189,13 +193,29 @@ pub struct Stage {
     pub warn: bool,
 }
 
+/// Something to know about the measure, and what to do.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Finding {
+    /// Finds the sentence in the language files; its `values` go in it by name.
+    pub key: &'static str,
+    pub values: BTreeMap<&'static str, String>,
+    /// The whole sentence in English: for the command line, and for a language without it.
+    pub text: String,
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// Human-readable outcome of a report.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Analysis {
     pub stages: Vec<Stage>,
     /// Sum of the measured stages: estimated mouth-to-ear latency through the server.
     pub total_us: u32,
-    pub findings: Vec<String>,
+    pub findings: Vec<Finding>,
     pub up_codec: &'static str,
     pub down_codec: &'static str,
     /// Loss per direction during the diagnosis (frames missing at playout or rebuilt
@@ -231,8 +251,30 @@ fn known(v: u32) -> Option<u32> {
     (v != NA).then_some(v)
 }
 
-fn ms(us: u32) -> f64 {
+fn us_to_ms(us: u32) -> f64 {
     us as f64 / 1000.0
+}
+
+/// Milliseconds, as a finding says them.
+fn ms(us: u32) -> String {
+    format!("{:.1}", us_to_ms(us))
+}
+
+/// `text`: the English sentence, with the names of the `values` where they go.
+fn finding<const N: usize>(
+    key: &'static str,
+    text: &str,
+    values: [(&'static str, String); N],
+) -> Finding {
+    let shown: Vec<(&str, &dyn std::fmt::Display)> = values
+        .iter()
+        .map(|(name, value)| (*name, value as &dyn std::fmt::Display))
+        .collect();
+    Finding {
+        key,
+        text: crate::text::fill(text, &shown),
+        values: BTreeMap::from(values),
+    }
 }
 
 fn loss_pct(received: u32, lost: u32, recovered: u32) -> f64 {
@@ -262,23 +304,59 @@ impl LatencyReport {
             (a, b) => a.or(b),
         };
         let stages = vec![
-            stage("Sound card input", Path::Up, known(c.input_us)),
-            stage("Frame packing", Path::Up, known(c.pack_us)),
-            stage("Client send", Path::Up, known(c.send_us)),
-            stage("Musician's link (Ethernet/Wi-Fi)", Path::Up, lan_c),
-            stage("Internet uplink", Path::Up, internet(c.up_queue_avg_us)),
-            stage("Server's link", Path::Up, lan_s),
-            stage("Server jitter buffer + tick", Path::Up, server_rx),
-            stage("Server mix", Path::Up, known(s.mix_us)),
-            stage("Server's link", Path::Down, lan_s),
             stage(
+                "card_input",
+                "Sound card input",
+                Path::Up,
+                known(c.input_us),
+            ),
+            stage("packing", "Frame packing", Path::Up, known(c.pack_us)),
+            stage("client_send", "Client send", Path::Up, known(c.send_us)),
+            stage(
+                "musician_link",
+                "Musician's link (Ethernet/Wi-Fi)",
+                Path::Up,
+                lan_c,
+            ),
+            stage(
+                "uplink",
+                "Internet uplink",
+                Path::Up,
+                internet(c.up_queue_avg_us),
+            ),
+            stage("server_link", "Server's link", Path::Up, lan_s),
+            stage(
+                "server_buffer",
+                "Server jitter buffer + tick",
+                Path::Up,
+                server_rx,
+            ),
+            stage("server_mix", "Server mix", Path::Up, known(s.mix_us)),
+            stage("server_link", "Server's link", Path::Down, lan_s),
+            stage(
+                "downlink",
                 "Internet downlink",
                 Path::Down,
                 internet(c.down_queue_avg_us),
             ),
-            stage("Musician's link (Ethernet/Wi-Fi)", Path::Down, lan_c),
-            stage("Client jitter buffer", Path::Down, known(c.jb_us)),
-            stage("Sound card output", Path::Down, known(c.output_us)),
+            stage(
+                "musician_link",
+                "Musician's link (Ethernet/Wi-Fi)",
+                Path::Down,
+                lan_c,
+            ),
+            stage(
+                "client_buffer",
+                "Client jitter buffer",
+                Path::Down,
+                known(c.jb_us),
+            ),
+            stage(
+                "card_output",
+                "Sound card output",
+                Path::Down,
+                known(c.output_us),
+            ),
         ];
         let total_us = stages.iter().filter_map(|s| s.us).sum();
         let up_loss_pct = loss_pct(s.received, s.lost, s.recovered);
@@ -290,77 +368,75 @@ impl LatencyReport {
         };
         if c.low_latency_host == 0 {
             n.flag(
-                &["Sound card input", "Sound card output"],
-                "Not using a low-latency audio driver: select ASIO (Windows) or PipeWire/JACK \
-                 (Linux) in the audio settings."
-                    .into(),
+                &["card_input", "card_output"],
+                finding(
+                    "card_driver",
+                    "Not using a low-latency audio driver: select ASIO (Windows) or \
+                     PipeWire/JACK (Linux) in the audio settings.",
+                    [],
+                ),
             );
         }
         let card = known(c.input_us).unwrap_or(0) + known(c.output_us).unwrap_or(0);
         if card > 2 * SOUND_CARD_WARN_US {
             n.flag(
-                &["Sound card input", "Sound card output"],
-                format!(
-                    "The sound card adds {:.1} ms (input + output): lower its buffer size \
+                &["card_input", "card_output"],
+                finding(
+                    "card_buffer",
+                    "The sound card adds {ms} ms (input + output): lower its buffer size \
                      (64-128 samples).",
-                    ms(card)
+                    [("ms", ms(card))],
                 ),
             );
         }
-        for (avg, max, who, fix) in [
+        for (avg, max, stage, key, text) in [
             (
                 c.lan_rtt_avg_us,
                 c.lan_rtt_max_us,
-                "Musician's link (Ethernet/Wi-Fi)",
-                "Likely Wi-Fi: use Ethernet (or 5 GHz with Wi-Fi power saving off).",
+                "musician_link",
+                "musician_link",
+                "Musician's link (Ethernet/Wi-Fi): {average} ms average to the first router, up \
+                 to {most} ms. Likely Wi-Fi: use Ethernet (or 5 GHz with Wi-Fi power saving off).",
             ),
             (
                 s.lan_rtt_avg_us,
                 s.lan_rtt_max_us,
-                "Server's link",
-                "Check the server's network connection.",
+                "server_link",
+                "server_link",
+                "Server's link: {average} ms average to the first router, up to {most} ms. Check \
+                 the server's network connection.",
             ),
         ] {
             let (Some(avg), Some(max)) = (known(avg), known(max)) else {
                 continue;
             };
             if avg > LAN_AVG_WARN_US || max > avg + LAN_SPREAD_WARN_US {
-                n.flag(
-                    &[who],
-                    format!(
-                        "{who}: {:.1} ms average to the first router, up to {:.1} ms. {fix}",
-                        ms(avg),
-                        ms(max)
-                    ),
-                );
+                let values = [("average", ms(avg)), ("most", ms(max))];
+                n.flag(&[stage], finding(key, text, values));
             }
         }
-        for (queue, max, name, who) in [
+        for (queue, max, stage, key, text) in [
             (
                 c.up_queue_avg_us,
                 c.up_queue_max_us,
-                "Internet uplink",
-                "upload",
+                "uplink",
+                "upload_queue",
+                "Queuing on the upload: +{average} ms on average, up to +{most} ms (saturated \
+                 link, bufferbloat). Stop other transfers or enable SQM/QoS on the router.",
             ),
             (
                 c.down_queue_avg_us,
                 c.down_queue_max_us,
-                "Internet downlink",
-                "download",
+                "downlink",
+                "download_queue",
+                "Queuing on the download: +{average} ms on average, up to +{most} ms (saturated \
+                 link, bufferbloat). Stop other transfers or enable SQM/QoS on the router.",
             ),
         ] {
             if let (Some(q), Some(m)) = (known(queue), known(max)) {
                 if q > QUEUE_WARN_US {
-                    n.flag(
-                        &[name],
-                        format!(
-                            "Queuing on the {who}: +{:.1} ms on average, up to +{:.1} ms \
-                             (saturated link, bufferbloat). Stop other transfers or enable \
-                             SQM/QoS on the router.",
-                            ms(q),
-                            ms(m)
-                        ),
-                    );
+                    let values = [("average", ms(q)), ("most", ms(m))];
+                    n.flag(&[stage], finding(key, text, values));
                 }
             }
         }
@@ -368,21 +444,22 @@ impl LatencyReport {
             let one_way = b.saturating_sub(lans);
             if one_way > DISTANCE_WARN_US {
                 n.flag(
-                    &["Internet uplink", "Internet downlink"],
-                    format!(
-                        "Network distance: ~{:.0} ms one way even without queuing. A server \
+                    &["uplink", "downlink"],
+                    finding(
+                        "distance",
+                        "Network distance: ~{ms} ms one way even without queuing. A server \
                          closer to the musicians would help.",
-                        ms(one_way)
+                        [("ms", format!("{:.0}", us_to_ms(one_way)))],
                     ),
                 );
             }
         }
         if let (Some(min), Some(max)) = (known(c.rtt_min_us), known(c.rtt_max_us)) {
             if max > min + 4 * QUEUE_WARN_US {
-                n.findings.push(format!(
-                    "RTT spikes from {:.1} to {:.1} ms: the link is unstable.",
-                    ms(min),
-                    ms(max)
+                n.findings.push(finding(
+                    "spikes",
+                    "RTT spikes from {least} to {most} ms: the link is unstable.",
+                    [("least", ms(min)), ("most", ms(max))],
                 ));
             }
         }
@@ -390,75 +467,102 @@ impl LatencyReport {
             // A device block of several frames sends packets in bursts: the server
             // buffer then absorbs the sound card, not the network.
             let bursty = known(c.input_us).is_some_and(|v| v > BURST_INPUT_US);
-            let cause = if bursty {
-                "the sound card delivers audio in large blocks, sent in bursts (WASAPI \
-                 shared mode: 10 ms); a low-latency driver with a 64-128-sample buffer fixes it"
+            let (key, text) = if bursty {
+                (
+                    "server_buffer_bursts",
+                    "The server jitter buffer holds {ms} ms: the sound card delivers audio in \
+                     large blocks, sent in bursts (WASAPI shared mode: 10 ms); a low-latency \
+                     driver with a 64-128-sample buffer fixes it.",
+                )
             } else {
-                "the uplink is jittery or lossy"
+                (
+                    "server_buffer_network",
+                    "The server jitter buffer holds {ms} ms: the uplink is jittery or lossy.",
+                )
             };
             n.flag(
-                &["Server jitter buffer + tick"],
-                format!(
-                    "The server jitter buffer holds {:.1} ms: {cause}.",
-                    ms(s.jb_us)
-                ),
+                &["server_buffer"],
+                finding(key, text, [("ms", ms(s.jb_us))]),
             );
         }
         if known(c.jb_us).is_some_and(|v| v > JB_WARN_US) {
             n.flag(
-                &["Client jitter buffer"],
-                format!(
-                    "The client jitter buffer holds {:.1} ms: the downlink is jittery or lossy.",
-                    ms(c.jb_us)
+                &["client_buffer"],
+                finding(
+                    "client_buffer",
+                    "The client jitter buffer holds {ms} ms: the downlink is jittery or lossy.",
+                    [("ms", ms(c.jb_us))],
                 ),
             );
         }
-        for (pct, name, dir) in [
-            (up_loss_pct, "Internet uplink", "uplink"),
-            (down_loss_pct, "Internet downlink", "downlink"),
+        for (pct, stage, key, text) in [
+            (
+                up_loss_pct,
+                "uplink",
+                "upload_loss",
+                "Packet loss on the uplink: {percent} % of the frames.",
+            ),
+            (
+                down_loss_pct,
+                "downlink",
+                "download_loss",
+                "Packet loss on the downlink: {percent} % of the frames.",
+            ),
         ] {
             if pct > LOSS_WARN_PCT {
-                n.flag(
-                    &[name],
-                    format!("Packet loss on the {dir}: {pct:.1} % of the frames."),
-                );
+                let values = [("percent", format!("{pct:.1}"))];
+                n.flag(&[stage], finding(key, text, values));
             }
         }
         if known(s.mix_us).is_some_and(|v| v > MIX_WARN_US) {
             n.flag(
-                &["Server mix"],
-                format!(
-                    "The server needs {:.2} ms per mix tick: it is overloaded.",
-                    ms(s.mix_us)
+                &["server_mix"],
+                finding(
+                    "server_overloaded",
+                    "The server needs {ms} ms per mix tick: it is overloaded.",
+                    [("ms", format!("{:.2}", us_to_ms(s.mix_us)))],
                 ),
             );
         }
         if let Some(late) = known(s.late_ticks).filter(|&v| v > 0) {
             n.flag(
-                &["Server mix"],
-                format!(
-                    "The server engine ran late {late} time(s) during the measure (a glitch for \
+                &["server_mix"],
+                finding(
+                    "server_late",
+                    "The server engine ran late {count} time(s) during the measure (a glitch for \
                      everyone each time): give it real-time priority (rtprio) and a host that \
-                     is not overloaded; a VM or Docker Desktop adds timer jitter."
+                     is not overloaded; a VM or Docker Desktop adds timer jitter.",
+                    [("count", late.to_string())],
                 ),
             );
         }
         let up_drift_ppm = ppm_from_wire(s.drift_ppm);
         let down_drift_ppm = ppm_from_wire(c.drift_ppm);
-        for (ppm, who) in [
-            (up_drift_ppm, "musician's sound card"),
-            (down_drift_ppm, "server"),
+        for (ppm, key, text) in [
+            (
+                up_drift_ppm,
+                "musician_clock",
+                "The musician's sound card clock is off by {ppm} ppm (compensated). Check the \
+                 sound card sample rate and clock source.",
+            ),
+            (
+                down_drift_ppm,
+                "server_clock",
+                "The server clock is off by {ppm} ppm (compensated). Check the sound card sample \
+                 rate and clock source.",
+            ),
         ] {
             if let Some(p) = ppm.filter(|p| p.abs() > DRIFT_WARN_PPM) {
-                n.findings.push(format!(
-                    "The {who} clock is off by {p:+.0} ppm (compensated). Check the sound \
-                     card sample rate and clock source."
-                ));
+                n.findings
+                    .push(finding(key, text, [("ppm", format!("{p:+.0}"))]));
             }
         }
         if n.findings.is_empty() {
-            n.findings
-                .push("No obvious bottleneck: latency comes from distance and buffers.".to_owned());
+            n.findings.push(finding(
+                "none",
+                "No obvious bottleneck: latency comes from distance and buffers.",
+                [],
+            ));
         }
         let codec = |v: u32| crate::link::LinkMode::from_wire(v.min(255) as u8).label();
         Analysis {
@@ -478,20 +582,21 @@ impl LatencyReport {
 /// Findings being collected, with the stages they point at.
 struct Notes {
     stages: Vec<Stage>,
-    findings: Vec<String>,
+    findings: Vec<Finding>,
 }
 
 impl Notes {
-    fn flag(&mut self, names: &[&str], text: String) {
-        for st in self.stages.iter_mut().filter(|st| names.contains(&st.name)) {
+    fn flag(&mut self, stages: &[&str], finding: Finding) {
+        for st in self.stages.iter_mut().filter(|st| stages.contains(&st.key)) {
             st.warn = true;
         }
-        self.findings.push(text);
+        self.findings.push(finding);
     }
 }
 
-fn stage(name: &'static str, path: Path, us: Option<u32>) -> Stage {
+fn stage(key: &'static str, name: &'static str, path: Path, us: Option<u32>) -> Stage {
     Stage {
+        key,
         name,
         path,
         us,
@@ -593,8 +698,8 @@ mod tests {
         assert!(warned.contains(&"Musician's link (Ethernet/Wi-Fi)"));
         assert!(warned.contains(&"Internet uplink"));
         assert!(!warned.contains(&"Internet downlink"));
-        assert!(a.findings.iter().any(|f| f.contains("Wi-Fi")));
-        assert!(a.findings.iter().any(|f| f.contains("upload")));
+        assert!(a.findings.iter().any(|f| f.text.contains("Wi-Fi")));
+        assert!(a.findings.iter().any(|f| f.text.contains("upload")));
         assert!(a.up_loss_pct > 2.0);
         assert_eq!(a.up_codec, "ADPCM+2");
     }
@@ -605,7 +710,10 @@ mod tests {
         r.server.late_ticks = 3;
         r.client.pack_us = 1_333;
         let a = r.analyze();
-        assert!(a.findings.iter().any(|f| f.contains("ran late 3 time")));
+        assert!(a
+            .findings
+            .iter()
+            .any(|f| f.text.contains("ran late 3 time")));
         let pack = a.stages.iter().find(|s| s.name == "Frame packing").unwrap();
         assert_eq!(pack.us, Some(1_333));
         assert_eq!(ppm_from_wire(NA), None);
@@ -620,9 +728,9 @@ mod tests {
         assert!(calm
             .findings
             .iter()
-            .any(|f| f.contains("uplink is jittery")));
+            .any(|f| f.text.contains("uplink is jittery")));
         r.client.input_us = 10_000;
         let bursty = r.analyze();
-        assert!(bursty.findings.iter().any(|f| f.contains("bursts")));
+        assert!(bursty.findings.iter().any(|f| f.text.contains("bursts")));
     }
 }

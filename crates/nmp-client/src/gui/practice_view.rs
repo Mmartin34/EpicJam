@@ -10,12 +10,6 @@ use anyhow::anyhow;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::sync::mpsc::{self, TryRecvError};
 
-/// Why Connect and Practice wait for each other.
-pub(super) const STOP_PRACTICE_FIRST: &str =
-    "Stop practice first: practice and a session cannot use the sound card together.";
-pub(super) const DISCONNECT_FIRST: &str =
-    "Disconnect first: practice and a session cannot use the sound card together.";
-
 impl ClientApp {
     /// Practice is on, or about to be.
     pub(super) fn practicing(&self) -> bool {
@@ -49,14 +43,14 @@ impl ClientApp {
                     return;
                 };
                 tracing::error!("{e}: closing practice");
-                self.error = Some(format!("{e}. Practice stopped: start it again."));
+                self.error = Some(t!("practice.stopped", reason = e));
                 self.state = State::Idle;
                 return;
             }
             State::StartingPractice(rx) => match rx.try_recv() {
                 Ok(options) => options,
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err(anyhow!("practice could not start")),
+                Err(TryRecvError::Disconnected) => Err(anyhow!(t!("practice.no_start"))),
             },
             _ => return,
         };
@@ -71,11 +65,13 @@ impl ClientApp {
     }
 
     /// What the musician hears of their own inputs: in practice, everything, at a volume of
-    /// its own (Local monitor is often at 0, for the direct monitoring of the interface).
+    /// its own (the You strip of You hear is often at 0, for the direct monitoring of the interface).
     pub(super) fn apply_monitor(&self) {
         let s = &self.settings;
         let (gain, tails_only) = if self.practicing() {
             (s.practice_volume, false)
+        } else if s.monitor_mute {
+            (0.0, s.monitor_reverb_only)
         } else {
             (s.monitor_gain, s.monitor_reverb_only)
         };
@@ -109,40 +105,39 @@ impl ClientApp {
         let name = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).size(12.0).color(MUTED));
         };
-        // Its full name: it is neither the master of the amp nor the output of Setup.
-        name(ui, "Practice volume");
+        if self.test_tone {
+            self.test_tone_reminder(ui);
+        }
+        // Its full name: it is neither the master of the amp nor the headphones of You hear.
+        name(ui, t!("practice.volume"));
         ui.spacing_mut().slider_width = if wide { 130.0 } else { 70.0 };
         let volume = egui::Slider::new(&mut self.settings.practice_volume, 0.0..=1.5)
             .trailing_fill(true)
             .show_value(false);
-        let volume = ui.add(volume).on_hover_text(
-            "How loud you hear yourself in practice, on headphones or speakers. The band \
-             will not hear a difference, and Local monitor, for when you play with it, \
-             does not change.",
-        );
+        let volume = ui.add(volume).on_hover_text(t!("practice.volume_tip"));
         if volume.changed() {
             self.apply_monitor();
         }
         ui.add_space(8.0);
-        name(ui, "Level");
+        name(ui, t!("practice.level"));
         ui.spacing_mut().slider_width = if wide { 120.0 } else { 70.0 };
         meter(ui, self.output_meter);
         ui.add_space(8.0);
         let [card, wait] = self.practice_delay_ms();
         let ms = card + wait;
         if wide {
-            name(ui, "Delay");
+            name(ui, t!("practice.delay"));
         }
         let text = RichText::new(format!("{ms:.1} ms")).size(12.0).strong();
         ui.label(text.color(quality_color(ms, 12.0, 25.0)))
-            .on_hover_text(format!(
-                "Delay between playing and hearing yourself: {card:.1} ms for your sound \
-                 card, input and output, and {wait:.1} ms between the two. A smaller buffer, \
-                 in Setup, lowers it.",
+            .on_hover_text(t!(
+                "practice.delay_tip",
+                card = format_args!("{card:.1}"),
+                wait = format_args!("{wait:.1}")
             ));
-        if wide {
+        if wide && !self.test_tone {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                row_text(ui, "Use headphones: a mic near speakers howls.", WARN);
+                row_text(ui, t!("practice.howls"), WARN);
             });
         }
     }

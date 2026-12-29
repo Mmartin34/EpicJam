@@ -2,9 +2,10 @@
 //! sizes on a near-black canvas, big tabular numbers, one accent colour. The palette
 //! matches the server web panel (`crates/nmp-server/web/index.html`).
 //!
-//! Four views, so that nothing needs scrolling: **Setup** (session, audio interface,
-//! and what one sends and hears, see `levels`), **Mixer** (`mixer_view`: only while the
-//! input mixer is chosen in Setup), **Effects** (`effects`) and **Diagnostics**. The connection stays in the
+//! Four views, so that nothing needs scrolling: **Setup** (server, sound card, connection
+//! quality), **You send** (`effects`: the inputs and their effects, or the input mixer,
+//! `mixer_view`), which the whole band hears, **You hear** (`hear_view`: the volume of each
+//! musician and source), which only this musician hears, and **Diagnostics**. The connection stays in the
 //! header and the link's health in the status bar, in every view; so does practice, without
 //! a server (`practice_view`). The cards of Setup and
 //! Diagnostics fold and move as the user likes (`layout`).
@@ -18,8 +19,10 @@ use crate::audio::{
     self, AudioControls, AudioOptions, DeviceInfo, DeviceList, InputMix, InputMode, Listing,
     MixerStrip, ReverbSend, StreamInfo, MIXER_STRIPS,
 };
+use crate::hear::HearPrefs;
 use crate::history::{format_bytes, format_rate, History, SPAN_S, WINDOW_S};
 use crate::instrument_pictures as pictures;
+use crate::lang;
 use crate::launcher::Invite;
 use crate::net::Connection;
 use crate::practice::Practice;
@@ -28,6 +31,7 @@ use anyhow::{anyhow, Result};
 use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
 };
+use hear_view::BandMeter;
 use layout::{Card, CardLayout, Zone};
 use nmp_core::audio::SAMPLE_RATE;
 use nmp_core::diag::{Analysis, LatencyReport, Path};
@@ -55,8 +59,10 @@ mod effects;
 mod files;
 #[cfg(test)]
 mod fit_tests;
+mod hear_view;
 mod included_amps;
 mod input_panel;
+mod language_menu;
 mod layout;
 mod levels;
 mod mixer_strip;
@@ -119,6 +125,8 @@ const MIN_STATUS_WIDTH: f32 = 640.0;
 const MIN_PILL_WIDTH: f32 = 110.0;
 /// How long the results of a soundcheck stay in the header.
 const SOUNDCHECK_SHOWN: Duration = Duration::from_secs(60);
+/// Last line of the views with cards.
+const FOOTER_H: f32 = 24.0;
 /// Connect, Cancel and Disconnect share one place in the header, Practice, Cancel and Stop
 /// practice the one next to it: clicks are ignored this
 /// long (seconds) after one replaced another, or the second click of a double-click
@@ -132,7 +140,7 @@ const TILE_H: f32 = 138.0;
 const MIN_TILE_WIDTH: f32 = 170.0;
 
 /// Format of the saved settings; older files are upgraded by [`Settings::migrate`].
-const SETTINGS_VERSION: u32 = 3;
+const SETTINGS_VERSION: u32 = 5;
 
 /// Persisted user settings (restored at next launch).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,9 +191,13 @@ struct Settings {
     jitter_frames: u32,
     /// Grow the jitter buffer after underruns, shrink back to `jitter_frames` when stable.
     auto_jitter: bool,
-    /// Input gain of tracks 1 and 2 (dB): the GAIN knobs of the server's console.
+    /// Input gain of tracks 1 and 2 (dB), which a soundcheck may set.
     input_gain_db: [f32; 2],
+    /// Volumes given to the others and to the server's sources ("You hear").
+    hear: HearPrefs,
+    /// Hearing oneself straight from this computer (0: off), and its mute.
     monitor_gain: f32,
+    monitor_mute: bool,
     /// Reverb and other effects of tracks 1 and 2 (the strips of the input mixer have their
     /// own) while they are a voice, then while they are an electric guitar, a bass, an
     /// acoustic guitar.
@@ -203,19 +215,21 @@ struct Settings {
     practice_volume: f32,
     /// Headphones level (linear).
     output_gain: f32,
+    /// Hear oneself come back from the server.
     self_monitor: bool,
     /// Latency-compensated local metronome click, and its fine tuning (ms).
     local_click: bool,
     click_offset_ms: f32,
     /// Receive the band's mix in stereo (else its mono fold-down, half the download).
     stereo_mix: bool,
-    /// Instrument of tracks 1 and 2 (`Instrument::key`, "" = not set), shown on the
-    /// server console.
+    /// Instrument of tracks 1 and 2 (`Instrument::key`, "" = not set), shown to the band.
     instruments: [String; 2],
     /// Tuner: strings tuned one semitone lower (E flat tuning).
     tuner_half_step_down: bool,
     /// Tuner: the bass has 5 strings (low B).
     tuner_five_string_bass: bool,
+    /// Language of the window (`lang`), once chosen; empty: that of the computer.
+    language: String,
 }
 
 impl Settings {
@@ -229,7 +243,14 @@ impl Settings {
                 self.jitter_frames = (self.jitter_frames * 2).min(MAX_JITTER_FRAMES);
             }
         }
-        self.layout = std::mem::take(&mut self.layout).sanitized();
+        let layout = std::mem::take(&mut self.layout);
+        // v4: "You send" and "You hear" are views, no longer cards of Setup.
+        self.layout = match self.version {
+            0..4 => layout.without_the_levels(),
+            // v5: the connection quality takes the whole width.
+            4 => layout.with_the_quality_below(),
+            _ => layout.sanitized(),
+        };
         self.version = SETTINGS_VERSION;
         self
     }
@@ -269,7 +290,9 @@ impl Default for Settings {
             jitter_frames: 2,
             auto_jitter: true,
             input_gain_db: [0.0; 2],
+            hear: HearPrefs::default(),
             monitor_gain: 0.0,
+            monitor_mute: false,
             track_reverbs: Default::default(),
             track_effects: Default::default(),
             track_guitar_reverbs: Default::default(),
@@ -289,6 +312,7 @@ impl Default for Settings {
             instruments: Default::default(),
             tuner_half_step_down: false,
             tuner_five_string_bass: false,
+            language: String::new(),
         }
     }
 }
@@ -297,9 +321,8 @@ impl Default for Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Setup,
-    /// Only while the input mixer is on.
-    Mixer,
-    Effects,
+    Send,
+    Hear,
     Diagnostics,
 }
 
@@ -360,8 +383,10 @@ pub struct ClientApp {
     test_tone: bool,
     /// Not saved: the window opens on Setup, where one connects.
     view: View,
-    /// Input shown in the Effects view.
+    /// Input whose effects are shown in You send.
     effects_input: usize,
+    /// With the input mixer: that input is open, in place of all the strips.
+    input_open: bool,
     /// Cabinet files handed to the audio callback.
     cabinets_sent: [Option<String>; MIXER_STRIPS],
     /// Why the one of an input could not be, for the instrument it had.
@@ -388,6 +413,8 @@ pub struct ClientApp {
     mixer_holds: [(f32, Instant); MIXER_STRIPS],
     /// When each strip's input last clipped.
     mixer_clips: [Option<Instant>; MIXER_STRIPS],
+    /// Of the strips of You hear.
+    band_meters: HashMap<u32, BandMeter>,
     diagnosis: Option<Diagnosis>,
     /// The tuner window, while open (only while connected or in practice).
     tuner: Option<OpenTuner>,
@@ -501,6 +528,7 @@ impl ClientApp {
                 settings.name = user;
             }
         }
+        lang::choose(&settings.language);
         let mut app = Self::with_settings(settings, previous_crashed);
         app.invited = invited;
         app.hosts = audio::host_names();
@@ -529,6 +557,7 @@ impl ClientApp {
             test_tone: false,
             view: View::Setup,
             effects_input: 0,
+            input_open: false,
             cabinets_sent: Default::default(),
             cabinet_errors: Default::default(),
             amps: Default::default(),
@@ -546,6 +575,7 @@ impl ClientApp {
             mixer_meters: [0.0; MIXER_STRIPS],
             mixer_holds: [(0.0, Instant::now()); MIXER_STRIPS],
             mixer_clips: [None; MIXER_STRIPS],
+            band_meters: HashMap::new(),
             diagnosis: None,
             tuner: None,
             history: History::default(),
@@ -607,7 +637,9 @@ impl ClientApp {
             Ok(Ok(path)) => Some(ReportState::Done(path)),
             Ok(Err(e)) => Some(ReportState::Failed(format!("{e:#}"))),
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Some(ReportState::Failed("aborted".into())),
+            Err(TryRecvError::Disconnected) => {
+                Some(ReportState::Failed(t!("report.aborted").into()))
+            }
         };
     }
 
@@ -660,7 +692,9 @@ impl ClientApp {
             Ok(Ok(report)) => Some(Diagnosis::Done(Box::new(report.analyze()))),
             Ok(Err(e)) => Some(Diagnosis::Failed(format!("{e:#}"))),
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Some(Diagnosis::Failed("diagnosis aborted".into())),
+            Err(TryRecvError::Disconnected) => {
+                Some(Diagnosis::Failed(t!("diagnosis.aborted").into()))
+            }
         };
     }
 
@@ -709,7 +743,7 @@ impl ClientApp {
         let result = match pending.rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(anyhow!("search aborted")),
+            Err(TryRecvError::Disconnected) => Err(anyhow!(t!("devices.aborted"))),
         };
         let host_changed = pending.host_changed;
         self.listing = None;
@@ -726,7 +760,7 @@ impl ClientApp {
                     self.settings.forgotten_input = None;
                     self.devices = DeviceList::default();
                 }
-                self.error = Some(format!("Cannot list audio devices: {e:#}"));
+                self.error = Some(t!("devices.cannot_list", error = format!("{e:#}")));
                 return None;
             }
         }
@@ -777,12 +811,11 @@ impl ClientApp {
         if !matches!(self.state, State::Idle) || self.listing.is_some() {
             return None;
         }
-        let forgotten = self.settings.forgotten_input.as_ref().map(|name| {
-            format!(
-                "{name} is not offered as an input anymore: the system default is selected \
-                 instead. Choose your input before you connect."
-            )
-        });
+        let forgotten = self
+            .settings
+            .forgotten_input
+            .as_ref()
+            .map(|name| t!("devices.forgotten", name = name));
         match (forgotten, self.interface_notice()) {
             (Some(forgotten), Some(interface)) => Some(format!("{forgotten} {interface}")),
             (forgotten, interface) => forgotten.or(interface),
@@ -806,7 +839,7 @@ impl ClientApp {
             return None;
         }
         if !asio && cfg!(windows) {
-            text += " This computer's own sound works too (WASAPI), with more latency.";
+            text += t!("devices.or_computer_sound");
         }
         Some(text)
     }
@@ -870,13 +903,13 @@ impl ClientApp {
             // request, which crashes some ASIO drivers).
             tracing::error!("{e}: closing the session");
             self.state = State::Idle;
-            self.error = Some(format!("{e}. Session closed: connect again."));
+            self.error = Some(t!("header.closed_reconnect", reason = e));
             return;
         }
         if let Some(why) = self.session().and_then(|s| s.status().closed) {
             tracing::warn!("{why}: session closed");
             self.state = State::Idle;
-            self.error = Some(format!("{why}. Session closed."));
+            self.error = Some(t!("header.closed", reason = why));
             return;
         }
         let State::Connecting(rx) = &self.state else {
@@ -885,7 +918,7 @@ impl ClientApp {
         let result = match rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(anyhow!("connection attempt aborted")),
+            Err(TryRecvError::Disconnected) => Err(anyhow!(t!("header.connect_aborted"))),
         };
         self.state = match result.and_then(|conn| {
             Session::start(
@@ -900,6 +933,7 @@ impl ClientApp {
                 session.set_local_click(self.settings.local_click, self.settings.click_offset_ms);
                 session.set_mono_mix(!self.settings.stereo_mix);
                 session.set_instruments(self.sent_instruments());
+                session.set_hear(&self.settings.hear, self.settings.self_monitor);
                 self.history = History::default();
                 State::Connected(Box::new(session))
             }
@@ -1018,8 +1052,10 @@ impl ClientApp {
         if let Some(session) = self.session() {
             session.set_instruments(self.sent_instruments());
         }
-        // The gains may be set remotely (console GAIN knob, soundcheck): show and save
-        // what is actually applied.
+        let band = self.session().and_then(|s| s.band());
+        self.update_band_meters(band.as_ref(), now);
+        // The gains may be set remotely (soundcheck): show and save what is actually
+        // applied.
         for t in 0..2 {
             self.settings.input_gain_db[t] = self.controls.input_gain_db(t);
         }
@@ -1058,9 +1094,7 @@ impl ClientApp {
         let wide = ui.available_width() >= MIN_HEADER_WIDTH;
         ui.horizontal(|ui| {
             ui.set_min_height(HEADER_H);
-            ui.label(RichText::new("Epic").size(22.0).strong().color(FG));
-            ui.add_space(-8.0);
-            ui.label(RichText::new("Jam").size(22.0).strong().color(ACCENT));
+            logo(ui);
             if wide {
                 ui.add_space(4.0);
                 self.tabs(ui);
@@ -1084,10 +1118,10 @@ impl ClientApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (view, name) in [
-                    (View::Setup, "Setup"),
-                    (View::Mixer, "Mixer"),
-                    (View::Effects, "Effects"),
-                    (View::Diagnostics, "Diagnostics"),
+                    (View::Setup, t!("tab.setup")),
+                    (View::Send, t!("tab.send")),
+                    (View::Hear, t!("tab.hear")),
+                    (View::Diagnostics, t!("tab.diagnostics")),
                 ] {
                     let on = self.view == view;
                     let tab =
@@ -1095,11 +1129,13 @@ impl ClientApp {
                             .fill(if on { HOVER } else { Color32::TRANSPARENT })
                             .stroke(Stroke::NONE)
                             .min_size(vec2(0.0, HEADER_H - 6.0));
-                    let open = view != View::Mixer || self.mixer_strip_count() > 0;
-                    let tab = ui.add_enabled(open, tab).on_disabled_hover_text(
-                        "To mix several inputs here, choose Mixer under Channels, in Setup.",
-                    );
-                    if tab.clicked() {
+                    let about = match view {
+                        View::Setup => t!("tab.setup_tip"),
+                        View::Send => t!("tab.send_tip"),
+                        View::Hear => t!("tab.hear_tip"),
+                        View::Diagnostics => t!("tab.diagnostics_tip"),
+                    };
+                    if ui.add(tab).on_hover_text(about).clicked() {
                         self.view = view;
                     }
                 }
@@ -1107,8 +1143,8 @@ impl ClientApp {
     }
 
     /// Connect / Disconnect, Practice, and who is connected where, from the right. Practice
-    /// and a session share the sound card: one waits for the end of the other. A soundcheck
-    /// takes the place of the names: it must be seen while playing, and it moves
+    /// and a session share the sound card: one waits for the end of the other. A soundcheck,
+    /// or an admin's mute, takes the place of the names: it must be seen while playing, and it moves
     /// nothing under the musician's mouse.
     fn connection(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -1121,20 +1157,17 @@ impl ClientApp {
         let armed = now - self.connection_shown.1 >= CONNECTION_BUTTON_GUARD;
         let (text, color) = match &self.state {
             State::Idle => {
-                let connect = egui::Button::new(RichText::new("Connect").strong().color(BG))
-                    .fill(ACCENT)
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(size);
+                let connect =
+                    egui::Button::new(RichText::new(t!("header.connect")).strong().color(BG))
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(size);
                 if ui.add(connect).clicked() && armed {
                     self.start_clicked(&ctx, Start::Session);
                 }
                 if ui
-                    .add(egui::Button::new("Practice").min_size(size))
-                    .on_hover_text(
-                        "Hear your inputs with their effects, without a server: only you \
-                         hear them. Put your headphones on first: a microphone near \
-                         speakers howls.",
-                    )
+                    .add(egui::Button::new(t!("header.practice")).min_size(size))
+                    .on_hover_text(t!("header.practice_tip"))
                     .clicked()
                     && armed
                 {
@@ -1142,45 +1175,64 @@ impl ClientApp {
                 }
                 if self.listing.is_some() {
                     ui.spinner();
-                    ("looking for audio devices...".to_owned(), WARN)
+                    (t!("header.looking").to_owned(), WARN)
                 } else {
-                    ("offline".to_owned(), DIM)
+                    (t!("header.offline").to_owned(), DIM)
                 }
             }
             State::Connecting(_) => {
-                if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() && armed {
+                if ui
+                    .add(egui::Button::new(t!("header.cancel")).min_size(size))
+                    .clicked()
+                    && armed
+                {
                     self.state = State::Idle;
                 }
                 ui.spinner();
-                ("connecting...".to_owned(), WARN)
+                (t!("header.connecting").to_owned(), WARN)
             }
             State::Connected(_) => {
                 if ui
-                    .add(egui::Button::new("Disconnect").min_size(size))
+                    .add(egui::Button::new(t!("header.disconnect")).min_size(size))
                     .clicked()
                     && armed
                 {
                     self.state = State::Idle;
                 }
                 let s = &self.settings;
-                let text = format!("{} on {}", s.name.trim(), s.server.trim());
+                let text = t!(
+                    "header.who_where",
+                    name = s.name.trim(),
+                    server = s.server.trim()
+                );
                 // Names and soundcheck news matter more than a button that waits.
                 let news = self.soundcheck().filter(|n| n.in_header);
-                let room = pill_width(ui, news.as_ref().map_or(&text, |n| &n.text));
+                let shown = match &news {
+                    _ if self.muted_by_admin() => t!("header.muted"),
+                    Some(n) => &n.text,
+                    None => &text,
+                };
+                let room = pill_width(ui, shown);
                 if ui.available_width() >= size.x + room + 2.0 * ui.spacing().item_spacing.x {
-                    ui.add_enabled(false, egui::Button::new("Practice").min_size(size))
-                        .on_disabled_hover_text(practice_view::DISCONNECT_FIRST);
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(t!("header.practice")).min_size(size),
+                    )
+                    .on_disabled_hover_text(t!("practice.disconnect_first"));
                 }
                 (text, OK)
             }
             State::StartingPractice(_) | State::Practicing(_) => {
-                ui.add_enabled(false, egui::Button::new("Connect").min_size(size))
-                    .on_disabled_hover_text(practice_view::STOP_PRACTICE_FIRST);
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(t!("header.connect")).min_size(size),
+                )
+                .on_disabled_hover_text(t!("practice.stop_first"));
                 let starting = matches!(self.state, State::StartingPractice(_));
                 let stop = if starting {
-                    egui::Button::new("Cancel")
+                    egui::Button::new(t!("header.cancel"))
                 } else {
-                    egui::Button::new(RichText::new("Stop practice").strong().color(BG))
+                    egui::Button::new(RichText::new(t!("header.stop_practice")).strong().color(BG))
                         .fill(WARN)
                         .corner_radius(CornerRadius::same(10))
                 };
@@ -1189,13 +1241,16 @@ impl ClientApp {
                 }
                 if starting {
                     ui.spinner();
-                    ("opening the sound card...".to_owned(), WARN)
+                    (t!("header.opening").to_owned(), WARN)
                 } else {
-                    ("practice: only you".to_owned(), WARN)
+                    (t!("header.practicing").to_owned(), WARN)
                 }
             }
         };
         match self.soundcheck() {
+            _ if self.muted_by_admin() => {
+                pill(ui, t!("header.muted"), BAD, BAD).on_hover_text(t!("header.muted_tip"))
+            }
             Some(news) if news.in_header => {
                 pill(ui, &news.text, news.color, news.color).on_hover_text(news.lines.join("\n"))
             }
@@ -1204,6 +1259,10 @@ impl ClientApp {
             _ if ui.available_width() < pill_width(ui, &text).min(MIN_PILL_WIDTH) => return,
             _ => pill(ui, &text, color, MUTED),
         };
+    }
+
+    fn muted_by_admin(&self) -> bool {
+        self.session().is_some_and(|s| s.status().muted_by_admin)
     }
 
     /// Soundcheck news from the server: running (play now), then the results.
@@ -1222,9 +1281,30 @@ impl ClientApp {
         }
         if let Some(news) = self.soundcheck().filter(|n| !n.in_header) {
             for line in news.lines {
-                ui.label(RichText::new(format!("Soundcheck · {line}")).color(news.color));
+                ui.label(RichText::new(t!("soundcheck.line", text = line)).color(news.color));
             }
         }
+    }
+
+    /// The test tone is easily forgotten, and the band hears it: said in every view.
+    fn test_tone_reminder(&mut self, ui: &mut Ui) {
+        let text = RichText::new(t!("test_tone.on"))
+            .size(12.0)
+            .strong()
+            .color(BG);
+        let button = egui::Button::new(text)
+            .fill(WARN)
+            .min_size(vec2(0.0, STATUS_H - 8.0));
+        ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+        ui.spacing_mut().interact_size.y = STATUS_H - 8.0;
+        if ui
+            .add(button)
+            .on_hover_text(t!("test_tone.on_tip"))
+            .clicked()
+        {
+            self.view = View::Diagnostics;
+        }
+        ui.add_space(6.0);
     }
 
     /// Health of the link in one line; a click opens the details.
@@ -1249,11 +1329,16 @@ impl ClientApp {
                 }
                 // The whole bar is one button.
                 ui.style_mut().interaction.selectable_labels = false;
-                ui.horizontal_centered(|ui| match self.session().map(Session::status) {
-                    Some(s) => self.status_items(ui, &s),
-                    None => {
-                        let text = "Connect to see round trip, buffers and dropouts here.";
-                        ui.label(RichText::new(text).size(12.0).color(DIM));
+                ui.horizontal_centered(|ui| {
+                    if self.test_tone {
+                        self.test_tone_reminder(ui);
+                    }
+                    match self.session().map(Session::status) {
+                        Some(s) => self.status_items(ui, &s),
+                        None => {
+                            let text = t!("status.connect_first");
+                            ui.label(RichText::new(text).size(12.0).color(DIM));
+                        }
                     }
                 });
             });
@@ -1268,7 +1353,7 @@ impl ClientApp {
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Details in Diagnostics")
+            .on_hover_text(t!("status.details"))
             .clicked()
         {
             self.view = View::Diagnostics;
@@ -1288,30 +1373,46 @@ impl ClientApp {
             Some(r) => (format!("{r:.1} ms"), quality_color(r, 40.0, 80.0)),
             None => ("-".to_owned(), MUTED),
         };
-        item(ui, "Round trip", "RTT", rtt, color);
+        item(
+            ui,
+            t!("stats.round_trip"),
+            t!("stats.round_trip_short"),
+            rtt,
+            color,
+        );
         let jitter = format!("{:.1} ms", s.jb_target_ms());
-        item(ui, "Jitter buffer", "Jitter", jitter, FG);
+        item(ui, t!("stats.jitter"), t!("stats.jitter_short"), jitter, FG);
         let (_, _, block_ms) = self.device_block();
         let color = quality_color(block_ms, 4.0, 8.0);
         item(
             ui,
-            "Device block",
-            "Block",
+            t!("stats.block"),
+            t!("stats.block_short"),
             format!("{block_ms:.1} ms"),
             color,
         );
         if link_lost(s) {
-            let text = RichText::new("no audio from server").size(12.0);
+            let text = RichText::new(t!("stats.no_audio")).size(12.0);
             ui.label(text.strong().color(BAD));
             return;
         }
         let recent = self.history.recent(WINDOW_S);
         let color = quality_color(recent as f64, 1.0, 20.0);
-        item(ui, "Dropouts", "Drops", recent.to_string(), color);
+        item(
+            ui,
+            t!("stats.dropouts"),
+            t!("stats.dropouts_short"),
+            recent.to_string(),
+            color,
+        );
         if wide {
             let [up, down] = self.history.rates_bps();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let text = format!("up {} · down {}", format_rate(up), format_rate(down));
+                let text = t!(
+                    "stats.rates",
+                    up = format_rate(up),
+                    down = format_rate(down)
+                );
                 ui.label(RichText::new(text).size(12.0).color(MUTED));
             });
         }
@@ -1319,8 +1420,8 @@ impl ClientApp {
 
     // ---------- Setup ----------
 
-    /// Session and audio interface (fixed while connected), what one sends and hears.
-    fn setup_view(&mut self, ui: &mut Ui) {
+    /// Server and sound card (fixed while connected), connection quality.
+    fn setup_view(&mut self, ui: &mut Ui, height: f32) {
         if self.previous_crashed {
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1331,25 +1432,35 @@ impl ClientApp {
         self.cards(ui);
         self.footer(
             ui,
+            height,
             if matches!(self.state, State::Idle) {
-                "Tips: wired Ethernet · headphones · ASIO driver · close other uploads"
+                t!("setup.tips")
             } else if self.practicing() {
-                "Stop practice to connect or to change the audio interface."
+                t!("setup.stop_practice_first")
             } else {
-                "Disconnect to change the session or the audio interface."
+                t!("setup.disconnect_first")
             },
         );
     }
 
-    /// Last line of a view with cards.
-    fn footer(&mut self, ui: &mut Ui, text: &str) {
-        let line = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    /// Last line of a view with cards: at the bottom of the `height` of the view, or after the
+    /// cards when they take more.
+    fn footer(&mut self, ui: &mut Ui, height: f32, text: &str) {
+        let line = vec2(ui.available_width(), FOOTER_H);
+        let used = ui.cursor().top() - ui.min_rect().top();
+        ui.add_space((height - used - line.y).max(0.0));
         ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+            // Its buttons and its menu have the same height.
+            ui.spacing_mut().interact_size.y = FOOTER_H;
+            ui.spacing_mut().button_padding = vec2(10.0, 2.0);
             self.credits_button(ui);
+            if self.view == View::Setup {
+                self.language_menu(ui);
+            }
             if self.settings.layout != CardLayout::default()
                 && ui
-                    .small_button("Reset layout")
-                    .on_hover_text("Put every card back in its place and unfold them all.")
+                    .button(RichText::new(t!("cards.reset")).size(12.5))
+                    .on_hover_text(t!("cards.reset_tip"))
                     .clicked()
             {
                 self.settings.layout = CardLayout::default();
@@ -1369,20 +1480,20 @@ impl ClientApp {
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Server").color(MUTED));
+                    ui.label(RichText::new(t!("server.address")).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.server)
-                            .hint_text(format!("host or host:{DEFAULT_AUDIO_PORT}"))
+                            .hint_text(t!("server.address_hint", port = DEFAULT_AUDIO_PORT))
                             .desired_width(f32::INFINITY),
                     );
                     ui.end_row();
-                    ui.label(RichText::new("User").color(MUTED));
+                    ui.label(RichText::new(t!("server.user")).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.name)
                             .desired_width(f32::INFINITY),
                     );
                     ui.end_row();
-                    ui.label(RichText::new("Password").color(MUTED));
+                    ui.label(RichText::new(t!("server.password")).color(MUTED));
                     let pw = ui
                         .horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1403,29 +1514,10 @@ impl ClientApp {
                     }
                     ui.end_row();
                 });
-            ui.checkbox(
-                &mut self.settings.self_monitor,
-                "Hear myself through the server (delayed, for tests)",
-            )
-            .on_hover_text(
-                "The server adds your own signal to the mix it sends you: you hear \
-                 yourself after the whole round trip (network and buffers), as the band \
-                 hears you. Handy to check your sound and the delay, not to play: for \
-                 that, use Local monitor (no delay) or your interface's direct \
-                 monitoring. The S button of your strip in the server's console turns \
-                 it on or off while playing.",
-            );
         });
         if self.invited {
             // A link can come from any web page: the musician checks where they connect.
-            ui.label(
-                RichText::new(
-                    "Server and user filled in from the control room's link: check the \
-                     address, type your password, then Connect.",
-                )
-                .size(12.0)
-                .color(WARN),
-            );
+            ui.label(RichText::new(t!("server.invited")).size(12.0).color(WARN));
         }
         if submit {
             let ctx = ui.ctx().clone();
@@ -1435,40 +1527,33 @@ impl ClientApp {
             let s = session.status();
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "Connected as {} · session #{}",
-                    self.settings.name.trim(),
-                    s.client_id
+                RichText::new(t!(
+                    "server.connected",
+                    name = self.settings.name.trim(),
+                    number = s.client_id
                 ))
                 .size(12.0)
                 .color(MUTED),
             )
-            .on_hover_text(
-                "Session number given by the server to this connection: your strip \
-                     in the server's console and its logs show the same number.",
-            );
+            .on_hover_text(t!("server.connected_tip"));
             let [up, down] = self.history.rates_bps();
             ui.label(
-                RichText::new(format!(
-                    "sent {} ({}) · received {} ({})",
-                    format_bytes(s.tx_bytes),
-                    format_rate(up),
-                    format_bytes(s.rx_bytes),
-                    format_rate(down)
+                RichText::new(t!(
+                    "server.traffic",
+                    sent = format_bytes(s.tx_bytes),
+                    up = format_rate(up),
+                    received = format_bytes(s.rx_bytes),
+                    down = format_rate(down)
                 ))
                 .size(12.0)
                 .color(MUTED),
             )
-            .on_hover_text(format!(
-                "Audio data since you connected, and its rate over the last second \
-                     ({} packets sent, {} received).\nSilence frames: {:.0} % sent, \
-                     {:.0} % received. While nobody plays (200 ms below -70 dBFS), a \
-                     packet carries no sound, just a few bytes; the first note goes \
-                     out at once (no added latency).",
-                s.tx_packets,
-                s.rx_packets,
-                percent(s.tx_silent, s.tx_packets),
-                percent(s.rx_silent, s.rx_packets)
+            .on_hover_text(t!(
+                "server.traffic_tip",
+                sent = s.tx_packets,
+                received = s.rx_packets,
+                silent_sent = format_args!("{:.0}", percent(s.tx_silent, s.tx_packets)),
+                silent_received = format_args!("{:.0}", percent(s.rx_silent, s.rx_packets))
             ));
         }
     }
@@ -1485,8 +1570,8 @@ impl ClientApp {
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Driver").color(MUTED));
-                    let auto = format!("Auto ({})", self.preferred_host);
+                    ui.label(RichText::new(t!("audio.driver")).color(MUTED));
+                    let auto = t!("audio.driver_auto", name = self.preferred_host);
                     let shown = self.settings.host.clone().unwrap_or(auto.clone());
                     egui::ComboBox::from_id_salt("host")
                         .width(220.0)
@@ -1502,13 +1587,10 @@ impl ClientApp {
                             }
                         })
                         .response
-                        .on_hover_text(
-                            "ASIO = audio interface driver, lowest latency (Windows). \
-                             WASAPI shared mode works with any device but uses 10 ms blocks.",
-                        );
+                        .on_hover_text(t!("audio.driver_tip"));
                     ui.end_row();
 
-                    ui.label(RichText::new("Input").color(MUTED));
+                    ui.label(RichText::new(t!("audio.input")).color(MUTED));
                     if device_combo(
                         ui,
                         "input",
@@ -1519,14 +1601,14 @@ impl ClientApp {
                     }
                     ui.end_row();
 
-                    ui.label(RichText::new("Channels").color(MUTED));
+                    ui.label(RichText::new(t!("audio.channels")).color(MUTED));
                     let channels = self.input_channels();
                     self.channel_row(ui, channels);
                     ui.end_row();
 
-                    ui.label(RichText::new("Output").color(MUTED));
+                    ui.label(RichText::new(t!("audio.output")).color(MUTED));
                     if audio::is_single_driver_host(&self.effective_host()) {
-                        ui.label(RichText::new("Same ASIO driver as input").color(DIM));
+                        ui.label(RichText::new(t!("audio.same_driver")).color(DIM));
                     } else {
                         device_combo(
                             ui,
@@ -1537,7 +1619,7 @@ impl ClientApp {
                     }
                     ui.end_row();
 
-                    ui.label(RichText::new("Buffer").color(MUTED));
+                    ui.label(RichText::new(t!("audio.buffer")).color(MUTED));
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("buffer")
                             .width(190.0)
@@ -1547,7 +1629,7 @@ impl ClientApp {
                                     let refused = b != 0
                                         && accepted.is_some_and(|(lo, hi)| !(lo..=hi).contains(&b));
                                     let text = if refused {
-                                        format!("{} · not accepted now", buffer_label(b))
+                                        t!("audio.buffer_refused", size = buffer_label(b))
                                     } else {
                                         buffer_label(b)
                                     };
@@ -1556,17 +1638,14 @@ impl ClientApp {
                             })
                             .response
                             .on_hover_text(match accepted {
-                                Some((lo, hi)) => format!(
-                                    "Smaller = less latency, more risk of crackles. The driver \
-                                 accepted {lo} to {hi} samples when the devices were listed \
-                                 (an ASIO driver may accept only the size set in its control \
-                                 panel). Another size is brought into that range."
-                                ),
-                                None => "Smaller = less latency, more risk of crackles.".into(),
+                                Some((lo, hi)) => {
+                                    t!("audio.buffer_range_tip", least = lo, most = hi)
+                                }
+                                None => t!("audio.buffer_tip").into(),
                             });
                         refresh = ui
-                            .button("Refresh")
-                            .on_hover_text("Looks for the audio devices again.")
+                            .button(t!("audio.refresh"))
+                            .on_hover_text(t!("audio.refresh_tip"))
                             .clicked();
                     });
                     ui.end_row();
@@ -1581,19 +1660,19 @@ impl ClientApp {
             let rates = if info.input_rate == info.output_rate {
                 format!("{:.1} kHz", info.input_rate as f64 / 1000.0)
             } else {
-                format!(
-                    "in {:.1} / out {:.1} kHz",
-                    info.input_rate as f64 / 1000.0,
-                    info.output_rate as f64 / 1000.0
+                t!(
+                    "audio.two_rates",
+                    input = format_args!("{:.1}", info.input_rate as f64 / 1000.0),
+                    output = format_args!("{:.1}", info.output_rate as f64 / 1000.0)
                 )
             };
             let (text, color) = if info.resampling() {
                 (
-                    format!("{} · {rates}, resampled to 48 kHz", info.host),
+                    t!("audio.resampled", driver = info.host, rate = rates),
                     WARN,
                 )
             } else {
-                (format!("{} · {rates} native", info.host), OK)
+                (t!("audio.native", driver = info.host, rate = rates), OK)
             };
             ui.label(RichText::new(text).color(color).size(12.0));
             if let Some(note) = info.buffer_note() {
@@ -1616,7 +1695,7 @@ impl ClientApp {
         ui.horizontal(|ui| {
             {
                 let shown = if mixer {
-                    MIXER_LABEL
+                    t!("audio.mixer")
                 } else {
                     input_mode_label(s.input_mode)
                 };
@@ -1637,23 +1716,15 @@ impl ClientApp {
                             }
                         }
                         // The mixer keeps the last mode as its "sent as" format.
-                        if ui.selectable_label(mixer, MIXER_LABEL).clicked() {
+                        if ui.selectable_label(mixer, t!("audio.mixer")).clicked() {
                             s.mixer = true;
                         }
                     })
                     .response
-                    .on_hover_text(
-                        "Mono: one channel. Stereo: two channels as one stereo source \
-                         (keyboards, stereo effects). 2 tracks: two channels sent as \
-                         separate tracks (e.g. voice + guitar), each with its own fader \
-                         on the server. Stereo and 2 tracks double your upload.\n\
-                         Mixer: mix inputs 1 to 8 here, one strip each (faders, pan, mute, \
-                         meter) in the Mixer tab, and send the result in mono, stereo or 2 tracks. No added \
-                         latency, no extra upload.",
-                    );
+                    .on_hover_text(t!("audio.mode_tip"));
             }
             if mixer {
-                ui.label(RichText::new("sent as").color(DIM));
+                ui.label(RichText::new(t!("audio.sent_as")).color(DIM));
                 egui::ComboBox::from_id_salt("mixer-send-as")
                     .width(96.0)
                     .selected_text(input_mode_label(s.input_mode))
@@ -1663,12 +1734,7 @@ impl ClientApp {
                         }
                     })
                     .response
-                    .on_hover_text(
-                        "How your mix is sent to the band. Mono: one source. Stereo: one \
-                         stereo source, each input placed with its pan. 2 tracks: two \
-                         sources with their own strip on the server, each input sent to T1 \
-                         or T2. Stereo and 2 tracks double your upload.",
-                    );
+                    .on_hover_text(t!("audio.sent_as_tip"));
                 return;
             }
             let (first, second) = match s.input_mode {
@@ -1688,9 +1754,9 @@ impl ClientApp {
 
     // ---------- Diagnostics ----------
 
-    fn diagnostics_view(&mut self, ui: &mut Ui) {
+    fn diagnostics_view(&mut self, ui: &mut Ui, height: f32) {
         self.cards(ui);
-        self.footer(ui, "");
+        self.footer(ui, height, "");
     }
 
     /// Rate, size (frames) and duration (ms) of the blocks the input driver delivers.
@@ -1738,41 +1804,52 @@ impl ClientApp {
         match index {
             0 => stat(
                 ui,
-                "Round trip",
+                t!("stats.round_trip"),
                 &rtt,
                 "ms",
                 rtt_color,
                 // Plain words: egui's bundled fonts have no arrow glyphs.
-                &format!("to the server · up {} · down {}", s.up_codec, s.down_codec),
+                &t!("stats.codecs", up = s.up_codec, down = s.down_codec),
             ),
             1 => stat(
                 ui,
-                "Jitter buffer",
+                t!("stats.jitter"),
                 &format!("{:.1}", s.jb_target_ms()),
                 "ms",
                 FG,
-                &format!(
-                    "depth {}/{}{} · {} mix · drift {:+.0} ppm",
-                    s.jb_depth,
-                    s.jb_target,
-                    if s.jb_auto { " auto" } else { "" },
-                    if s.stereo { "stereo" } else { "mono" },
-                    s.drift_ppm
+                &t!(
+                    "stats.jitter_detail",
+                    depth = s.jb_depth,
+                    target = if s.jb_auto {
+                        t!("stats.auto", target = s.jb_target)
+                    } else {
+                        s.jb_target.to_string()
+                    },
+                    mix = if s.stereo {
+                        t!("stats.stereo")
+                    } else {
+                        t!("stats.mono")
+                    },
+                    drift = format_args!("{:+.0}", s.drift_ppm)
                 ),
             ),
             2 => stat(
                 ui,
-                "Device block",
+                t!("stats.block"),
                 &format!("{block_ms:.1}"),
                 "ms",
                 quality_color(block_ms, 4.0, 8.0),
-                &format!("{block_in} samples @ {:.1} kHz", rate as f64 / 1000.0),
+                &t!(
+                    "stats.block_detail",
+                    samples = block_in,
+                    rate = format_args!("{:.1}", rate as f64 / 1000.0)
+                ),
             ),
             _ => {
                 // A total since the start hides whether a problem is still going on:
                 // show the recent window and the per-second curve.
                 let recent = self.history.recent(WINDOW_S);
-                label(ui, "Dropouts");
+                label(ui, t!("stats.dropouts"));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let color = if link_lost {
@@ -1787,23 +1864,24 @@ impl ClientApp {
                             .color(color),
                     );
                     ui.label(
-                        RichText::new(format!("in the last {WINDOW_S} s"))
+                        RichText::new(t!("stats.recent", seconds = WINDOW_S))
                             .size(13.0)
                             .color(MUTED),
                     );
                 });
                 sparkline(ui, self.history.per_second());
                 let sub = if link_lost {
-                    "no audio from server".to_owned()
+                    t!("stats.no_audio").to_owned()
                 } else {
-                    format!("total {} since connected", s.dropouts())
+                    t!("stats.total", total = s.dropouts())
                 };
                 ui.label(RichText::new(sub).size(12.0).color(MUTED))
-                    .on_hover_text(format!(
-                        "Frames replaced by concealment. Lost {} (never arrived) · \
-                         underruns {} (not there in time) · late {} · recovered {} \
-                         (rebuilt from redundant copies, not counted).",
-                        s.jitter.lost, s.jitter.underruns, s.jitter.late, s.jitter.recovered
+                    .on_hover_text(t!(
+                        "stats.dropouts_tip",
+                        lost = s.jitter.lost,
+                        underruns = s.jitter.underruns,
+                        late = s.jitter.late,
+                        recovered = s.jitter.recovered
                     ));
             }
         }
@@ -1811,22 +1889,16 @@ impl ClientApp {
 
     /// The previous run ended without its clean-exit mark (crash or forced stop).
     fn crash_card(&mut self, ui: &mut Ui) {
-        label(ui, "Last run");
-        ui.label(
-            RichText::new(
-                "EpicJam did not close normally last time (crash or forced stop). A \
-                 troubleshooting report contains its log: send it to whoever helps you.",
-            )
-            .color(WARN),
-        );
+        label(ui, t!("crash.title"));
+        ui.label(RichText::new(t!("crash.text")).color(WARN));
         ui.horizontal(|ui| {
-            if ui.button("Create troubleshooting report").clicked() {
+            if ui.button(t!("report.create")).clicked() {
                 self.start_report(ui.ctx());
                 self.previous_crashed = false;
                 // Where the report's file is shown.
                 self.view = View::Diagnostics;
             }
-            if ui.button("Dismiss").clicked() {
+            if ui.button(t!("crash.dismiss")).clicked() {
                 self.previous_crashed = false;
             }
         });
@@ -1837,12 +1909,8 @@ impl ClientApp {
         ui.horizontal_wrapped(|ui| {
             let writing = matches!(self.report, Some(ReportState::Writing(_)));
             if ui
-                .add_enabled(!writing, egui::Button::new("Create troubleshooting report"))
-                .on_hover_text(
-                    "Writes a .zip with the client's log files, this machine's \
-                     description, your audio setup and settings (no password) and the \
-                     session's statistics, to send to whoever helps you.",
-                )
+                .add_enabled(!writing, egui::Button::new(t!("report.create")))
+                .on_hover_text(t!("report.create_tip"))
                 .clicked()
             {
                 self.start_report(ui.ctx());
@@ -1851,9 +1919,9 @@ impl ClientApp {
             match &self.report {
                 None => {
                     ui.label(
-                        RichText::new(format!(
-                            "Logs: {}",
-                            crate::support::log_target().dir().display()
+                        RichText::new(t!(
+                            "report.logs",
+                            folder = crate::support::log_target().dir().display()
                         ))
                         .size(12.0)
                         .color(DIM),
@@ -1864,11 +1932,11 @@ impl ClientApp {
                 }
                 Some(ReportState::Done(path)) => {
                     ui.label(
-                        RichText::new(format!("Saved: {}", path.display()))
+                        RichText::new(t!("report.saved", file = path.display()))
                             .size(12.0)
                             .color(OK),
                     );
-                    if ui.button("Show in folder").clicked() {
+                    if ui.button(t!("report.show")).clicked() {
                         reveal = Some(path.clone());
                     }
                 }
@@ -1897,10 +1965,9 @@ impl ClientApp {
             .size(12.0)
             .monospace(),
         )
-        .on_hover_text(format!(
-            "EpicJam client {}\nCompare the id with the one shown under the download \
-             on the server's \"Join the jam\" page.",
-            crate::build_info::summary()
+        .on_hover_text(t!(
+            "troubleshooting.version_tip",
+            version = crate::build_info::summary()
         ));
     }
 
@@ -1908,15 +1975,12 @@ impl ClientApp {
         let running = matches!(self.diagnosis, Some(Diagnosis::Running { .. }));
         let ready = self.session().is_some() && !running;
         if ui
-            .add_enabled(ready, egui::Button::new("Diagnose latency"))
-            .on_hover_text(
-                "Measures for a few seconds where the latency comes from: sound \
-                 card, your Ethernet/Wi-Fi link, internet, server.",
-            )
+            .add_enabled(ready, egui::Button::new(t!("diagnosis.start")))
+            .on_hover_text(t!("diagnosis.start_tip"))
             .on_disabled_hover_text(if running {
-                "Measuring..."
+                t!("diagnosis.measuring")
             } else {
-                "Connect first: it measures the session while you play."
+                t!("diagnosis.connect_first")
             })
             .clicked()
         {
@@ -1930,11 +1994,8 @@ impl ClientApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new(format!(
-                            "Measuring... {} s (keep playing, the session goes on)",
-                            left.as_secs() + 1
-                        ))
-                        .color(MUTED),
+                        RichText::new(t!("diagnosis.remaining", seconds = left.as_secs() + 1))
+                            .color(MUTED),
                     );
                 });
             }
@@ -2051,13 +2112,13 @@ impl ClientApp {
                 egui::StrokeKind::Inside,
             );
             let text = match zone {
-                Zone::Wide => "full width",
-                _ => "this column",
+                Zone::Wide => t!("cards.full_width"),
+                _ => t!("cards.this_column"),
             };
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("Drop {} here: {text}", dragged.title()),
+                t!("cards.drop", card = dragged.title(), place = text),
                 egui::FontId::proportional(12.0),
                 DIM,
             );
@@ -2086,15 +2147,12 @@ impl ClientApp {
         match card {
             Card::Session => self.session_card(ui),
             Card::Audio => self.audio_card(ui),
-            Card::Send => self.send_card(ui),
-            Card::Hear => self.hear_card(ui),
+            Card::Quality => self.quality_card(ui),
+            Card::Test => self.test_card(ui),
             Card::Stats => match self.session().map(Session::status) {
                 Some(s) => self.stat_tiles(ui, &s),
                 None => {
-                    ui.label(
-                        RichText::new("Connect to see round trip, buffers and dropouts here.")
-                            .color(DIM),
-                    );
+                    ui.label(RichText::new(t!("status.connect_first")).color(DIM));
                 }
             },
             Card::Diagnosis => self.diagnosis_card(ui),
@@ -2209,12 +2267,15 @@ fn diagnosis_view(ui: &mut Ui, a: &Analysis) {
                 .strong()
                 .color(FG),
         );
-        ui.label(RichText::new("ms mouth-to-ear (estimate)").color(MUTED));
+        ui.label(RichText::new(t!("diagnosis.total")).color(MUTED));
     });
     ui.label(
-        RichText::new(format!(
-            "uplink {} · {:.1} % loss   ·   downlink {} · {:.1} % loss",
-            a.up_codec, a.up_loss_pct, a.down_codec, a.down_loss_pct
+        RichText::new(t!(
+            "diagnosis.link",
+            up = a.up_codec,
+            up_loss = format_args!("{:.1}", a.up_loss_pct),
+            down = a.down_codec,
+            down_loss = format_args!("{:.1}", a.down_loss_pct)
         ))
         .size(12.0)
         .color(MUTED),
@@ -2234,14 +2295,18 @@ fn diagnosis_view(ui: &mut Ui, a: &Analysis) {
         .show(ui, |ui| {
             for s in &a.stages {
                 let color = if s.warn { WARN } else { FG };
-                let arrow = if s.path == Path::Up { "up" } else { "down" };
+                let arrow = if s.path == Path::Up {
+                    t!("diagnosis.up")
+                } else {
+                    t!("diagnosis.down")
+                };
                 ui.label(RichText::new(arrow).color(MUTED))
                     .on_hover_text(if s.path == Path::Up {
-                        "you -> server"
+                        t!("diagnosis.up_tip")
                     } else {
-                        "server -> you"
+                        t!("diagnosis.down_tip")
                     });
-                ui.label(RichText::new(s.name).color(color));
+                ui.label(RichText::new(lang::stage(s)).color(color));
                 let (rect, _) = ui.allocate_exact_size(vec2(bar_width, 8.0), egui::Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(rect, CornerRadius::same(3), INSET);
@@ -2262,7 +2327,7 @@ fn diagnosis_view(ui: &mut Ui, a: &Analysis) {
         });
     ui.add_space(6.0);
     for f in &a.findings {
-        ui.label(RichText::new(format!("•  {f}")).color(MUTED));
+        ui.label(RichText::new(format!("•  {}", lang::finding(f))).color(MUTED));
     }
 }
 
@@ -2270,10 +2335,6 @@ impl ClientApp {
     /// The whole window. Returns how much the view is taller than its room (it then
     /// scrolls): only in small windows, see `fit_tests`.
     fn page(&mut self, ui: &mut Ui) -> f32 {
-        // The mixer was turned off, or the new interface has nothing to mix.
-        if self.view == View::Mixer && self.mixer_strip_count() == 0 {
-            self.view = View::Setup;
-        }
         self.status_bar(ui);
         let frame = egui::Frame::new()
             .fill(BG)
@@ -2288,10 +2349,10 @@ impl ClientApp {
                     .id_salt(self.view as u8)
                     .auto_shrink(false)
                     .show(ui, |ui| match self.view {
-                        View::Setup => self.setup_view(ui),
-                        View::Mixer => self.mixer_view(ui, height),
-                        View::Effects => self.effects_view(ui, height),
-                        View::Diagnostics => self.diagnostics_view(ui),
+                        View::Setup => self.setup_view(ui, height),
+                        View::Send => self.send_view(ui, height),
+                        View::Hear => self.hear_view(ui, height),
+                        View::Diagnostics => self.diagnostics_view(ui, height),
                     });
                 self.show_sound_dialog(ui.ctx());
                 self.show_credits(ui.ctx());
@@ -2328,9 +2389,9 @@ impl SoundcheckNews {
         let advice = !running && info.warnings != [0; 2];
         Some(Self {
             text: if running {
-                format!("Soundcheck: play now, {} s left", info.remaining_s)
+                t!("soundcheck.play_now", seconds = info.remaining_s)
             } else {
-                format!("Soundcheck · {}", lines.join(" · "))
+                t!("soundcheck.line", text = lines.join(" · "))
             },
             color: if running || advice { WARN } else { OK },
             in_header: !advice,
@@ -2450,7 +2511,11 @@ fn card_title(ui: &mut Ui, card: Card, folded: bool) -> (bool, egui::Response) {
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if folded { "Show" } else { "Fold" });
+        .on_hover_text(if folded {
+            t!("cards.show")
+        } else {
+            t!("cards.fold")
+        });
     // Registered after the row: the grip wins the pointer over it.
     let grip = ui
         .interact(
@@ -2459,7 +2524,7 @@ fn card_title(ui: &mut Ui, card: Card, folded: bool) -> (bool, egui::Response) {
             egui::Sense::drag(),
         )
         .on_hover_cursor(egui::CursorIcon::Grab)
-        .on_hover_text("Drag to move this card");
+        .on_hover_text(t!("cards.move"));
     let p = ui.painter();
     let dots = if grip.hovered() || grip.dragged() {
         FG
@@ -2529,6 +2594,28 @@ fn pill_width(ui: &Ui, text: &str) -> f32 {
     galley.size().x + 2.0 * 11.0 + 8.0 + 6.0
 }
 
+/// EpicJam, and its version in small under it: the one to give when asking for help. Both in
+/// the height of the header, which stays the same.
+fn logo(ui: &mut Ui) {
+    let text = |text: String, size, color| {
+        ui.painter()
+            .layout_no_wrap(text, egui::FontId::proportional(size), color)
+    };
+    let epic = text("Epic".into(), 22.0, FG);
+    let jam = text("Jam".into(), 22.0, ACCENT);
+    let version = text(format!("v{}", nmp_core::VERSION), 9.0, MUTED);
+    let split = epic.size().x;
+    let width = (split + jam.size().x).max(version.size().x);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, HEADER_H), egui::Sense::hover());
+    let top = rect.left_top() - vec2(0.0, 4.0);
+    let under = rect.left_bottom() + vec2(1.0, 1.0 - version.size().y);
+    let p = ui.painter();
+    p.galley(top, epic, FG);
+    p.galley(top + vec2(split, 0.0), jam, ACCENT);
+    p.galley(under, version, MUTED);
+    response.on_hover_text(t!("header.version_tip"));
+}
+
 /// Pill-shaped on/off switch.
 fn toggle(ui: &mut Ui, on: &mut bool, text: &str) -> egui::Response {
     ui.horizontal(|ui| {
@@ -2588,9 +2675,9 @@ fn eye_button(ui: &mut Ui, shown: bool) -> egui::Response {
         p.line_segment([c + vec2(-8.0, 7.0), c + vec2(8.0, -7.0)], stroke);
     }
     response.on_hover_text(if shown {
-        "Hide password"
+        t!("server.hide_password")
     } else {
-        "Show password"
+        t!("server.show_password")
     })
 }
 
@@ -2602,16 +2689,19 @@ fn device_combo(
     devices: &[DeviceInfo],
 ) -> bool {
     let mut clicked = false;
-    let label = selected.as_deref().unwrap_or("System default").to_owned();
+    let label = selected
+        .as_deref()
+        .unwrap_or(t!("audio.system_default"))
+        .to_owned();
     egui::ComboBox::from_id_salt(id)
         .width((ui.available_width() - 10.0).clamp(160.0, 340.0))
         .selected_text(label)
         .show_ui(ui, |ui| {
             clicked |= ui
-                .selectable_value(selected, None, "System default")
+                .selectable_value(selected, None, t!("audio.system_default"))
                 .clicked();
             for d in devices {
-                let text = format!("{}  ({} ch)", d.name, d.channels);
+                let text = t!("audio.device", name = d.name, channels = d.channels);
                 clicked |= ui
                     .selectable_value(selected, Some(d.name.clone()), text)
                     .clicked();
@@ -2620,14 +2710,11 @@ fn device_combo(
     clicked
 }
 
-/// Entry of the Channels menu that opens the input mixer.
-const MIXER_LABEL: &str = "Mixer";
-
 fn input_mode_label(mode: InputMode) -> &'static str {
     match mode {
-        InputMode::Mono => "Mono",
-        InputMode::Stereo => "Stereo",
-        InputMode::Split => "2 tracks",
+        InputMode::Mono => t!("audio.mono"),
+        InputMode::Stereo => t!("audio.stereo"),
+        InputMode::Split => t!("audio.two_tracks"),
     }
 }
 
@@ -2638,7 +2725,7 @@ fn channel_value(ui: &mut Ui, prefix: &str, channel: &mut usize, channels: usize
     }
     let mut shown = *channel + 1;
     ui.add(egui::DragValue::new(&mut shown).range(1..=channels))
-        .on_hover_text("Input channel of your audio interface.");
+        .on_hover_text(t!("audio.channel_tip"));
     *channel = shown - 1;
 }
 
@@ -2655,11 +2742,12 @@ fn mixer_strips_for(mixer: bool, channels: usize) -> usize {
 
 fn buffer_label(frames: u32) -> String {
     if frames == 0 {
-        "Driver default".into()
+        t!("audio.driver_default").into()
     } else {
-        format!(
-            "{frames} samples ({:.1} ms)",
-            frames as f64 * 1000.0 / SAMPLE_RATE as f64
+        t!(
+            "audio.samples",
+            samples = frames,
+            ms = format_args!("{:.1}", frames as f64 * 1000.0 / SAMPLE_RATE as f64)
         )
     }
 }
@@ -2695,10 +2783,10 @@ fn sparkline(ui: &mut Ui, per_second: &VecDeque<u32>) {
         ],
         Stroke::new(1.0, LINE),
     );
-    response.on_hover_text(format!(
-        "Dropouts per second over the last {} minutes, newest on the right. The line \
-         marks the last {WINDOW_S} s.",
-        SPAN_S / 60
+    response.on_hover_text(t!(
+        "stats.curve_tip",
+        minutes = SPAN_S / 60,
+        seconds = WINDOW_S
     ));
 }
 

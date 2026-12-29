@@ -8,8 +8,10 @@
 //!   1. poll & dispatch datagrams until the tick deadline
 //!   2. apply pending control commands (non-blocking)
 //!   3. pull one frame per client from its jitter buffer
-//!   4. render metronome + sequence + drum machine, build the bus, send each client its N-1 mix
-//!   5. if recording: build the recording mix, push it to the recorder ring (wait-free)
+//!   4. render metronome + sequence + drum machine, build the bus, send each client its own
+//!      mix (everybody but them, at the volumes they chose)
+//!   5. build the recording mix (metered in the control room); if recording, push it to the
+//!      recorder ring (wait-free)
 //!   6. periodically: expire silent clients, publish a snapshot for the web UI
 //! ```
 //!
@@ -28,7 +30,7 @@ use crate::control::{
 };
 use crate::drumkits::KitId;
 use crate::lanprobe::LanProbe;
-use crate::mixer::Mixer;
+use crate::mixer::{difference, Backing, Mixer, SourceGains, MUTED};
 use crate::recorder::RecordTap;
 use crate::sequence::SequencePlayer;
 use crate::session::{ClientSession, PingFields, PEAK_DECAY};
@@ -40,6 +42,7 @@ use nmp_core::auth::{self, NONCE_LEN};
 use nmp_core::diag::{LatencyReport, ServerDiag};
 use nmp_core::drums::{DrumKit, DrumMachine};
 use nmp_core::dsp::{peak, to_dbfs};
+use nmp_core::hear::{self, Level, Source, MAX_MEMBERS};
 use nmp_core::metronome::{Metronome, MetronomeSettings};
 use nmp_core::protocol::{self, session_token, split_tag};
 use nmp_core::protocol::{
@@ -71,6 +74,9 @@ const LATE_TICK_FRAMES: u64 = frames_for_ms(3);
 /// Housekeeping rounds between two `ClickInfo` to local-click clients (~210 ms): often
 /// enough to follow tempo changes, negligible traffic (24 bytes).
 const CLICK_INFO_EVERY: u64 = 8;
+/// Each musician is told who plays, and how loud, every N housekeeping rounds (~110 ms):
+/// often enough for meters. They take turns, so that a round never signs a packet for all.
+const BAND_EVERY: u64 = 4;
 /// The soundcheck results are repeated this many times (~1 s), in case one is lost.
 const SOUNDCHECK_RESULT_ROUNDS: u8 = 5;
 /// A handshake cookie (the `Challenge` nonce) is valid this long.
@@ -163,6 +169,17 @@ struct RecordSources {
     sequence_click: bool,
 }
 
+impl RecordSources {
+    fn each(self) -> [(Source, bool); Source::COUNT] {
+        [
+            (Source::Drums, self.drums),
+            (Source::Sequence, self.sequence),
+            (Source::SequenceClick, self.sequence_click),
+            (Source::Metronome, self.click),
+        ]
+    }
+}
+
 struct Engine {
     cfg: EngineConfig,
     socket: UdpSocket,
@@ -176,24 +193,23 @@ struct Engine {
     next_id: u16,
     mixer: Mixer,
     metronome: Metronome,
+    /// Beats per bar of the metronome when nothing leads it (see `lead_bar`).
+    own_bar: u8,
     sequence: SequencePlayer,
     drums: DrumMachine,
     drum_kit: KitId,
     recording: Option<Recording>,
     record_sources: RecordSources,
+    /// Gain of each source in the recording.
+    record_gains: SourceGains,
+    master_gain: f32,
+    /// Musicians muted for everyone, by name: leaving and coming back changes nothing.
+    muted_names: Vec<String>,
     // Per-tick scratch buffers (preallocated).
     metro_buf: Vec<f32>,
     seq_music_buf: Vec<f32>,
     drums_buf: Vec<f32>,
-    /// Sequence music + drum machine, as the musicians hear them.
-    music_buf: Vec<f32>,
-    /// The ones selected for the recording.
-    record_music_buf: Vec<f32>,
     seq_click_buf: Vec<f32>,
-    monitor_click_buf: Vec<f32>,
-    record_click_buf: Vec<f32>,
-    master_gain: f32,
-    /// Automatic level balancing of the musicians.
     /// Frames left in the running soundcheck (0 = none).
     soundcheck_frames: u32,
     /// Housekeeping rounds left to repeat the soundcheck results.
@@ -211,6 +227,8 @@ struct Engine {
     payload_buf: Vec<u8>,
     /// Encoded `ServerDiag` (preallocated).
     diag_buf: Vec<u8>,
+    /// Encoded `hear::BandMember`s (preallocated).
+    band_buf: Vec<u8>,
     mix_time_us: f32,
     late_ticks: u64,
     last_snapshot: Instant,
@@ -259,6 +277,7 @@ impl Engine {
             next_id: 1,
             mixer: Mixer::new(FRAME_SIZE),
             metronome: Metronome::new(SAMPLE_RATE, MetronomeSettings::default()),
+            own_bar: MetronomeSettings::default().beats_per_bar,
             sequence: SequencePlayer::default(),
             drums: DrumMachine::new(unix_secs()),
             drum_kit: KitId::default(),
@@ -269,15 +288,13 @@ impl Engine {
                 sequence: true,
                 sequence_click: false,
             },
+            record_gains: [1.0; Source::COUNT],
+            master_gain: 1.0,
+            muted_names: Vec::new(),
             metro_buf: vec![0.0; FRAME_SIZE],
             seq_music_buf: vec![0.0; 2 * FRAME_SIZE],
             drums_buf: vec![0.0; 2 * FRAME_SIZE],
-            music_buf: vec![0.0; 2 * FRAME_SIZE],
-            record_music_buf: vec![0.0; 2 * FRAME_SIZE],
             seq_click_buf: vec![0.0; FRAME_SIZE],
-            monitor_click_buf: vec![0.0; FRAME_SIZE],
-            record_click_buf: vec![0.0; FRAME_SIZE],
-            master_gain: 1.0,
             soundcheck_frames: 0,
             soundcheck_result_rounds: 0,
             silence: vec![0.0; 2 * FRAME_SIZE],
@@ -290,6 +307,7 @@ impl Engine {
             send_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             payload_buf: Vec::with_capacity(FRAME_SIZE * 4),
             diag_buf: Vec::with_capacity(ServerDiag::WIRE_LEN),
+            band_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             recent_diags: [None; RECENT_DIAGS],
             diag_seq: 0,
             mix_time_us: 0.0,
@@ -405,7 +423,7 @@ impl Engine {
         self.recv_buf = buf;
     }
 
-    /// `Audio`, `Ping`, `Bye`, `DiagRequest` or `DiagResult` of an established session.
+    /// `Audio`, `Ping`, `Bye`, `DiagRequest`, `DiagResult` or `Hear` of an established session.
     /// The tag is checked before anything else, so the cleartext token alone can
     /// neither inject audio, follow a "NAT rebinding" to another address, nor end the
     /// session.
@@ -501,6 +519,19 @@ impl Engine {
                 }
                 None => debug!(client = s.id, "ignoring malformed diagnosis report"),
             },
+            Packet::Hear {
+                seq,
+                flags,
+                sources,
+                members,
+                ..
+            } => {
+                // Answered at once the first time: the volumes a musician chose for the
+                // others need their ids.
+                if s.on_hear(seq, flags, sources, members) {
+                    self.send_band(pos);
+                }
+            }
             Packet::Bye { .. } => {
                 let s = self.sessions.remove(pos);
                 info!(client = s.id, name = %s.name, "client left");
@@ -575,7 +606,7 @@ impl Engine {
         }
         let id = self.allocate_id();
         let token = u32::from_le_bytes(crate::users::random_bytes::<4>());
-        let session = ClientSession::new(
+        let mut session = ClientSession::new(
             id,
             token,
             from,
@@ -584,10 +615,17 @@ impl Engine {
             auth::session_key(&key, nonce),
             &self.cfg,
         );
+        session.muted_for_all = self.muted_names.iter().any(|n| n == name);
         info!(client = id, user = %name, %from, "client joined");
         let packet = welcome(&session);
         self.sessions.push(session);
         self.send_to(&packet, from);
+        // Whoever muted them for themself must give their new id before they are heard.
+        for i in 0..self.sessions.len() {
+            if self.sessions[i].wants_band() {
+                self.send_band(i);
+            }
+        }
     }
 
     fn reject(&mut self, reason: RejectReason, to: SocketAddr) {
@@ -637,9 +675,17 @@ impl Engine {
         while let Some(cmd) = self.control.try_next() {
             match cmd {
                 ControlCommand::SetMetronome(mut settings) => {
-                    if self.drums.playing() {
-                        settings.beats_per_bar = self.drums.meter().beats();
+                    settings = settings.sanitized();
+                    // While the drums play, the panel sends back their bar.
+                    if !self.drums.playing() {
+                        self.own_bar = settings.beats_per_bar;
                     }
+                    settings.beats_per_bar = self.lead_bar();
+                    // Its volume is the recording's: each musician has their own.
+                    let volume = settings.volume;
+                    self.record_gains[Source::Metronome as usize] =
+                        volume / MetronomeSettings::DEFAULT_VOLUME;
+                    settings.volume = MetronomeSettings::DEFAULT_VOLUME;
                     self.metronome.set_settings(settings);
                     self.apply_sync_tempo();
                 }
@@ -648,16 +694,11 @@ impl Engine {
                     self.apply_sync_tempo();
                 }
                 ControlCommand::SetDrums { update, kit } => self.update_drums(update, kit),
-                ControlCommand::SetInputGain { id, track, db } => {
-                    if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
-                        self.sessions[i].set_input_gain(track as usize, db);
-                        self.send_pending_gain(i);
-                    }
-                }
+                ControlCommand::MuteForAll { id, muted } => self.mute_for_all(id, muted),
                 ControlCommand::Soundcheck(true) => self.start_soundcheck(),
                 ControlCommand::Soundcheck(false) => self.cancel_soundcheck(),
                 ControlCommand::SetMasterGain(g) if g.is_finite() => {
-                    self.master_gain = g.clamp(0.0, 2.0)
+                    self.master_gain = g.clamp(0.0, hear::MAX_GAIN)
                 }
                 ControlCommand::SetMasterGain(_) => {}
                 ControlCommand::UpdateClient { id, update } => {
@@ -704,20 +745,8 @@ impl Engine {
                     }
                 }
                 ControlCommand::SequenceMix(m) => {
-                    let gain =
-                        |g: Option<f32>| g.filter(|g| g.is_finite()).map(|g| g.clamp(0.0, 2.0));
-                    if let Some(g) = gain(m.music_gain) {
-                        self.sequence.music_gain = g;
-                    }
-                    if let Some(g) = gain(m.click_gain) {
-                        self.sequence.click_gain = g;
-                    }
-                    if let Some(v) = m.music_muted {
-                        self.sequence.music_muted = v;
-                    }
-                    if let Some(v) = m.click_muted {
-                        self.sequence.click_muted = v;
-                    }
+                    self.set_record_gain(Source::Sequence, m.music_gain);
+                    self.set_record_gain(Source::SequenceClick, m.click_gain);
                 }
                 ControlCommand::StartRecording { tap, file, stereo } => {
                     self.stop_recording();
@@ -741,6 +770,27 @@ impl Engine {
         }
     }
 
+    fn set_record_gain(&mut self, source: Source, gain: Option<f32>) {
+        if let Some(g) = gain.filter(|g| g.is_finite()) {
+            self.record_gains[source as usize] = g.clamp(0.0, hear::MAX_GAIN);
+        }
+    }
+
+    fn mute_for_all(&mut self, id: u16, muted: bool) {
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let s = &mut self.sessions[i];
+        s.muted_for_all = muted;
+        info!(client = id, user = %s.name, muted, "muted for everyone");
+        self.muted_names.retain(|n| *n != s.name);
+        if muted {
+            self.muted_names.push(s.name.clone());
+        }
+        // They must know at once why nobody answers them.
+        self.send_band(i);
+    }
+
     fn update_drums(&mut self, u: DrumUpdate, kit: Option<(KitId, &'static DrumKit)>) {
         // Play comes with the kit shown, for the first time only: a kit chosen meanwhile stays.
         if let Some((id, kit)) = kit.filter(|_| u.kit.is_some() || !self.drums.has_kit()) {
@@ -760,21 +810,33 @@ impl Engine {
         s.groove = u.groove.unwrap_or(s.groove);
         s.part = u.part.unwrap_or(s.part);
         s.fill_every = u.fill_every.unwrap_or(s.fill_every);
-        s.gain = u.gain.filter(|g| g.is_finite()).unwrap_or(s.gain);
-        s.muted = u.muted.unwrap_or(s.muted);
         self.drums.set_settings(s);
+        self.set_record_gain(Source::Drums, u.gain);
         if let Some(play) = u.play {
             self.drums.set_playing(play);
         }
-        self.follow_drum_bar();
+        self.follow_bar();
     }
 
-    /// The metronome follows the drums: same bar, so its accent falls on theirs. Called
-    /// at each tick, as a new meter only starts with the next bar.
-    fn follow_drum_bar(&mut self) {
+    /// Beats per bar of what gives the metronome its beats: the sequence it is locked on,
+    /// else the drums, else itself. Same bar, so that its accent falls on theirs.
+    fn lead_bar(&self) -> u8 {
+        let synced = self.metro_sync && self.sequence.playing;
+        if let Some(t) = synced.then(|| self.sequence_tempo()).flatten() {
+            t.beats_per_bar
+        } else if self.drums.playing() {
+            self.drums.meter().beats()
+        } else {
+            self.own_bar
+        }
+    }
+
+    /// Called at each tick: a new meter of the drums only starts with the next bar, and the
+    /// metronome gets its own bar back once nothing leads it.
+    fn follow_bar(&mut self) {
         let mut settings = self.metronome.settings();
-        let beats = self.drums.meter().beats();
-        if self.drums.playing() && settings.beats_per_bar != beats {
+        let beats = self.lead_bar();
+        if settings.beats_per_bar != beats {
             settings.beats_per_bar = beats;
             self.metronome.set_settings(settings);
         }
@@ -794,13 +856,10 @@ impl Engine {
             return;
         };
         let (bpm, beats_per_bar) = (t.bpm, t.beats_per_bar);
+        self.own_bar = beats_per_bar;
         let mut settings = self.metronome.settings();
         settings.bpm = bpm;
-        settings.beats_per_bar = if self.drums.playing() {
-            self.drums.meter().beats()
-        } else {
-            beats_per_bar
-        };
+        settings.beats_per_bar = self.lead_bar();
         self.metronome.set_settings(settings);
     }
 
@@ -843,48 +902,46 @@ impl Engine {
         self.drums_buf.fill(0.0);
         let bpm = self.metronome.settings().bpm;
         let drum_beat = self.drums.render_add(&mut self.drums_buf, bpm);
-        self.follow_drum_bar();
+        self.follow_bar();
         self.drums_peak = (self.drums_peak * PEAK_DECAY).max(peak(&self.drums_buf));
         self.metro_buf.fill(0.0);
         self.render_metronome(drum_beat);
         self.click_peak = (self.click_peak * PEAK_DECAY).max(peak(&self.metro_buf));
         self.sequence
             .render(&mut self.seq_music_buf, &mut self.seq_click_buf);
-        for ((m, &a), &b) in self
-            .monitor_click_buf
-            .iter_mut()
-            .zip(&self.metro_buf)
-            .zip(&self.seq_click_buf)
-        {
-            *m = a + b;
-        }
-        for ((m, &a), &b) in self
-            .music_buf
-            .iter_mut()
-            .zip(&self.seq_music_buf)
-            .zip(&self.drums_buf)
-        {
-            *m = a + b;
-        }
+        let backing = Backing {
+            drums: &self.drums_buf,
+            sequence: &self.seq_music_buf,
+            sequence_click: &self.seq_click_buf,
+            metronome: &self.metro_buf,
+        };
 
-        self.mixer.begin(
-            self.sessions.iter().map(|s| (s.frame(), s.mix_gains())),
-            &self.music_buf,
-            &self.monitor_click_buf,
-            &self.metro_buf,
-        );
-        self.master_peak =
-            (self.master_peak * PEAK_DECAY).max(self.mixer.bus_peak() * self.master_gain);
-
-        for s in &mut self.sessions {
+        self.mixer
+            .begin(self.sessions.iter().map(|s| (s.frame(), s.plain_gains())));
+        for i in 0..self.sessions.len() {
+            let s = &self.sessions[i];
+            let me = (s.frame(), difference(MUTED, s.plain_gains()));
+            let others = s.hear().iter().filter_map(|h| {
+                let other = self
+                    .sessions
+                    .iter()
+                    .find(|o| o.id == h.id && o.id != s.id)?;
+                // The mono fold-down of a track placed on one side would lose half of it.
+                let level = |t: Level| Level {
+                    pan: if s.stereo { t.pan } else { 0.0 },
+                    ..t
+                };
+                let tracks = h.tracks.map(level);
+                let change = difference(other.gains_at(tracks), other.plain_gains());
+                Some((other.frame(), change))
+            });
             let mix = self.mixer.mix_for(
-                s.frame(),
-                s.mix_gains(),
-                s.self_monitor,
-                self.master_gain,
+                (!s.self_monitor).then_some(me).into_iter().chain(others),
+                &backing,
+                &s.source_gains(),
                 s.stereo,
-                s.local_click,
             );
+            let s = &mut self.sessions[i];
             // Soundcheck: everyone plays at once for the measure; nobody hears it.
             let mix = if measuring {
                 &self.silence[..mix.len()]
@@ -907,31 +964,23 @@ impl Engine {
             s.tx_seq = s.tx_seq.wrapping_add(1);
         }
 
-        // Sent after the live mixes so recording never delays them.
+        // Made after the live mixes are sent, so it never delays them. Also while nothing is
+        // recorded: its faders are set beforehand, watching the master's meter.
+        let mut gains = self.record_gains;
+        for (source, on) in self.record_sources.each() {
+            if !on {
+                gains[source as usize] = 0.0;
+            }
+        }
+        let (mix, level) = self.mixer.record_mix(
+            self.sessions.iter().map(|s| (s.frame(), s.record_gains())),
+            &backing,
+            &gains,
+            self.master_gain,
+            self.recording.as_ref().is_none_or(|r| r.stereo),
+        );
+        self.master_peak = (self.master_peak * PEAK_DECAY).max(level);
         if let Some(rec) = &mut self.recording {
-            let src = self.record_sources;
-            for ((r, &a), &b) in self
-                .record_click_buf
-                .iter_mut()
-                .zip(&self.metro_buf)
-                .zip(&self.seq_click_buf)
-            {
-                *r = if src.click { a } else { 0.0 } + if src.sequence_click { b } else { 0.0 };
-            }
-            for ((r, &a), &b) in self
-                .record_music_buf
-                .iter_mut()
-                .zip(&self.seq_music_buf)
-                .zip(&self.drums_buf)
-            {
-                *r = if src.sequence { a } else { 0.0 } + if src.drums { b } else { 0.0 };
-            }
-            let mix = self.mixer.record_mix(
-                &self.record_music_buf,
-                &self.record_click_buf,
-                self.master_gain,
-                rec.stereo,
-            );
             match rec.tap.write_chunk_uninit(mix.len()) {
                 Ok(chunk) => {
                     chunk.fill_from_iter(mix.iter().copied());
@@ -960,7 +1009,7 @@ impl Engine {
         self.send_soundcheck_status(SOUNDCHECK_RUNNING);
     }
 
-    /// Computes every track's new GAIN and sends it with the results. The results
+    /// Computes every track's new input gain and sends it with the results. The results
     /// are repeated a few times (UDP); the gains until acknowledged.
     fn finish_soundcheck(&mut self) {
         for i in 0..self.sessions.len() {
@@ -999,7 +1048,7 @@ impl Engine {
         .min(255.0) as u8
     }
 
-    /// The GAIN change of session `i`, if one waits for its acknowledgement.
+    /// The input gain change of session `i`, if one waits for its acknowledgement.
     fn send_pending_gain(&mut self, i: usize) {
         if let Some(p) = self.sessions[i].pending_gain() {
             self.send_sealed_to(i, &p);
@@ -1017,6 +1066,37 @@ impl Engine {
         }
     }
 
+    /// Tells session `i` who plays with them, and how loud (`Packet::Band`).
+    fn send_band(&mut self, i: usize) {
+        let me = &self.sessions[i];
+        let mut members = std::mem::take(&mut self.band_buf);
+        members.clear();
+        let others = self.sessions.iter().filter(|s| s.id != me.id);
+        for s in others.take(MAX_MEMBERS) {
+            s.band_member().encode(&mut members);
+        }
+        let flags = [
+            (me.muted_for_all, hear::BAND_YOU_ARE_MUTED),
+            (self.drums.playing(), hear::BAND_DRUMS_PLAYING),
+            (self.sequence.sequence.is_some(), hear::BAND_SEQUENCE_LOADED),
+            (self.metronome.settings().enabled, hear::BAND_METRONOME_ON),
+        ];
+        let band = Packet::Band {
+            flags: flags.iter().filter(|f| f.0).fold(0, |all, f| all | f.1),
+            // In the order of `Source`.
+            sources: [
+                self.drums_peak,
+                self.sequence.music_peak,
+                self.sequence.click_peak,
+                self.click_peak,
+            ]
+            .map(|peak| hear::level_to_wire(to_dbfs(peak))),
+            members: &members,
+        };
+        self.send_sealed_to(i, &band);
+        self.band_buf = members;
+    }
+
     /// Ends session `i`: tells the client why (sealed, sent twice since UDP may lose
     /// one), then hands the session's buffers to the garbage thread so they are never
     /// freed on the audio thread.
@@ -1030,6 +1110,12 @@ impl Engine {
 
     fn housekeeping(&mut self) {
         self.housekeeping_count += 1;
+        let turn = (self.housekeeping_count % BAND_EVERY) as usize;
+        for i in (turn..self.sessions.len()).step_by(BAND_EVERY as usize) {
+            if self.sessions[i].wants_band() {
+                self.send_band(i);
+            }
+        }
         if self.housekeeping_count.is_multiple_of(CLICK_INFO_EVERY) {
             self.send_click_info();
             // Resent until acknowledged in the client's pings (UDP may lose them).
@@ -1123,7 +1209,11 @@ impl Engine {
             frame_ms: FRAME_DURATION_MS,
             master_gain: self.master_gain,
             soundcheck_s: (self.soundcheck_frames > 0).then(|| self.soundcheck_remaining_s()),
-            metronome: self.metronome.settings(),
+            metronome: MetronomeSettings {
+                volume: self.record_gains[Source::Metronome as usize]
+                    * MetronomeSettings::DEFAULT_VOLUME,
+                ..self.metronome.settings()
+            },
             metronome_beat: self.metronome.current_beat(),
             metronome_sync: self.metro_sync,
             mix_time_us: self.mix_time_us,
@@ -1134,6 +1224,7 @@ impl Engine {
                 playing: self.drums.playing(),
                 kit: self.drum_kit,
                 settings: self.drums.settings(),
+                gain: self.record_gains[Source::Drums as usize],
                 bar: self.drums.bar(),
                 playing_meter: self.drums.meter(),
                 playing_groove: self.drums.groove(),
@@ -1146,11 +1237,9 @@ impl Engine {
                 duration_s: s.duration_s(),
                 position_s: seq.pos as f64 / SAMPLE_RATE as f64,
                 playing: seq.playing,
-                music_gain: seq.music_gain,
-                music_muted: seq.music_muted,
+                music_gain: self.record_gains[Source::Sequence as usize],
                 music_level_dbfs: to_dbfs(seq.music_peak),
-                click_gain: seq.click_gain,
-                click_muted: seq.click_muted,
+                click_gain: self.record_gains[Source::SequenceClick as usize],
                 click_level_dbfs: to_dbfs(seq.click_peak),
                 bpm: s.tempo.as_ref().map(|t| t.bpm),
                 beats_per_bar: s.tempo.as_ref().map(|t| t.beats_per_bar),

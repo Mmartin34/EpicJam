@@ -32,7 +32,7 @@ const VOICES: usize = 40;
 const MAX_EVENTS: usize = 160;
 /// An open hi-hat is stopped by the closed one within this time.
 const CHOKE_S: f32 = 0.03;
-/// Headroom of the kit at a gain of 1: a full groove sits with the musicians.
+/// Headroom of the kit: a full groove sits with the musicians.
 const LEVEL: f32 = 0.65;
 /// Largest random timing error of a hit, either way.
 const HUMAN_MS: f32 = 4.0;
@@ -59,9 +59,6 @@ pub struct DrumSettings {
     pub part: Part,
     /// A fill ends every so many bars (0 = never).
     pub fill_every: u8,
-    /// Linear gain, 0.0..=2.0.
-    pub gain: f32,
-    pub muted: bool,
 }
 
 impl Default for DrumSettings {
@@ -72,8 +69,6 @@ impl Default for DrumSettings {
             groove: 0,
             part: Part::Auto,
             fill_every: 8,
-            gain: 1.0,
-            muted: false,
         }
     }
 }
@@ -96,11 +91,6 @@ impl DrumSettings {
                 0
             },
             fill_every: self.fill_every.min(Self::MAX_FILL_EVERY),
-            gain: if self.gain.is_finite() {
-                self.gain.clamp(0.0, 2.0)
-            } else {
-                1.0
-            },
             ..self
         }
     }
@@ -249,11 +239,8 @@ impl DrumMachine {
         } else {
             None
         };
-        let gain = if self.settings.muted {
-            0.0
-        } else {
-            self.settings.gain * LEVEL / 32768.0
-        };
+        // Their volume belongs to each listener and to the recording, not to the machine.
+        let gain = LEVEL / 32768.0;
         for slot in &mut self.voices {
             if let Some(v) = slot {
                 if !v.render_add(out, gain) {
@@ -612,12 +599,6 @@ mod tests {
         // The first beat comes at once (within the human timing error).
         let first = out.iter().position(|&s| s != 0.0).unwrap() / 2;
         assert!(first < 300, "{first}");
-        m.set_settings(DrumSettings {
-            muted: true,
-            ..m.settings()
-        });
-        let (out, beats) = play(&mut m, 750, 120.0);
-        assert!(!beats.is_empty() && out.iter().all(|&s| s == 0.0));
     }
 
     #[test]
@@ -780,10 +761,9 @@ mod tests {
     fn sanitizes_out_of_range_values() {
         let s = DrumSettings {
             fill_every: 200,
-            gain: f32::NAN,
             ..Default::default()
         }
         .sanitized();
-        assert_eq!((s.fill_every, s.gain), (DrumSettings::MAX_FILL_EVERY, 1.0));
+        assert_eq!(s.fill_every, DrumSettings::MAX_FILL_EVERY);
     }
 }

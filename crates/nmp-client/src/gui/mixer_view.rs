@@ -1,14 +1,15 @@
-//! The Mixer view: one strip per input of the interface, then what their mix sends to
-//! the band. It can only be opened while "Mixer" is chosen under Channels, in Setup.
+//! The input mixer, in "You send" while "Mixer" is chosen under Channels, in Setup: one strip
+//! per input of the interface, then what their mix sends to the band. An input opens on its
+//! effects (`effects`), with its strip beside them.
 
 use super::mixer_strip::{self, fader_scale, mixer_strip, StripAction, StripView};
-use super::widgets::{card, title, EDGE, ROW_H, TITLE_H};
+use super::widgets::{card, scope, title, title_row, EDGE, ROW_H, TITLE_H};
 use super::{input_mode_label, ClientApp, CLIP_HOLD, GAP};
 use crate::audio::{InputMode, MIXER_STRIPS};
 use eframe::egui::{self, vec2, Ui};
 
 /// From this width, the master gains stand next to the meters of what is sent.
-const MASTER_COLUMNS_WIDTH: f32 = 640.0;
+pub(super) const TWO_COLUMNS_WIDTH: f32 = 640.0;
 
 impl ClientApp {
     /// `height`: what the window offers. The strips take all of it but the master card,
@@ -18,7 +19,7 @@ impl ClientApp {
         let width = ui.available_width();
         let gains = if mode == InputMode::Split { 2 } else { 1 };
         let meters = if mode == InputMode::Mono { 1 } else { 2 };
-        let side_by_side = width >= MASTER_COLUMNS_WIDTH;
+        let side_by_side = width >= TWO_COLUMNS_WIDTH;
         let rows = if side_by_side {
             meters.max(gains)
         } else {
@@ -30,7 +31,10 @@ impl ClientApp {
         let size = vec2(width, (height - GAP - master).max(strips));
         card(ui, size, |ui| self.mixer_strips(ui));
         card(ui, vec2(width, master), |ui| {
-            title(ui, "Sent to the band", "");
+            let (text, who) = self.who_hears();
+            title_row(ui, t!("mixer.sent"), |ui| {
+                scope(ui, text, who);
+            });
             if side_by_side {
                 ui.spacing_mut().item_spacing.x = 2.0 * GAP;
                 ui.columns(2, |columns| {
@@ -44,29 +48,40 @@ impl ClientApp {
         });
     }
 
-    /// Input mixer: one strip per input of the interface, inputs 1 to [`MIXER_STRIPS`],
-    /// mixed here into the channels sent. Levels are live.
+    /// What strip `index` shows, besides its settings.
+    fn strip_view(&self, index: usize, size: egui::Vec2, alone: bool) -> StripView {
+        let tuned = self.tuner.as_ref().is_some_and(|t| t.input == index);
+        StripView {
+            index,
+            level: (self.mixer_meters[index], self.mixer_holds[index].0),
+            clip: self.mixer_clips[index].is_some_and(|at| at.elapsed() < CLIP_HOLD),
+            mode: self.settings.input_mode,
+            size,
+            tuning: self.playing().then_some(tuned),
+            effects: self.effects_on(index),
+            alone,
+        }
+    }
+
+    /// One strip per input of the interface, inputs 1 to [`MIXER_STRIPS`], mixed here into
+    /// the channels sent. Levels are live.
     fn mixer_strips(&mut self, ui: &mut Ui) {
         let count = self.mixer_strip_count();
         let mode = self.settings.input_mode;
         let channels = self.input_channels();
         // More inputs than strips: say which ones are mixed.
-        let which = if channels > count {
-            format!("inputs 1 to {count} of {channels}, ")
+        let mode = input_mode_label(mode).to_lowercase();
+        let detail = if channels > count {
+            t!(
+                "mixer.some_sent_as",
+                count = count,
+                channels = channels,
+                mode = mode
+            )
         } else {
-            String::new()
+            t!("mixer.sent_as", mode = mode)
         };
-        title(
-            ui,
-            "Input mixer",
-            &format!("{which}sent as {}", input_mode_label(mode).to_lowercase()),
-        );
-        let playing = self.playing();
-        let tuned = self.tuner.as_ref().map(|t| t.input);
-        let effects: Vec<_> = (0..count).map(|i| self.effects_on(i)).collect();
-        let clips = self
-            .mixer_clips
-            .map(|at| at.is_some_and(|at| at.elapsed() < CLIP_HOLD));
+        title(ui, t!("mixer.title"), &detail);
         let mut asked = None;
         let area = ui.available_rect_before_wrap();
         let strips_rect = area.with_min_x(area.left() + mixer_strip::SCALE_WIDTH);
@@ -74,6 +89,9 @@ impl ClientApp {
             mixer_strip::strip_width(strips_rect.width(), count),
             area.height(),
         );
+        let views: Vec<_> = (0..count)
+            .map(|i| self.strip_view(i, size, false))
+            .collect();
         let mut fader = area.y_range();
         // Strips share the card's width; they only scroll in a narrow window.
         let mut strips_ui = ui.new_child(egui::UiBuilder::new().max_rect(strips_rect));
@@ -85,19 +103,10 @@ impl ClientApp {
                     let strips = self.settings.mixer_strips[..count]
                         .iter_mut()
                         .zip(&mut self.settings.strip_instruments);
-                    for (index, ((strip, instrument), effects)) in strips.zip(effects).enumerate() {
-                        let view = StripView {
-                            index,
-                            level: (self.mixer_meters[index], self.mixer_holds[index].0),
-                            clip: clips[index],
-                            mode,
-                            size,
-                            tuning: playing.then_some(tuned == Some(index)),
-                            effects,
-                        };
-                        let (action, range) = mixer_strip(ui, &view, strip, instrument);
+                    for (view, (strip, instrument)) in views.iter().zip(strips) {
+                        let (action, range) = mixer_strip(ui, view, strip, instrument);
                         if let Some(action) = action {
-                            asked = Some((action, index));
+                            asked = Some((action, view.index));
                         }
                         fader = range;
                     }
@@ -107,8 +116,23 @@ impl ClientApp {
         debug_assert!(count <= MIXER_STRIPS);
         match asked {
             Some((StripAction::Tune, i)) => self.toggle_tuner(i, self.tuner_name(i)),
-            Some((StripAction::Effects, i)) => self.open_effects(i),
+            Some((StripAction::Open, i)) => self.open_effects(i),
             None => {}
         }
+    }
+
+    /// The strip of an input, beside its effects: `height` points high, its scale at its left.
+    pub(super) fn strip_alone(&mut self, ui: &mut Ui, input: usize, height: f32) {
+        let size = vec2(mixer_strip::MAX_WIDTH, height);
+        let view = self.strip_view(input, size, true);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(mixer_strip::SCALE_WIDTH);
+            let scale = ui.cursor().left() - 4.0;
+            let strip = &mut self.settings.mixer_strips[input];
+            let instrument = &mut self.settings.strip_instruments[input];
+            let (_, fader) = mixer_strip(ui, &view, strip, instrument);
+            fader_scale(ui.painter(), scale, fader);
+        });
     }
 }

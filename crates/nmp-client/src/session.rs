@@ -5,12 +5,16 @@
 
 use crate::audio::{self, AudioControls, AudioOptions, AudioStreams, StreamInfo};
 use crate::diag::DiagHandle;
+use crate::hear::HearPrefs;
 use crate::history::Totals;
-use crate::net::{now_us, spawn_pinger, spawn_receiver, AudioSender, Connection, NetStats};
+use crate::net::{
+    now_us, spawn_pinger, spawn_receiver, AudioSender, Band, Connection, HearChoice, NetStats,
+};
 use crate::playback::{self, JitterHandle};
 use crate::tuner::Tuner;
 use anyhow::Result;
 use nmp_core::audio::{FRAME_DURATION_MS, FRAME_SIZE};
+use nmp_core::hear::{Source, BAND_YOU_ARE_MUTED};
 use nmp_core::instrument::Instrument;
 use nmp_core::jitter::{JitterBuffer, JitterStats};
 use nmp_core::protocol::{
@@ -29,6 +33,10 @@ pub const AUTO_JITTER_MAX: u32 = 24;
 /// No mix for this long ends the session (the server drops a silent client after 5 s
 /// by default, so it is gone by then).
 const LINK_LOST_AFTER: Duration = Duration::from_secs(10);
+
+/// A server that knows the personal mixes tells the band about 10 times a second. Without
+/// any news for this long after the first request, it is an older one.
+const BAND_EXPECTED_WITHIN: Duration = Duration::from_secs(3);
 
 /// Snapshot of the session state for display.
 #[derive(Debug, Clone)]
@@ -65,6 +73,8 @@ pub struct SessionStatus {
     /// stopped answering: the caller must drop the session and show this.
     pub closed: Option<String>,
     pub local_click: LocalClickState,
+    /// An admin muted this musician: nobody hears them.
+    pub muted_by_admin: bool,
     /// Last soundcheck news from the server and its age.
     pub soundcheck: Option<(SoundcheckInfo, Duration)>,
 }
@@ -149,7 +159,7 @@ impl Session {
             session.stats.clone(),
             session.shutdown.clone(),
             {
-                // GAIN knob / soundcheck: applied like the user's own Input gain.
+                // Soundcheck: applied like the user's own Input gain.
                 let controls = controls.clone();
                 move |gains: [i16; 2]| {
                     for (track, g) in gains.into_iter().enumerate() {
@@ -260,6 +270,9 @@ impl Session {
             audio_error: self.controls.stream_error(),
             closed: self.closed(since_last_rx),
             local_click: self.local_click_state(),
+            muted_by_admin: self
+                .band()
+                .is_some_and(|b| b.flags & BAND_YOU_ARE_MUTED != 0),
             soundcheck: self
                 .stats
                 .soundcheck
@@ -282,12 +295,38 @@ impl Session {
             return Some(closed_reason_text(reason).to_owned());
         }
         let silent = since_last_rx.unwrap_or_else(|| self.started.elapsed());
-        (silent > LINK_LOST_AFTER).then(|| {
-            format!(
-                "No audio from the server for {} s: connection lost",
-                LINK_LOST_AFTER.as_secs()
-            )
-        })
+        (silent > LINK_LOST_AFTER)
+            .then(|| t!("error.link_lost", seconds = LINK_LOST_AFTER.as_secs()))
+    }
+
+    /// Personal mix: the volume of each musician and source, for this listener only.
+    /// `myself`: also hear oneself come back from the server. Told to the server at once.
+    pub fn set_hear(&self, prefs: &HearPrefs, myself: bool) {
+        // The local click is played here: the server does not know its volume.
+        let click = prefs.source_gains()[Source::Metronome as usize];
+        self.stats.click_gain.set(click);
+        let choice = HearChoice {
+            prefs: prefs.clone(),
+            myself,
+        };
+        if let Ok(mut slot) = self.stats.hear.lock() {
+            *slot = Some(choice);
+        }
+        self.stats.wake_pinger();
+    }
+
+    /// Who plays, as last told by the server; `None` until then.
+    pub fn band(&self) -> Option<Band> {
+        if self.stats.band_rx_us.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.stats.band.lock().ok().map(|b| b.clone())
+    }
+
+    /// This server is too old for personal volumes: it never tells who plays.
+    pub fn no_personal_mix(&self) -> bool {
+        self.stats.band_rx_us.load(Ordering::Relaxed) == 0
+            && self.started.elapsed() > BAND_EXPECTED_WITHIN
     }
 
     /// Return mix: stereo, or its mono fold-down (half the download). Applied by the
@@ -374,37 +413,30 @@ pub fn soundcheck_text(info: &SoundcheckInfo) -> Vec<String> {
     use nmp_core::loudness::{WARN_CLIP, WARN_LOW, WARN_NO_SIGNAL};
     use nmp_core::protocol::{SOUNDCHECK_CANCELLED, SOUNDCHECK_RUNNING};
     match info.phase {
-        SOUNDCHECK_RUNNING => vec![format!(
-            "play normally, as in a song: {} s left (the band's mix is muted meanwhile)",
-            info.remaining_s
-        )],
-        SOUNDCHECK_CANCELLED => vec!["cancelled".into()],
+        SOUNDCHECK_RUNNING => vec![t!("soundcheck.running", seconds = info.remaining_s)],
+        SOUNDCHECK_CANCELLED => vec![t!("soundcheck.cancelled").into()],
         _ => {
             let both = info.change[1] != GAIN_UNCHANGED || info.warnings[1] != 0;
             let mut lines = Vec::new();
             for t in 0..if both { 2 } else { 1 } {
-                let name = if both {
-                    format!("track {}: ", t + 1)
-                } else {
-                    String::new()
-                };
                 let w = info.warnings[t];
                 let mut line = if w & WARN_NO_SIGNAL != 0 {
-                    format!("{name}no signal heard, gain unchanged (check your input and channel)")
+                    t!("soundcheck.no_signal").to_owned()
                 } else {
                     let c = gain_from_wire(info.change[t]);
-                    format!(
-                        "{name}input gain {}{c:.1} dB",
-                        if c >= 0.0 { "+" } else { "" }
-                    )
+                    t!("soundcheck.gain", gain = format_args!("{c:+.1}"))
                 };
                 if w & WARN_CLIP != 0 {
-                    line += " · it clipped: if it still distorts, lower your interface's gain";
+                    line += t!("soundcheck.clipped");
                 }
                 if w & WARN_LOW != 0 {
-                    line += " · very quiet: raise your interface's gain (less noise)";
+                    line += t!("soundcheck.quiet");
                 }
-                lines.push(line);
+                lines.push(if both {
+                    t!("soundcheck.track", number = t + 1, text = line)
+                } else {
+                    line
+                });
             }
             lines
         }
@@ -429,6 +461,8 @@ impl Drop for Session {
         self.conn.bye();
         self.shutdown.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
+            // The pinging thread may be waiting.
+            t.thread().unpark();
             let _ = t.join();
         }
     }

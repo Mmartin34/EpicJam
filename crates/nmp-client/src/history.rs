@@ -92,10 +92,10 @@ impl History {
 pub fn format_bytes(bytes: u64) -> String {
     let b = bytes as f64;
     match bytes {
-        0..1_000 => format!("{bytes} B"),
-        1_000..1_000_000 => format!("{:.1} kB", b / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.2} MB", b / 1e6),
-        _ => format!("{:.2} GB", b / 1e9),
+        0..1_000 => t!("unit.bytes", value = bytes),
+        1_000..1_000_000 => t!("unit.kilobytes", value = format_args!("{:.1}", b / 1e3)),
+        1_000_000..1_000_000_000 => t!("unit.megabytes", value = format_args!("{:.2}", b / 1e6)),
+        _ => t!("unit.gigabytes", value = format_args!("{:.2}", b / 1e9)),
     }
 }
 

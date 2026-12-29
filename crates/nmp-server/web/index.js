@@ -33,11 +33,6 @@ const meterFrac = (db) => Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER
 const hue = (id) => `hsl(${(id * 67) % 360} 70% 62%)`;
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
-// ---------- GAIN knob (trim): the musician's input gain, applied by their client ----------
-const TRIM_MIN = -40;
-const TRIM_MAX = 24;
-const fmtTrim = (db) => `${db > 0 ? '+' : ''}${db.toFixed(1)}`;
-
 // ---------- Instruments (chosen in the musician's client, see nmp_core::instrument) ----------
 // Pictures: an emoji when Unicode has one (no image file to serve, renders in every
 // browser), otherwise a small inline SVG. Unicode has a single guitar (🎸, kept for the
@@ -128,7 +123,7 @@ const INSTRUMENTS = {
 const NO_INSTRUMENT = ['👤', 'Not set'];
 
 // ---------- Reusable fader + meter strip ----------
-// The mouse wheel moves a knob or fader only after a click on that control: scrolling
+// The mouse wheel moves a fader only after a click on that control: scrolling
 // the page over the console must never change a gain by accident.
 let wheelArmed = null;
 function armWheel(ctl) {
@@ -146,25 +141,17 @@ document.addEventListener('pointerdown', (e) => {
 // `icon`: fixed [picture, label] of a non-musician strip; `instrument`: true for a
 // musician's strip, whose picture follows the instrument chosen in their client. Every
 // strip has the row, so choosing an instrument never shifts the console's layout.
-function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain, onMute, onSelf, onRec, onPan, onJb, onKick, onTrim }) {
+// Every fader, pan and R of this page is the recording's: nobody hears them while playing.
+function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain, onRec, onPan }) {
   const el = document.createElement('div');
   el.className = 'strip' + (kind ? ' ' + kind : '');
-  const extra = [
-    onSelf ? '<button class="self" title="Hear own signal in return mix">S</button>' : '',
-    onRec ? '<button class="recsel" title="Include in the recording">R</button>' : '',
-  ].filter(Boolean);
-  const btns = (onMute ? '<button class="mute" title="Mute">M</button>' : '<span></span>') +
-    (extra.length ? extra.join('') : '<span></span>');
   el.innerHTML = `
-    <div class="top"><span class="title"></span>${onKick ? '<button class="kick admin-only" title="Kick">✕</button>' : ''}</div>
+    <div class="top"><span class="title"></span></div>
     <div class="inst"><span class="pic"></span><span class="lbl"></span></div>
-    <div class="trim"${onTrim ? '' : ' style="visibility:hidden"'} title="GAIN: this musician's input gain, applied by their client before sending (their Input gain slider follows).     Admins: drag up/down, click then wheel = fine, double-click = 0 dB. A soundcheck sets it.">
-      <div class="knob"><i></i></div><b class="num">0.0</b></div>
     <div class="info num"></div>
-    <div class="btns${extra.length > 1 ? ' three' : ''}">${btns}</div>
-    <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Pan (double-click: centre)">
+    <div class="btns">${onRec ? '<button class="recsel" title="Include in the recording">R</button>' : ''}</div>
+    <div class="pan"${onPan ? '' : ' style="visibility:hidden"'} title="Position in the recording (double-click: centre)">
       <input type="range" min="-100" max="100" step="1" value="0"><b class="num">C</b></div>
-    <div class="jb"${onJb ? '' : ' style="visibility:hidden"'}>JB <span><button data-d="-1">−</button> <b class="num">0</b> <button data-d="1">+</button></span></div>
     <div class="pk num" title="Peak level (dBFS) held by the white mark, then falling. Click: reset."></div>
     <div class="fz"><div class="scale"></div><div class="fader"><div class="cap"></div></div>
       <div class="meter"><div class="lvl"></div><div class="hold"></div></div></div>
@@ -190,8 +177,8 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
   const lvl = el.querySelector('.lvl');
   const hold = el.querySelector('.hold');
   const pk = el.querySelector('.pk');
-  const st = { gain: 0, trim: 0, trimEditedAt: 0, trimSent: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0, clipping: false, clipResetAt: -Infinity };
-  if (onTrim) pk.title += ' CLIP: this musician arrives too loud. Lower their GAIN, or the gain of their audio interface: the fader cannot repair it.';
+  const st = { gain: 0, editedAt: 0, dragging: false, holdDb: -Infinity, holdAt: 0, lastSent: 0, clipping: false, clipResetAt: -Infinity };
+  if (instrument) pk.title += ' CLIP: this musician arrives too loud. They must lower their input gain in their client, or the gain of their audio interface: the fader cannot repair it.';
 
   // Numeric value of the held peak, coloured like the meter's top zones.
   const showPeak = () => {
@@ -212,38 +199,6 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
     readout.textContent = fmtDb(st.gain);
   };
 
-  // GAIN knob: 270° sweep from TRIM_MIN to TRIM_MAX.
-  const knob = el.querySelector('.trim .knob');
-  const trimLabel = el.querySelector('.trim b');
-  const renderTrim = () => {
-    knob.style.transform = `rotate(${((st.trim - TRIM_MIN) / (TRIM_MAX - TRIM_MIN)) * 270 - 135}deg)`;
-    trimLabel.textContent = fmtTrim(st.trim);
-  };
-  if (onTrim) {
-    const canEdit = () => document.body.classList.contains('is-admin');
-    const setTrim = (db, final) => {
-      st.trim = Math.round(Math.max(TRIM_MIN, Math.min(TRIM_MAX, db)) * 10) / 10;
-      st.trimEditedAt = performance.now();
-      renderTrim();
-      if (final || performance.now() - st.trimSent > 80) { st.trimSent = performance.now(); onTrim(st.trim); }
-    };
-    let drag = null; // { y, db }
-    knob.addEventListener('pointerdown', (e) => {
-      if (!canEdit()) return;
-      armWheel(knob);
-      drag = { y: e.clientY, db: st.trim };
-      knob.setPointerCapture(e.pointerId);
-    });
-    knob.addEventListener('pointermove', (e) => { if (drag) setTrim(drag.db + (drag.y - e.clientY) * 0.25); });
-    knob.addEventListener('pointerup', () => { if (drag) { drag = null; setTrim(st.trim, true); } });
-    knob.addEventListener('dblclick', () => { if (canEdit()) setTrim(0, true); });
-    knob.addEventListener('wheel', (e) => {
-      if (!canEdit() || wheelArmed !== knob) return; // not clicked first: the page scrolls
-      e.preventDefault();
-      setTrim(st.trim - Math.sign(e.deltaY) * 0.5, true);
-    }, { passive: false });
-  }
-  renderTrim();
   const setLocal = (g, final) => {
     st.gain = Math.max(0, Math.min(maxGain, g));
     st.editedAt = performance.now();
@@ -271,8 +226,6 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
     if (b) b.addEventListener('click', () => { st.editedAt = performance.now(); b.classList.toggle('on'); cb(b.classList.contains('on')); });
     return b;
   };
-  const mute = toggle('mute', onMute);
-  const self = toggle('self', onSelf);
   const rec = toggle('recsel', onRec);
   const panInput = el.querySelector('.pan input');
   const panLabel = el.querySelector('.pan b');
@@ -282,13 +235,6 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
     panInput.addEventListener('input', sendPan);
     panInput.addEventListener('dblclick', () => { panInput.value = 0; sendPan(); });
   }
-  if (onJb) el.querySelectorAll('.jb button').forEach((b) => b.addEventListener('click', () => {
-    st.editedAt = performance.now();
-    const v = Math.max(1, Math.min(32, Number(el.querySelector('.jb b').textContent) + Number(b.dataset.d)));
-    el.querySelector('.jb b').textContent = v;
-    onJb(v);
-  }));
-  if (onKick) el.querySelector('.kick').addEventListener('click', onKick);
   const inst = el.querySelector('.inst');
   const setIcon = ([pic, label], unset) => {
     // Markup only for our own SVG constants (see SVG_ICONS); anything else is text.
@@ -309,24 +255,21 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
 
   return {
     el,
-    // Server -> UI. Skipped while the user is touching this strip. `trim`: GAIN (dB)
-    // as applied by the musician's client. `instrument`: key chosen in that client.
-    // `levelDb`: level after the fader; `inputDb` (musicians): before it, the fader and
-    // mute shown here are then applied, so that the meter follows them at once.
-    update({ gain, muted, selfOn, recOn, pan, jb, levelDb, inputDb, clipping, info, trim, instrument: key }) {
+    // Server -> UI. Skipped while the user is touching this strip. `instrument`: key chosen
+    // in the musician's client. `inputDb`: level before the fader; the fader and R shown
+    // here are then applied, so that the meter follows them at once. `levelDb`: level as
+    // recorded (master).
+    update({ gain, recOn, pan, levelDb, inputDb, clipping, info, instrument: key }) {
       const now = performance.now();
       if (key !== undefined) showInstrument(key);
-      // The client confirms within a ping (≤ 0.5 s): hold the local value meanwhile.
-      if (trim !== undefined && now - st.trimEditedAt > 1500 && trim !== st.trim) { st.trim = trim; renderTrim(); }
       if (!st.dragging && now - st.editedAt > HOLD_MS) {
         st.gain = gain; render();
-        if (mute) mute.classList.toggle('on', !!muted);
-        if (self) self.classList.toggle('on', !!selfOn);
         if (rec) rec.classList.toggle('on', !!recOn);
         if (onPan && pan !== undefined) { const v = Math.round(pan * 100); panInput.value = v; showPan(v); }
-        if (onJb && jb !== undefined) el.querySelector('.jb b').textContent = jb;
       }
-      if (inputDb !== undefined) levelDb = mute.classList.contains('on') ? -Infinity : inputDb + 20 * Math.log10(st.gain);
+      const recorded = !rec || rec.classList.contains('on');
+      el.classList.toggle('off', !recorded);
+      if (inputDb !== undefined) levelDb = recorded ? inputDb + 20 * Math.log10(st.gain) : -Infinity;
       const db = levelDb ?? -Infinity;
       st.clipping = !!clipping && now - st.clipResetAt > CLIP_RESET_MS;
       lvl.style.height = `${meterFrac(db) * 100}%`;
@@ -342,33 +285,34 @@ function makeStrip({ title, name, color, maxGain, kind, icon, instrument, onGain
 // ---------- Fixed strips: sequence, sequence click, metronome click, master ----------
 let metro = { enabled: false, bpm: 120, beats_per_bar: 4, volume: 0.5 };
 let metroEditedAt = 0;
+// The metronome's volume at 0 dB: `MetronomeSettings::DEFAULT_VOLUME`.
+const CLICK_VOLUME = 0.5;
 const sendMetro = () => { metroEditedAt = performance.now(); quiet(api('PUT', '/api/metronome', metro)); renderMetro(); };
 const seqMix = (body) => quiet(api('PUT', '/api/sequence/mix', body));
 const recSrc = (body) => quiet(api('PUT', '/api/record/sources', body));
 
 const seqStrip = makeStrip({
   title: 'SEQ', name: 'Sequence', color: '#56c2ff', maxGain: 2, kind: 'special', icon: ['💿', 'Backing track'],
-  onGain: (g) => seqMix({ music_gain: g }), onMute: (m) => seqMix({ music_muted: m }),
+  onGain: (g) => seqMix({ music_gain: g }),
   onRec: (v) => recSrc({ sequence: v }),
 });
 const seqClickStrip = makeStrip({
   title: 'SEQ CLICK', name: 'Seq. click', color: '#f5a623', maxGain: 2, kind: 'special', icon: ['🎧', 'Click track'],
-  onGain: (g) => seqMix({ click_gain: g }), onMute: (m) => seqMix({ click_muted: m }),
+  onGain: (g) => seqMix({ click_gain: g }),
   onRec: (v) => recSrc({ sequence_click: v }),
 });
 const drumStrip = makeStrip({
   title: 'DRUMS', name: 'Drum machine', color: '#3ecf8e', maxGain: 2, kind: 'special', icon: ['🥁', 'Drum machine'],
-  onGain: (g) => sendDrums({ gain: g }), onMute: (m) => sendDrums({ muted: m }),
+  onGain: (g) => sendDrums({ gain: g }),
   onRec: (v) => recSrc({ drums: v }),
 });
 const clickStrip = makeStrip({
-  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 1, kind: 'special', icon: ['⏱️', 'Metronome'],
-  onGain: (g) => { metro.volume = g; sendMetro(); },
-  onMute: (m) => { metro.enabled = !m; sendMetro(); },
+  title: 'CLICK', name: 'Metronome', color: 'var(--accent)', maxGain: 2, kind: 'special', icon: ['⏱️', 'Metronome'],
+  onGain: (g) => { metro.volume = g * CLICK_VOLUME; sendMetro(); },
   onRec: (v) => recSrc({ click: v }),
 });
 const masterStrip = makeStrip({
-  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master', icon: ['🎚️', 'Band mix'],
+  title: 'MASTER', name: 'Master', color: '#e8eaed', maxGain: 2, kind: 'master', icon: ['🎚️', 'Recording'],
   onGain: (g) => quiet(api('PUT', '/api/master', { gain: g })),
 });
 
@@ -382,18 +326,14 @@ function clientStrip(c) {
   const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
   s = makeStrip({
     title: `#${c.id}`, name: c.name, color: hue(c.id), maxGain: 2, instrument: true,
-    onGain: (g) => put({ gain: g }), onMute: (m) => put({ muted: m }),
-    onSelf: (v) => put({ self_monitor: v }),
-    onPan: (v) => put({ pan: v }), onJb: (v) => put({ jitter_target: v }),
-    onKick: () => quiet(api('DELETE', `/api/clients/${c.id}`)),
-    onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 0, db })),
+    onGain: (g) => put({ gain: g }), onRec: (v) => put({ recorded: v }), onPan: (v) => put({ pan: v }),
   });
   strips.set(c.id, s);
   consoleEl.insertBefore(s.el, seqStrip.el); // musicians first, then sequence, drums, click, master
   return s;
 }
 
-// Track 2 of a musician sending two separate tracks: its own fader, mute and pan.
+// Track 2 of a musician sending two separate tracks: its own fader, R and pan.
 function trackStrip(c) {
   const key = `${c.id}:2`;
   let s = strips.get(key);
@@ -401,9 +341,7 @@ function trackStrip(c) {
   const put = (body) => quiet(api('PUT', `/api/clients/${c.id}`, body));
   s = makeStrip({
     title: `#${c.id} · 2`, name: `${c.name} · 2`, color: hue(c.id), maxGain: 2, instrument: true,
-    onGain: (g) => put({ gain_2: g }), onMute: (m) => put({ muted_2: m }),
-    onPan: (v) => put({ pan_2: v }),
-    onTrim: (db) => quiet(api('PUT', `/api/clients/${c.id}/gain`, { track: 1, db })),
+    onGain: (g) => put({ gain_2: g }), onRec: (v) => put({ recorded_2: v }), onPan: (v) => put({ pan_2: v }),
   });
   strips.set(key, s);
   clientStrip(c).el.after(s.el);
@@ -412,10 +350,10 @@ function trackStrip(c) {
 
 // ---------- Soundcheck (admin) ----------
 // Everyone plays normally for a few seconds with the return mixes muted; the server
-// then sets every GAIN so the tracks arrive at the same loudness.
+// then sets every input gain so the tracks arrive at the same loudness.
 let soundcheckRunning = false;
 $('soundcheck-btn').onclick = async () => {
-  if (!soundcheckRunning && !confirm('Start a soundcheck? Every musician\'s return mix is muted for 8 s while they play normally, then their GAIN is set so everyone arrives at the same level.')) return;
+  if (!soundcheckRunning && !confirm('Start a soundcheck? Every musician\'s return mix is muted for 8 s while they play normally, then their input gain is set so everyone arrives at the same level.')) return;
   try { await api('POST', '/api/soundcheck', { start: !soundcheckRunning }); } catch (e) { alert(e.message); }
 };
 function renderSoundcheck(s) {
@@ -468,7 +406,7 @@ function renderMetro(beat) {
 // ---------- Drum machine card ----------
 // Any logged-in user drives it. Only what changed is sent, so that two people can turn
 // different knobs at once; the tempo is the metronome's.
-let drums = { playing: false, kit: 'rock', style: 'rock', meter: '4/4', groove: 0, part: 'auto', fill_every: 8, gain: 1, muted: false };
+let drums = { playing: false, kit: 'rock', style: 'rock', meter: '4/4', groove: 0, part: 'auto', fill_every: 8, gain: 1 };
 let drumsEditedAt = 0;
 async function sendDrums(body) {
   const { play, ...settings } = body;
@@ -625,8 +563,8 @@ function renderSequence(s, rec) {
   seqStrip.el.hidden = !s;
   seqClickStrip.el.hidden = !s;
   if (s) {
-    seqStrip.update({ gain: s.music_gain, muted: s.music_muted, recOn: rec.include_sequence, levelDb: s.music_level_dbfs, info: `${fmtTime(s.position_s)}\n${s.playing ? 'playing' : 'stopped'}` });
-    seqClickStrip.update({ gain: s.click_gain, muted: s.click_muted, recOn: rec.include_sequence_click, levelDb: s.click_level_dbfs, info: 'monitor\nclick' });
+    seqStrip.update({ gain: s.music_gain, recOn: rec.include_sequence, inputDb: s.music_level_dbfs, info: `${fmtTime(s.position_s)}\n${s.playing ? 'playing' : 'stopped'}` });
+    seqClickStrip.update({ gain: s.click_gain, recOn: rec.include_sequence_click, inputDb: s.click_level_dbfs, info: s.playing ? 'playing' : 'stopped' });
   }
 }
 
@@ -695,7 +633,7 @@ async function loadRecordings() {
     const del = Object.assign(document.createElement('button'), { className: 'danger admin-only', textContent: '✕', title: 'Delete' });
     del.disabled = f.file === recFile;
     del.onclick = () => confirm(`Delete ${f.file}?`) && api('DELETE', `/api/recordings/${encodeURIComponent(f.file)}`).then(loadRecordings, (e) => alert(e.message));
-    // Plays the take to the whole band through the SEQ strip (level, mute, transport).
+    // Plays the take to the whole band through the SEQ strip (level in the recording, transport).
     const play = Object.assign(document.createElement('button'), { textContent: '▶', title: 'Play into the band mix (SEQ strip)' });
     play.disabled = f.file === recFile || !r.ffmpeg;
     play.onclick = async () => {
@@ -806,34 +744,100 @@ $('pw-btn').onclick = async () => {
 const cls = (v, warn, bad) => (v >= bad ? 'bad' : v >= warn ? 'warn' : 'ok');
 const fmtUptime = (s) => { const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${Math.floor(s % 60)}s` : `${Math.floor(s)}s`; };
 
+// One row per musician, kept from one update to the next (they come 10 times a second): a
+// button rebuilt under the mouse would miss its click.
+function keepRows(rows, clients, box, create) {
+  const alive = new Set(clients.map((c) => c.id));
+  for (const [id, r] of rows) if (!alive.has(id)) { r.el.remove(); rows.delete(id); }
+  return clients.map((c) => {
+    let r = rows.get(c.id);
+    if (!r) { r = create(c); rows.set(c.id, r); box.append(r.el); }
+    return r;
+  });
+}
+const button = (textContent, title, onclick) => Object.assign(document.createElement('button'), { textContent, title, onclick });
+
+// ---------- Musicians card: mute for everyone and kick (admins) ----------
+const people = new Map();
+function personRow(c) {
+  const el = document.createElement('div');
+  el.className = 'item person';
+  const dot = document.createElement('i');
+  dot.style.background = hue(c.id);
+  const name = Object.assign(document.createElement('b'), { className: 'grow', textContent: c.name, title: c.name });
+  const note = Object.assign(document.createElement('span'), { className: 'warn' });
+  const row = { el, note, muted: false, editedAt: -Infinity };
+  row.show = (muted) => {
+    row.muted = muted;
+    el.classList.toggle('muted', muted);
+    note.textContent = muted ? 'muted for everyone' : '';
+    row.mute.textContent = muted ? 'Unmute' : 'Mute for everyone';
+  };
+  row.mute = button('', 'Nobody hears this musician any more, nor does the recording, until an admin unmutes them. They are told so in their client.', () => {
+    row.editedAt = performance.now();
+    row.show(!row.muted);
+    quiet(api('PUT', `/api/clients/${c.id}/mute`, { muted: row.muted }));
+  });
+  const kick = button('✕', 'Disconnect this musician', () => quiet(api('DELETE', `/api/clients/${c.id}`)));
+  row.mute.className = 'admin-only';
+  kick.className = 'danger admin-only';
+  el.append(dot, name, note, row.mute, kick);
+  row.show(c.muted_for_all);
+  return row;
+}
+function renderPeople(clients) {
+  $('people-empty').hidden = clients.length > 0;
+  const rows = keepRows(people, clients, $('people'), personRow);
+  clients.forEach((c, i) => {
+    if (performance.now() - rows[i].editedAt > HOLD_MS) rows[i].show(c.muted_for_all);
+  });
+}
+
+// ---------- Link quality ----------
+const links = new Map();
+const JB_MAX = 32;
+function linkRow(c) {
+  const el = document.createElement('tr');
+  const cells = Array.from({ length: 11 }, () => el.appendChild(document.createElement('td')));
+  cells[0].style.color = hue(c.id);
+  // The buffer adapts by itself: this is for the rare link it does not suit.
+  const row = { el, cells, target: c.jb_target, editedAt: -Infinity, depth: document.createElement('span') };
+  const step = (d) => () => {
+    row.target = Math.max(1, Math.min(JB_MAX, row.target + d));
+    row.editedAt = performance.now();
+    quiet(api('PUT', `/api/clients/${c.id}`, { jitter_target: row.target }));
+  };
+  const box = document.createElement('span');
+  box.className = 'stepper';
+  box.append(button('−', 'Smaller buffer: less latency', step(-1)), row.depth, button('+', 'Larger buffer: fewer dropouts', step(1)));
+  cells[4].className = 'num';
+  cells[4].append(box);
+  return row;
+}
 function renderLinks(clients) {
-  const tbody = $('links');
-  if (!clients.length) {
-    tbody.innerHTML = '<tr><td colspan="11" class="empty">No musician connected.</td></tr>';
-    return;
-  }
-  tbody.replaceChildren(...clients.map((c) => {
-    const tr = document.createElement('tr');
+  $('links-empty').hidden = clients.length > 0;
+  const rows = keepRows(links, clients, $('links'), linkRow);
+  clients.forEach((c, i) => {
+    const { cells } = rows[i];
+    const set = (n, text, k = '') => {
+      if (cells[n].textContent !== String(text)) cells[n].textContent = text;
+      cells[n].className = `num ${k}`;
+    };
     const degraded = c.up_codec !== 'PCM' || c.down_codec !== 'PCM';
-    const cells = [
-      [c.name, ''], [c.addr, ''],
-      [c.rtt_ms == null ? '—' : `${c.rtt_ms.toFixed(1)} ms`, cls(c.rtt_ms ?? 0, 40, 80)],
-      [`${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3)],
-      [`${c.jb_depth}/${c.jb_target}`, ''],
-      [`${c.up_codec} / ${c.down_codec}`, degraded ? 'warn' : ''],
-      [c.stereo ? 'Stereo' : 'Mono', ''],
-      [c.lost, cls(c.lost, 1, 50)], [c.late, cls(c.late, 1, 50)], [c.underruns, cls(c.underruns, 1, 50)],
-      [c.recovered, c.recovered ? 'warn' : ''],
-    ];
-    for (const [text, k] of cells) {
-      const td = document.createElement('td');
-      td.textContent = text; td.className = 'num ' + k;
-      tr.appendChild(td);
-    }
-    tr.cells[0].style.color = hue(c.id);
-    if (c.up_reason) tr.cells[5].title = `uplink degraded: ${c.up_reason}`;
-    return tr;
-  }));
+    set(0, c.name);
+    set(1, c.addr);
+    set(2, c.rtt_ms == null ? '—' : `${c.rtt_ms.toFixed(1)} ms`, cls(c.rtt_ms ?? 0, 40, 80));
+    set(3, `${c.jitter_ms.toFixed(2)} ms`, cls(c.jitter_ms, 1, 3));
+    if (performance.now() - rows[i].editedAt > HOLD_MS) rows[i].target = c.jb_target;
+    rows[i].depth.textContent = `${c.jb_depth}/${rows[i].target}`;
+    set(5, `${c.up_codec} / ${c.down_codec}`, degraded ? 'warn' : '');
+    cells[5].title = c.up_reason ? `uplink degraded: ${c.up_reason}` : '';
+    set(6, c.stereo ? 'Stereo' : 'Mono');
+    set(7, c.lost, cls(c.lost, 1, 50));
+    set(8, c.late, cls(c.late, 1, 50));
+    set(9, c.underruns, cls(c.underruns, 1, 50));
+    set(10, c.recovered, c.recovered ? 'warn' : '');
+  });
 }
 
 // ---------- Latency diagnosis (sent by the clients) ----------
@@ -872,8 +876,9 @@ function diagView(who, a, when) {
     const v = tr.insertCell(); v.className = 'num'; v.textContent = fmtMs(s.us);
   }
   const list = document.createElement('ul');
+  // A text alone in the diagnoses saved by a server before v0.11.
   for (const f of a.findings) {
-    const li = document.createElement('li'); li.textContent = f; list.appendChild(li);
+    const li = document.createElement('li'); li.textContent = f.text ?? f; list.appendChild(li);
   }
   box.append(head, table, list);
   return box;
@@ -999,7 +1004,7 @@ function render(state) {
 
   const n = state.clients.length;
   $('t-clients').textContent = n;
-  $('t-clients-sub').textContent = n ? state.clients.map((c) => c.name).join(', ') : 'waiting for players';
+  renderPeople(state.clients);
   const budget = state.frame_ms * 1000;
   $('t-mix').firstChild.nodeValue = state.mix_time_us.toFixed(0);
   $('t-mix-bar').style.width = `${Math.min(100, (state.mix_time_us / budget) * 100)}%`;
@@ -1016,10 +1021,10 @@ function render(state) {
   renderDrums(state.drums);
   renderMetro(state.metronome_beat);
   const rec = state.record;
-  clickStrip.update({ gain: state.metronome.volume, muted: !state.metronome.enabled, recOn: rec.include_click, levelDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
+  clickStrip.update({ gain: state.metronome.volume / CLICK_VOLUME, recOn: rec.include_click, inputDb: state.click_level_dbfs, info: `${Math.round(state.metronome.bpm)} BPM\n${state.metronome.beats_per_bar} beats/bar\n${state.metronome.enabled ? 'on' : 'off'}` });
   const dr = state.drums;
-  drumStrip.update({ gain: dr.gain, muted: dr.muted, recOn: rec.include_drums, levelDb: dr.level_dbfs, info: `${drumStyle()?.name ?? dr.style}\n${dr.kit} kit · ${dr.meter}\n${dr.playing ? 'playing' : 'stopped'}` });
-  masterStrip.update({ gain: state.master_gain, levelDb: state.master_level_dbfs, info: 'N−1 mixes\nsoft clip' });
+  drumStrip.update({ gain: dr.gain, recOn: rec.include_drums, inputDb: dr.level_dbfs, info: `${drumStyle()?.name ?? dr.style}\n${dr.kit} kit · ${dr.meter}\n${dr.playing ? 'playing' : 'stopped'}` });
+  masterStrip.update({ gain: state.master_gain, levelDb: state.master_level_dbfs, info: rec.active ? 'recording' : 'not recording' });
   renderSequence(state.sequence, rec);
   renderRecord(rec);
 
@@ -1029,16 +1034,17 @@ function render(state) {
     const rtt = c.rtt_ms == null ? '—' : c.rtt_ms.toFixed(1);
     const input = c.split ? ' · track 1' : c.stereo_input ? ' · stereo in' : '';
     const click = c.local_click ? '\nlocal click' : '';
+    const muted = c.muted_for_all ? 'muted\n' : '';
     clientStrip(c).update({
-      gain: c.gain, muted: c.muted, selfOn: c.self_monitor, pan: c.pan,
-      jb: c.jb_target, inputDb: c.level_dbfs, clipping: c.clipping[0], trim: c.input_gain_db[0], instrument: c.instruments[0],
-      info: `RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${input}${click}${soundcheckLine(c.soundcheck_change_db[0], c.soundcheck_warnings[0])}`,
+      gain: c.gain, recOn: c.recorded, pan: c.pan,
+      inputDb: c.muted_for_all ? -Infinity : c.level_dbfs, clipping: c.clipping[0], instrument: c.instruments[0],
+      info: `${muted}RTT ${rtt} ms\njit ${c.jitter_ms.toFixed(1)} ms\nloss ${c.lost}${input}${click}${soundcheckLine(c.soundcheck_change_db[0], c.soundcheck_warnings[0])}`,
     });
     if (c.split) {
       trackStrip(c).update({
-        gain: c.gain_2, muted: c.muted_2, pan: c.pan_2, inputDb: c.level_dbfs_2, clipping: c.clipping[1],
-        trim: c.input_gain_db[1], instrument: c.instruments[1],
-        info: `track 2\nsame link as #${c.id}${soundcheckLine(c.soundcheck_change_db[1], c.soundcheck_warnings[1])}`,
+        gain: c.gain_2, recOn: c.recorded_2, pan: c.pan_2, instrument: c.instruments[1],
+        inputDb: c.muted_for_all ? -Infinity : c.level_dbfs_2, clipping: c.clipping[1],
+        info: `${muted}track 2\nsame link as #${c.id}${soundcheckLine(c.soundcheck_change_db[1], c.soundcheck_warnings[1])}`,
       });
     }
   }

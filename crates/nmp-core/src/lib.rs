@@ -43,6 +43,7 @@ pub mod drums;
 pub mod dsp;
 pub mod effects;
 pub mod fingerprint;
+pub mod hear;
 pub mod instrument;
 pub mod jitter;
 pub mod link;
@@ -53,6 +54,7 @@ pub mod resample;
 pub mod reverb;
 pub mod stats;
 pub mod tempo;
+pub mod text;
 pub mod tuner;
 
 /// Global audio parameters shared by every participant of a session.

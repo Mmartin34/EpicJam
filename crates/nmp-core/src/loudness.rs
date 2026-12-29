@@ -2,7 +2,7 @@
 //!
 //! During a soundcheck every musician plays normally for a few seconds; each track's
 //! loudness is measured and the gain that brings it to [`TARGET_LOUDNESS`] is sent
-//! to the musician's client (its "Input gain", also the console's GAIN knob). It is
+//! to the musician's client (its "Input gain"). It is
 //! one shot ("learn then freeze"): no gain ever moves while the band plays.
 //!
 //! The measure is K-weighted (ITU-R BS.1770, the filter of LUFS meters at 48 kHz) so

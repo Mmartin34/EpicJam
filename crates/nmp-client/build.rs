@@ -1,9 +1,11 @@
-//! Records the build time (UTC) so the client can show which build it is, and gives
-//! the Windows executable its icon (`nmp-icon`).
+//! Records the build time (UTC) so the client can show which build it is, gives the Windows
+//! executable its icon (`nmp-icon`), and lists the languages of the window (`src/lang.rs`).
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
+    languages();
     nmp_icon::windows::embed(nmp_icon::App::Client);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -26,4 +28,31 @@ fn main() {
     );
     // No rerun-if-changed: Cargo then reruns this script whenever a file of the
     // package changes, so the time follows every rebuild of the client.
+}
+
+/// Every file of `lang` goes in the executable: a new language is a new file. One that cannot
+/// be read stops the build and says where, not the client of the musicians.
+fn languages() {
+    let folder = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("lang");
+    let mut files: Vec<_> = std::fs::read_dir(&folder)
+        .expect("the folder of the languages")
+        .map(|entry| entry.expect("a language file").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    let mut table = String::from("&[\n");
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("a language file");
+        if let Err(e) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) {
+            panic!("{}: {e}", path.display());
+        }
+        let code = path.file_stem().unwrap().to_string_lossy();
+        table += &format!(
+            "({code:?}, include_str!({:?})),\n",
+            path.display().to_string()
+        );
+    }
+    table += "]\n";
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("languages.rs");
+    std::fs::write(out, table).expect("the list of the languages");
 }
